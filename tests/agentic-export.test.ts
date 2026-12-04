@@ -365,6 +365,32 @@ test("search snippets do not authorize citations; unknown and rejected sources c
   expect(f.exports.report("user", rejected.run.id)).toBeNull();
 }));
 
+test("export reads respect indirect response rejection and rejected connections", () => fixture(f => {
+  f.rejection.rejectThought("user", "other");
+  f.rejection.rejectConnection("user", "link");
+  const run = begin(f);
+  expect(run.invoke("search", { query: "shared" })).toEqual({ type: "search", candidates: [] });
+  expect(run.invoke("readResponse", { id: "shared" })).toEqual({ type: "response", response: null });
+  expect(run.invoke("readConnection", { id: "link" })).toEqual({ type: "connection-read", connection: null });
+  expect(run.invoke("readThought", { id: "human" })).toMatchObject({ type: "thought", thought: { id: "human" } });
+  expect(f.capabilities.fullReadWitnesses(run.run.id)).not.toContainEqual({ kind: "response", id: "shared" });
+  expect(f.capabilities.fullReadWitnesses(run.run.id)).not.toContainEqual({ kind: "connection", id: "link" });
+}));
+
+test("legacy export read receipt is bound to its completed request and replayed", () => fixture(f => {
+  const run = begin(f);
+  const request = { capability: "readThought", arguments: { id: "human" } };
+  expect(() => f.capabilities.dispatch(run.claim, run.run.promptId, request)).toThrow(RunConflictError);
+  f.steps.completeStep(run.claim, run.run.promptId, { version: 1, kind: "request", request });
+  expect(() => f.capabilities.dispatch(run.claim, run.run.promptId, { capability: "readThought", arguments: { id: "other" } })).toThrow(RunConflictError);
+  const result = f.capabilities.dispatch(run.claim, run.run.promptId, request);
+  expect(result).toMatchObject({ type: "thought", thought: { id: "human", text: "cobalt human thought" } });
+  expect(f.steps.steps(run.run.id).at(-1)).toMatchObject({ promptId: run.run.promptId, state: "completed", result });
+  expect(f.capabilities.dispatch(run.claim, run.run.promptId, request)).toEqual(result);
+  f.service.stop("user", run.run.id);
+  expect(() => f.capabilities.dispatch(run.claim, run.run.promptId, request)).toThrow(RunFenceError);
+}));
+
 test("shared-response exposure fences publication after any associated thought is rejected", () => fixture(f => {
   const run = begin(f);
   expect(run.invoke("readResponse", { id: "shared" })).toMatchObject({ type: "response", response: { id: "shared" } });
