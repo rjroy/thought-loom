@@ -35,6 +35,7 @@ export class ScriptedClient implements PublicClient {
   beforePrompt: (() => Promise<void>) | undefined;
   beforeCreate: (() => Promise<void>) | undefined;
   beforeHistory: (() => Promise<void>) | undefined;
+  formatOutput: (output: object) => string = output => JSON.stringify(output);
   historyMode: "normal" | "empty" | "outage" = "normal";
   constructor(private readonly script: (index: number, input: string) => object) {}
   async serverInfo() { return { version: "fixture-compatible" }; }
@@ -57,7 +58,7 @@ export class ScriptedClient implements PublicClient {
     try { output = this.script(index, input.text); }
     catch (error) { this.scriptErrors.push(error); throw error; }
     messages.push({ id: input.id, type: "user", time: { created: 10 }, text: input.text },
-      { id: `assistant-${input.id}`, type: "assistant", time: { created: 11, completed: 12 }, content: [{ type: "text", text: JSON.stringify(output) }], finish: "stop" },
+      { id: `assistant-${input.id}`, type: "assistant", time: { created: 11, completed: 12 }, content: [{ type: "text", text: this.formatOutput(output) }], finish: "stop" },
       { id: `idle-${input.id}`, type: "idle", time: { created: 13 }, outcome: "succeeded" });
     if (this.dropNextAck) { this.dropNextAck = false; throw new Error("owned lost acknowledgement"); }
     return { id: input.id, sessionID: input.sessionID, type: "user", payload: { text: input.text }, delivery: "queue", time: { created: 10 } };

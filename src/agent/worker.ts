@@ -27,6 +27,7 @@ import { assertRunNotRestoreFenced, isRunRestoreFenced } from "../storage/restor
 import { assertRunLocallyTracked, isRunLocallyStopped } from "../storage/local-work-stop-fence";
 import { SqliteEvolveExecution } from "../storage/evolve-execution";
 import { initialIdeasPrompt, ideasResultPrompt } from "./evolve-prompts";
+import { extractModelReplyJson } from "./model-reply-json";
 
 /** Native calls are outside SQLite transactions. Production supplies OpenCodeAdapter. */
 export interface WorkerNative {
@@ -209,6 +210,7 @@ export class RunWorker {
     if (this.paused) return;
     let claim = this.owners.get(runId);
     let stage = "load-run";
+    let replyDiagnostic: { readonly kind: "weave" | "evolve" | "ideas-only" | "search" | "export"; readonly reason: "wrapper-rejected" | "invalid-envelope" } | undefined;
     try {
       this.localFence(runId);
       const run = this.runs.get(runId);
@@ -303,7 +305,16 @@ export class RunWorker {
       this.bindings.assertActive(owner,prompt,observation.state);
       if (observation.state === "completed") {
         stage = "parse-envelope";
-        const envelope = parseEnvelope(observation.output);
+        const kind = ideasOnly ? "ideas-only" : run.kind;
+        const selected = extractModelReplyJson(observation.output);
+        if ("reason" in selected) {
+          replyDiagnostic = {kind,reason:selected.reason};
+          throw new ProtocolValidationError();
+        }
+        replyDiagnostic = {kind,reason:"invalid-envelope"};
+        const envelope = parseEnvelope(selected.candidate);
+        replyDiagnostic = undefined;
+        if (selected.source !== "bare") this.logger.info("[worker] wrapped envelope parsed",{runId,kind,wrapKind:selected.source});
         stage = "complete-step";
         this.steps.completeStep(owner,prompt.promptId,envelope);
       }
@@ -320,7 +331,7 @@ export class RunWorker {
       const category = error instanceof ProtocolValidationError ? "protocol-validation"
         : error instanceof AgentBindingError ? "binding"
         : error instanceof RunConflictError ? "run-conflict" : "unexpected";
-      this.logger.error("[worker] local processing failed",{runId,generation:claim.generation,stage,category});
+      this.logger.error("[worker] local processing failed",{runId,generation:claim.generation,stage,category,...replyDiagnostic});
       try { this.active(claim); this.operations.fail(claim); this.forget(runId); }
       catch (failure) { if (!(failure instanceof RunFenceError)) throw failure; }
     }

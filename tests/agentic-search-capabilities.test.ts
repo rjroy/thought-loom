@@ -1,6 +1,18 @@
 import { expect, test } from "bun:test";
 import { candidateFromSuccessor, discovery, drive, find, fixture, knowledge, reply, request, setup, status } from "./agentic-search-capability-fixture";
 
+test("wrapped search completion publishes the payload only", async () => {
+  await fixture(() => ({ version: 1, kind: "search-reply", reply: "Owned answer", disposition: "done", sourceThoughtIds: [] }),
+    async (db, store, worker, client, id) => {
+      client.formatOutput = output => `Result follows\n\`\`\`json\n${JSON.stringify(output)}\n\`\`\`\nEnd`;
+      const { runId } = setup(db, store, id);
+      await drive(worker, db, runId);
+      expect(status(db, runId)).toBe("completed");
+      expect(db.query("SELECT text,disposition FROM search_messages WHERE run_id=? AND role='assistant'").get(runId))
+        .toEqual({ text: "Owned answer", disposition: "done" });
+    });
+});
+
 test("configured search worker executes find, full read and discovery within one native conversation", async () => {
   let candidate = "";
   await fixture((index, input) => {

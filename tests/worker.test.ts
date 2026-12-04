@@ -84,6 +84,114 @@ async function drive(instance: RunWorker, f: ReturnType<typeof setup>, runId: st
   for (let i = 0; i < 40 && !["completed", "interrupted", "failed"].includes(f.runs.get(runId)?.status ?? ""); i++) await instance.tick(runId);
 }
 
+test("wrapped model requests and completions execute once without publishing the wrapper", async () => fixture(async f => {
+  new TitleService(new SqliteTitleRepository(f.db)).setUser("user", "root", "Subject");
+  const run = f.ops.admitWeave("user", { subjectId: "root", triggerId: "wrapped-request" });
+  const outputs = [
+    `Here is the request\n\`\`\`JSON\r\n${request("interpretation", { text: "Owned wrapped interpretation", sourceIds: [] })}\r\n\`\`\`\nThank you`,
+    `Here is the result\n${complete('Done with {braces}, "quotes", and `backticks`.\nNext line')}\nFinished`,
+  ];
+  const records: LogRecord[] = [];
+  const native = new OwnedNative(new SqliteAgentBindings(f.db), i => outputs[i] ?? complete("unexpected"));
+  const instance = new RunWorker({ db: f.db, id: f.id, now, logger: createLogger(undefined, r => records.push(r)), bindingFor: binding, native: () => native });
+  try {
+    await drive(instance, f, run.id);
+    expect(f.runs.get(run.id)?.status).toBe("completed");
+    expect(f.runs.reply(run.id)?.text).toBe('Done with {braces}, "quotes", and `backticks`.\nNext line');
+    expect(f.db.query("SELECT count(*) AS n FROM thoughts WHERE parent_id='root' AND text='Owned wrapped interpretation'").get()).toEqual({ n: 1 });
+    for (let i = 0; i < 3; i++) await instance.tick(run.id);
+    expect(native.submitted).toHaveLength(2);
+    expect(f.db.query("SELECT count(*) AS n FROM thoughts WHERE parent_id='root'").get()).toEqual({ n: 1 });
+    const wrapped = records.filter(r => r.message.includes("wrapped envelope parsed"));
+    expect(wrapped).toHaveLength(2);
+    expect(JSON.stringify(wrapped)).toContain("fenced");
+    expect(JSON.stringify(wrapped)).toContain("prose");
+    expect(JSON.stringify(records)).not.toContain("Here is the request");
+    expect(JSON.stringify(records)).not.toContain("Owned wrapped interpretation");
+  } finally { instance.pause(); await instance.drain(); }
+}));
+
+test("wrapped unauthorized requests still fail without executing their effect", async () => fixture(async f => {
+  const run = f.ops.admitWeave("user", { subjectId: "root", triggerId: "wrapped-unauthorized" });
+  const w = worker(f, () => `Request follows\n${request("development", { parentId: "root", text: "forbidden effect", sourceIds: [] })}\nEnd`);
+  try {
+    await drive(w.instance, f, run.id);
+    expect(f.runs.get(run.id)?.status).toBe("failed");
+    expect(f.db.query("SELECT count(*) AS n FROM thoughts WHERE text='forbidden effect'").get()).toEqual({ n: 0 });
+  } finally { w.instance.pause(); await w.instance.drain(); }
+}));
+
+const grammarEnvelope = complete("fixture {value} with escaped \"quotes\" and `ticks`\nnext");
+for (const [name, output, accepted] of [
+  ["bare", ` \t${grammarEnvelope}\r\n`, true],
+  ["unlabelled fence", `\`\`\`\n${grammarEnvelope}\n\`\`\``, true],
+  ["long indented fence", `Before\n  \`\`\`\`json  \r\n${grammarEnvelope}\r\n  \`\`\`\` \r\nAfter`, true],
+  ["standalone object", `Before\n${grammarEnvelope}\nAfter`, true],
+  ["two objects", `${grammarEnvelope}\n${complete("other")}`, false],
+  ["invalid then valid", `{"version":2}\n${grammarEnvelope}`, false],
+  ["two fences", `\`\`\`\n${grammarEnvelope}\n\`\`\`\n\`\`\`\n${grammarEnvelope}\n\`\`\``, false],
+  ["object outside fence", `\`\`\`\n${grammarEnvelope}\n\`\`\`\n${grammarEnvelope}`, false],
+  ["unclosed fence", `\`\`\`json\n${grammarEnvelope}`, false],
+  ["unsupported fence", `\`\`\`javascript\n${grammarEnvelope}\n\`\`\``, false],
+  ["inline object", `Before ${grammarEnvelope}`, false],
+  ["truncated object", '{"version":1,"kind":"complete","reply":', false],
+  ["array", `[${grammarEnvelope}]`, false],
+  ["duplicate key", '{"version":1,"version":1,"kind":"complete","reply":"x"}', false],
+  ["incorrect version", '{"version":2,"kind":"complete","reply":"x"}', false],
+  ["extra field", '{"version":1,"kind":"complete","reply":"x","extra":true}', false],
+  ["BOM boundary", `\ufeff${grammarEnvelope}`, false],
+  ["NBSP boundary", `\u00a0\n${grammarEnvelope}`, false],
+  ["em space boundary", `\u2003\n${grammarEnvelope}`, false],
+  ["closed array in prose", `Before [1]\n${grammarEnvelope}`, false],
+  ["truncated array in prose", `Before [1\n${grammarEnvelope}`, false],
+  ["nested tilde fence", `- ~~~\n${grammarEnvelope}`, false],
+  ["HTML comment fence", `<!--\n\`\`\`\n${grammarEnvelope}\n\`\`\`\n-->`, false],
+  ["pipe table", `Name | Value\n--- | ---\n${grammarEnvelope}`, false],
+  ["invalid outer object", `{"outer":${grammarEnvelope}`, false],
+] as const) test(`structured reply grammar: ${name}`, async () => fixture(async f => {
+  new TitleService(new SqliteTitleRepository(f.db)).setUser("user", "root", "Subject");
+  const run = f.ops.admitWeave("user", { subjectId: "root", triggerId: "grammar" });
+  const w = worker(f, () => output);
+  try {
+    await drive(w.instance, f, run.id);
+    expect(f.runs.get(run.id)?.status).toBe(accepted ? "completed" : "failed");
+    if (accepted) expect(f.runs.reply(run.id)?.text).toBe('fixture {value} with escaped "quotes" and `ticks`\nnext');
+    else expect(f.runs.reply(run.id)).toBeNull();
+  } finally { w.instance.pause(); await w.instance.drain(); }
+}));
+
+for (const [name, output, reason] of [
+  ["prose before unclosed outer object", `Private wrapper\n{"outer":${complete("private nested reply")}`, "wrapper-rejected"],
+  ["bare truncated object", '{"version":1,"kind":"complete","reply":"private truncated reply"', "invalid-envelope"],
+] as const) test(`structured reply diagnostic: ${name}`, async () => fixture(async f => {
+  const run = f.ops.admitWeave("user", { subjectId: "root", triggerId: "truncated-diagnostic" });
+  const records: LogRecord[] = [];
+  const native = new OwnedNative(new SqliteAgentBindings(f.db), () => output);
+  const instance = new RunWorker({ db: f.db, id: f.id, now, logger: createLogger(undefined, record => records.push(record)), bindingFor: binding, native: () => native });
+  try {
+    await drive(instance, f, run.id);
+    expect(f.runs.get(run.id)?.status).toBe("failed");
+    expect(f.runs.reply(run.id)).toBeNull();
+    const failure = records.find(record => record.message === "[worker] local processing failed");
+    expect(failure?.context).toMatchObject({ runId: run.id, stage: "parse-envelope", category: "protocol-validation", kind: "weave", reason });
+    expect(JSON.stringify(records)).not.toContain("private nested reply");
+    expect(JSON.stringify(records)).not.toContain("private truncated reply");
+    expect(JSON.stringify(records)).not.toContain("Private wrapper");
+  } finally { instance.pause(); await instance.drain(); }
+}));
+
+test("ambiguous wrapped request executes nothing", async () => fixture(async f => {
+  const run = f.ops.admitWeave("user", { subjectId: "root", triggerId: "ambiguous-request" });
+  const output = `${request("interpretation", { text: "must not execute", sourceIds: [] })}\n${complete("other")}`;
+  const w = worker(f, () => output);
+  try {
+    await drive(w.instance, f, run.id);
+    expect(f.runs.get(run.id)?.status).toBe("failed");
+    expect(f.db.query("SELECT count(*) AS n FROM thoughts WHERE text='must not execute'").get()).toEqual({ n: 0 });
+    expect(w.native.submitted).toHaveLength(1);
+  } finally { w.instance.pause(); await w.instance.drain(); }
+}));
+
 test("ordinary weave screens every eligible other thought before nominating threshold matches to Weaver", async () => fixture(async f => {
   new TitleService(new SqliteTitleRepository(f.db)).setUser("user","root","Subject");
   const candidates = Array.from({length:32}, (_, index) => ({id:`candidate-${index}`, text:`distinct owned candidate text ${index}`}));
@@ -435,7 +543,7 @@ test("default-level worker diagnostics distinguish invalid observed protocol out
     expect(f.runs.get(run.id)?.status).toBe("failed");
     expect(native.observed).toHaveLength(1);
     const failure = records.find(record => record.level === "error" && record.message === "[worker] local processing failed");
-    expect(failure?.context).toMatchObject({runId:run.id, generation:1, stage:"parse-envelope", category:"protocol-validation"});
+    expect(failure?.context).toMatchObject({runId:run.id, generation:1, stage:"parse-envelope", category:"protocol-validation", reason:"wrapper-rejected"});
     const output = JSON.stringify(records);
     for (const secret of ["owned subject", "credential-secret", "private model output", "Expected one strict"]) expect(output).not.toContain(secret);
   } finally { instance.pause(); await instance.drain(); }
@@ -662,6 +770,18 @@ for (const withDevelopment of [false, true]) test(`Evolve enriches its contribut
   expect(f.db.query("SELECT weave_subject_id AS subjectId,weave_trigger_id AS triggerId FROM runs WHERE kind='weave' AND weave_trigger_id NOT LIKE 'connection-discovery:%'").all()).toEqual(withDevelopment ? [{ subjectId: issued.at(-1)?.id, triggerId: `evolve:${admission.run.id}` }] : []);
   expect(f.db.query("SELECT weave_subject_id AS subjectId,weave_trigger_id AS triggerId FROM runs WHERE kind='weave' AND weave_trigger_id LIKE 'connection-discovery:%' ORDER BY rowid").all())
     .toEqual([contributionId,...issued.map(item => item.id)].map(subjectId => ({subjectId,triggerId:`connection-discovery:${admission.run.id}`})));
+}));
+
+test("wrapped Classic Evolve completion publishes its reply", async () => fixture(async f => {
+  const admission = f.service.admit("user", "evolve", { parentId: "root", text: "Owned contribution" });
+  if (!admission.contribution) throw new Error("Expected contribution");
+  new TitleService(new SqliteTitleRepository(f.db)).setUser("user", admission.contribution.id, "Contribution");
+  const w = worker(f, () => `\`\`\`json\n${complete("Owned evolve reply")}\n\`\`\``);
+  try {
+    await drive(w.instance, f, admission.run.id);
+    expect(f.runs.get(admission.run.id)?.status).toBe("completed");
+    expect(f.runs.reply(admission.run.id)?.text).toBe("Owned evolve reply");
+  } finally { w.instance.pause(); await w.instance.drain(); }
 }));
 
 test("worker persists scoped initial context and ordered development result before the next prompt", async () => fixture(async f => {
