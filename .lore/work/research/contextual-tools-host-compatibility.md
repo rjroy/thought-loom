@@ -119,3 +119,25 @@ Smallest credible unblock: obtain a supported OpenCode extension/public host con
 ## Limits
 
 This is fixed-source inspection, not execution against either version. The 2.2.2 report cited above separately records prior isolated fixture successes for native calls and MCP direct/Code Mode, but does not validate this contextual authorization boundary. No live service, arbitrary plugin, operator policy, provider handoff, real-model request, restart behavior, or user-private store was tested here.
+
+## Subsequent proof under automation-only scope
+
+The earlier no-go applies to the stronger scope then proposed: support for same-session steering/foreign messages and exact post-hook provider handoff authorization. It is not a failure of the narrower supported automation-only smoke. The smoke below tested a daemon-owned automation root session and a separate control session; it did not inject or test extra messages/steering. The scope is described in the [current contextual tools design](../design/contextual-agent-tools.md).
+
+The parent supplied the installed 2.4.4 package provenance and isolated-network prerequisite. Static checks recorded the direct stock ELF build ID `588d7307f333293c728b74df19b7323c20736899`; the plugin SDK was pinned to exact `@opencode/plugin@2.4.4` in the disposable fixture package/lock. No repository fixture guard was changed. Native run used a fresh owned fixture under `/tmp/opencode/native-proof.vHaLUERX`, clean `env -i`, and `timeout 70s unshare -Urn`; the namespace brought up loopback only. Captured IPv4 and IPv6 route files were empty. The final command exited **0**.
+
+The fake loopback provider observed one control request with no `fixture_echo` tool and two automation requests with the typed direct `fixture_echo` tool. The automation turn had one admitted prompt, one native tool call with `{value: "alpha"}`, returned `fixture-result:alpha` into the next provider request, and completed successfully at idle. The executor log records exactly one invocation for the automation session and the expected input. The initial startup attempt failed because the test client omitted server authentication; the fixture corrected this using its generated fixture credential and the final run passed. Cleanup completed for owned server/provider processes. Relevant compact artifacts are `tool.log`, `server.log`, `routes.log`, `routes6.log`, and the final PASS summary in `proof.log`; the full provider transcript is deliberately not reproduced here.
+
+Reproduction outline (all dependencies already installed in this fixture; no install step during execution):
+
+```sh
+cd /tmp/opencode/native-proof.vHaLUERX
+timeout 70s unshare -Urn env -i \
+  PATH=/usr/bin:/bin HOME="$PWD/home" XDG_CONFIG_HOME="$PWD/xdg-config" \
+  XDG_DATA_HOME="$PWD/data" XDG_CACHE_HOME="$PWD/cache" XDG_STATE_HOME="$PWD/state" \
+  TMPDIR="$PWD/tmp" OPENCODE_CONFIG_DIR="$PWD/config" OPENCODE_DB="$PWD/db/opencode.db" \
+  FIXTURE_ROOT=/tmp/opencode/native-proof.vHaLUERX \
+  /bin/sh /tmp/opencode/native-proof.vHaLUERX/namespace.sh
+```
+
+This is a bounded native smoke, not proof of the Thoughtloom broker or any actual Export workflow. It did not test local lease revocation, OpenCode 2.2.2, operator service configuration, or unsupported steering/handoff cases. It supports only the narrower claim that the tested stock 2.4.4 runtime can expose a direct typed plugin tool to the designated automation session, withhold it from the control session, execute it, and carry its result into a successful native turn under this isolated fixture.
