@@ -141,3 +141,11 @@ timeout 70s unshare -Urn env -i \
 ```
 
 This is a bounded native smoke, not proof of the Thoughtloom broker or any actual Export workflow. It did not test local lease revocation, OpenCode 2.2.2, operator service configuration, or unsupported steering/handoff cases. It supports only the narrower claim that the tested stock 2.4.4 runtime can expose a direct typed plugin tool to the designated automation session, withhold it from the control session, execute it, and carry its result into a successful native turn under this isolated fixture.
+
+### Native callback through the contextual route
+
+A subsequent synthetic native proof exercised the actual unmounted `contextual-tools-route` and `contextual-export-read` implementation through its private authenticated HTTP endpoint, backed by test-owned in-memory SQLite authority. This is distinct from the preceding Echo-only executor proof. Under stock OpenCode 2.4.4 in the isolated loopback-only namespace, one admitted automation prompt produced one typed `read_thought` call. The control session's sole provider request had no such tool; the automation's two requests advertised it, and the continuation carried the complete synthetic eligible thought result. The turn reached successful idle. Evidence records one executor call and one saved invocation receipt, unchanged knowledge tables, zero legacy `run_steps`, and zero full-read witnesses. After the fixture grant was closed, both receipt replay and a fresh callback were refused with HTTP 409, and neither disclosed the result. This is fixture grant-closure behavior, not proof of production Stop.
+
+Compact artifacts: `/tmp/opencode/contextual-proof.LhvPNphT/proof.log` (PASS summary), `tool.log` (callback receipt), and `run.ts` (fixture assertions and route wiring). The fixture record reports `PASS`; the exact invocation/exit details remain in the test lane result and are not reconstructed here. IPv4/IPv6 route captures were empty. All inputs and content were synthetic. No transcripts, prompts, credentials, or session identifiers are included.
+
+This proves neither report staging/publication nor durable production authority, and does not test OpenCode 2.2.2 or operator service behavior. It is scoped to the automation-only design; it does not revisit unsupported steering or broader provider-handoff guarantees.

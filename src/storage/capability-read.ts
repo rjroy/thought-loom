@@ -20,6 +20,30 @@ export interface ScopedCapabilityRead {
   readonly exposures: readonly ReadExposure[];
 }
 
+/** References actually present in a scoped result, including indirect dependencies. */
+export function capabilityReadExposures(result: ReadCapabilityResult): readonly ReadExposure[] {
+  const exposures: ReadExposure[] = [];
+  const expose = (ref: ContextRef, complete = false) => exposures.push({ref,complete});
+  if (result.type === "search") {
+    for (const candidate of result.candidates) {
+      expose({kind:candidate.kind,id:candidate.id});
+      expose({kind:"thought",id:candidate.thoughtId});
+    }
+  } else if (result.type === "thought" && result.thought) {
+    const thought = result.thought;
+    expose({kind:"thought",id:thought.id},true);
+    for (const id of [...(thought.parentId === null ? [] : [thought.parentId]),...thought.sourceIds]) expose({kind:"thought",id});
+  } else if (result.type === "connection-read" && result.connection) {
+    const connection = result.connection;
+    expose({kind:"connection",id:connection.id},true);
+    for (const id of [connection.fromId,connection.toId,...connection.sourceIds]) expose({kind:"thought",id});
+  } else if (result.type === "response" && result.response) {
+    expose({kind:"response",id:result.response.id},true);
+    for (const id of result.response.thoughtIds) expose({kind:"thought",id});
+  }
+  return exposures;
+}
+
 /** Read only. The caller must authorize the request and persist any evidence in the same transaction. */
 export class SqliteCapabilityReads {
   private readonly rejection: RejectionService;
@@ -32,37 +56,20 @@ export class SqliteCapabilityReads {
 
   read(request: ReadCapabilityRequest): ScopedCapabilityRead {
     if (!this.db.inTransaction) throw new Error("Scoped capability reads require a transaction");
-    const exposures: ReadExposure[] = [];
-    const expose = (ref: ContextRef, complete = false) => exposures.push({ref,complete});
+    let result: ReadCapabilityResult;
     if (request.capability === "search") {
       const candidates = this.search.query(scope,request.arguments.query).results.map(({kind,id,thoughtId,title,author,snippet}) => ({kind,id,thoughtId,title,author,snippet}));
-      for (const candidate of candidates) {
-        expose({kind:candidate.kind,id:candidate.id});
-        expose({kind:"thought",id:candidate.thoughtId});
-      }
-      return { result: { type:"search", candidates }, exposures };
-    }
-    if (request.capability === "readThought") {
+      result = { type:"search", candidates };
+    } else if (request.capability === "readThought") {
       const thought = this.rejection.listThoughts(scope).find(item => item.id === request.arguments.id) ?? null;
-      if (thought) {
-        expose({kind:"thought",id:thought.id},true);
-        for (const id of [...(thought.parentId === null ? [] : [thought.parentId]),...thought.sourceIds]) expose({kind:"thought",id});
-      }
-      return { result: { type:"thought", thought }, exposures };
-    }
-    if (request.capability === "readConnection") {
+      result = { type:"thought", thought };
+    } else if (request.capability === "readConnection") {
       const connection = this.rejection.listConnections(scope).find(item => item.id === request.arguments.id) ?? null;
-      if (connection) {
-        expose({kind:"connection",id:connection.id},true);
-        for (const id of [connection.fromId,connection.toId,...connection.sourceIds]) expose({kind:"thought",id});
-      }
-      return { result: { type:"connection-read", connection }, exposures };
+      result = { type:"connection-read", connection };
+    } else {
+      const response = this.rejection.getResponse(scope,request.arguments.id);
+      result = { type:"response", response };
     }
-    const response = this.rejection.getResponse(scope,request.arguments.id);
-    if (response) {
-      expose({kind:"response",id:response.id},true);
-      for (const id of response.thoughtIds) expose({kind:"thought",id});
-    }
-    return { result: { type:"response", response }, exposures };
+    return { result, exposures: capabilityReadExposures(result) };
   }
 }
