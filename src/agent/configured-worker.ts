@@ -157,6 +157,7 @@ export class ConfiguredRunWorker implements SupervisedWorker {
   }
   tick(runId: string): Promise<void> { return this.worker.tick(runId,() => this.beforePoll(runId)); }
   retireWeave<T>(runId: string, commit: () => T): Promise<T> { return this.worker.retireWeave(runId,commit); }
+  allowsContextualCallback(runId: string): boolean { return this.worker.allowsContextualCallback(runId); }
   stopLocalTracking<T>(runId:string,commit:()=>T):Promise<T> { return this.worker.stopLocalTracking(runId,commit); }
   searchRetention(): SqliteSearchRetention | null { return this.worker.searchRetention(); }
   onSearchCleanupAvailable(notify: () => void): () => void { return this.worker.onSearchCleanupAvailable(notify); }

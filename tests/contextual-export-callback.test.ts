@@ -104,7 +104,7 @@ function setup(options: {asyncReceipt?: boolean} = {}) {
   const selectedAuthority: ContextualExportAuthority = options.asyncReceipt
     ? { ...authority, async saveReceipt() {} }
     : authority;
-  const reads = new ContextualExportReads(db,selectedAuthority,logger);
+  const reads = new ContextualExportReads(db,selectedAuthority,logger,id => id === "fixture-run");
   const titles = new TitleService(new SqliteTitleRepository(db,undefined,logger));
   app.route("/",createContextualToolsRoute({credential,reads,logger}));
   const invoke = (body: unknown = invocation, token: string | null = credential) => {

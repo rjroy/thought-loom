@@ -1,6 +1,46 @@
 import type { Database } from "bun:sqlite";
 import { migrateRunReceipts } from "./run-receipt-schema";
 import { migrateAgenticExports } from "./agentic-export-schema";
+import type { ExecutionOwnerId } from "./execution-owner";
+import { immediate } from "./transaction";
+
+export const contextualProtocol = "contextual-v1";
+export type ContextualOwnerMutation = "admit" | "claim" | "receipt" | "revoke";
+export type ContextualStopMutation = "stop" | "local-stop";
+
+export function hasContextualRunProtocol(db: Database): boolean {
+  return db.query<{name:string},[]>("PRAGMA main.table_info(runs)").all().some(column => column.name === "execution_protocol");
+}
+
+export function isContextualRun(db: Database, runId: string): boolean {
+  return hasContextualRunProtocol(db) && db.query("SELECT 1 FROM main.runs WHERE id=CAST(? AS TEXT) AND execution_protocol=?")
+    .get(new TextEncoder().encode(runId),contextualProtocol) !== null;
+}
+
+export function requireContextualForeignKeys(db: Database): void {
+  if (db.query<{foreign_keys:number},[]>("PRAGMA foreign_keys").get()?.foreign_keys !== 1) {
+    throw new Error("Contextual authority requires SQLite foreign keys");
+  }
+}
+
+type ContextualWriteScope =
+  | { readonly operation: ContextualOwnerMutation; readonly executionOwnerId: ExecutionOwnerId }
+  | { readonly operation: ContextualStopMutation; readonly executionOwnerId: null };
+
+/** Internal only: use the existing target-scoped window, which cannot survive the outer commit. */
+export function withContextualWriteScope<T>(db: Database, runId: string, scope: ContextualWriteScope, action: () => T): T {
+  if (!db.inTransaction) throw new Error("Contextual mutation requires its owning transaction");
+  requireContextualForeignKeys(db);
+  const {operation,executionOwnerId} = scope;
+  return immediate(db, () => {
+    db.run("INSERT INTO main.contextual_mutation_scope(run_id,operation,execution_owner_id) VALUES (?,?,?)",[runId,operation,executionOwnerId]);
+    const result = action();
+    const closed = db.run("DELETE FROM main.contextual_mutation_scope WHERE run_id=? AND operation=? AND execution_owner_id IS ?",
+      [runId,operation,executionOwnerId]);
+    if (closed.changes !== 1) throw new Error("Contextual mutation window changed");
+    return result;
+  });
+}
 
 /** Schema-only helper. The authoritative core migration owns its transaction and connection setup. */
 export function migrateRunSchema(db: Database): void {
@@ -76,7 +116,7 @@ export function migrateRunSchema(db: Database): void {
     CREATE TRIGGER IF NOT EXISTS run_context_immutable_delete BEFORE DELETE ON run_context
     BEGIN SELECT RAISE(ABORT,'exposed context immutable'); END;
   `);
-  migrateSteps(db,columns.some(column => column.name === "native_state"));
+  migrateSteps(db,columns.some(column => column.name === "native_state"),columns.some(column => column.name === "execution_protocol"));
   migrateRunReceipts(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS agent_bindings (
@@ -92,7 +132,7 @@ export function migrateRunSchema(db: Database): void {
   migrateAgenticExports(db);
 }
 
-function migrateSteps(db: Database, hasLegacyNativeState: boolean): void {
+function migrateSteps(db: Database, hasLegacyNativeState: boolean, hasContextualProtocol: boolean): void {
   const schema = db.query("SELECT sql FROM sqlite_schema WHERE type='table' AND name='run_steps'").get() as { sql: string } | null;
   const stagedResults = schema !== null && /CHECK\s*\(\s*result_json\s+IS\s+NULL\s+OR\s+state\s*=\s*'processed'\s*\)/i.test(schema.sql);
   const stagedGuidance = stagedResults && db.query<{name:string},[]>("PRAGMA table_info(run_steps)").all().some(column => column.name === "guidance");
@@ -130,12 +170,14 @@ function migrateSteps(db: Database, hasLegacyNativeState: boolean): void {
       CASE WHEN ${native}='completed' THEN 'completed'
         WHEN ${native}='running' OR r.status IN ('submitting','running') THEN 'submitting'
         WHEN r.status IN ('uncertain','interrupted') THEN 'uncertain' ELSE 'prepared' END,
-      ${native} FROM runs r WHERE NOT EXISTS (SELECT 1 FROM run_steps s WHERE s.run_id=r.id)`);
+      ${native} FROM runs r WHERE NOT EXISTS (SELECT 1 FROM run_steps s WHERE s.run_id=r.id)
+      ${hasContextualProtocol ? "AND r.execution_protocol='legacy'" : ""}`);
   if (hasLegacyNativeState) {
     db.exec("DROP TRIGGER IF EXISTS runs_native_completion_durable; ALTER TABLE runs DROP COLUMN native_state");
   }
   db.exec(`
-    CREATE TRIGGER IF NOT EXISTS runs_prepare_initial_step AFTER INSERT ON runs BEGIN
+    CREATE TRIGGER IF NOT EXISTS runs_prepare_initial_step AFTER INSERT ON runs
+    ${hasContextualProtocol ? "WHEN NEW.execution_protocol='legacy'" : ""} BEGIN
       INSERT INTO run_steps (run_id,position,prompt_id,state,native_state) VALUES (NEW.id,0,NEW.prompt_id,'prepared','unknown');
     END;
     CREATE TRIGGER IF NOT EXISTS run_steps_ordered_insert BEFORE INSERT ON run_steps

@@ -25,6 +25,7 @@ import type { SearchAdmissionFact, SearchCleanupIdentity, SearchCleanupObservati
 import { SqliteSearchRetention } from "../storage/search-retention";
 import { assertRunNotRestoreFenced, isRunRestoreFenced } from "../storage/restore-fences";
 import { assertRunLocallyTracked, isRunLocallyStopped } from "../storage/local-work-stop-fence";
+import { isContextualRun } from "../storage/run-schema";
 import { SqliteEvolveExecution } from "../storage/evolve-execution";
 import { initialIdeasPrompt, ideasResultPrompt } from "./evolve-prompts";
 import { extractModelReplyJson } from "./model-reply-json";
@@ -155,7 +156,8 @@ export class RunWorker {
     this.cleanup = new SqliteSearchCleanup(db,dependencies.executionOwner,this.logger);
   }
   tick(runId: string, beforePoll?: () => Promise<void>): Promise<void> {
-    if (this.paused || !this.dependencies.native || this.retirements.has(runId) || this.localStops.has(runId)) return Promise.resolve();
+    if (this.paused || !this.dependencies.native || this.retirements.has(runId) || this.localStops.has(runId) ||
+        isContextualRun(this.dependencies.db,runId)) return Promise.resolve();
     const existing = this.flights.get(runId);
     if (existing) return existing.cleanupTail;
     // Defer execution until the in-flight entry exists; simultaneous polls share one boundary, not two submissions.
@@ -535,6 +537,8 @@ export class RunWorker {
   }
   /** Trusted retention hook; this is not cancellation or a change to execution ownership. */
   forgetSearchClock(runId: string): void { this.searchClock.forget(runId); }
+  /** The contextual broker checks this after request parsing, immediately before its synchronous work. */
+  allowsContextualCallback(runId: string): boolean { return !this.paused && !this.localStops.has(runId); }
   /** Gate synchronously, then join the captured execution AND cleanup tail; never await a newly-created lane or self. */
   stopLocalTracking<T>(runId:string,commit:()=>T):Promise<T> {
     const preceding=this.localStops.get(runId), flight=this.flights.get(runId);

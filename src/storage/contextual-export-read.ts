@@ -9,7 +9,7 @@ import { scopedRunVisibility } from "./run-fences";
 import { immediate } from "./transaction";
 
 export type ExportReadCapability = "search" | "readThought" | "readConnection" | "readResponse";
-export const exportReadGrants: readonly ExportReadCapability[] = ["search","readThought","readConnection","readResponse"];
+export const exportReadGrants: readonly ExportReadCapability[] = Object.freeze(["search","readThought","readConnection","readResponse"]);
 
 export interface ContextualInvocation {
   readonly rootSessionId: string;
@@ -71,16 +71,25 @@ export function contextualReadRequest(capability: unknown, args: unknown): ReadC
 export class ContextualExportReads {
   private readonly reads: SqliteCapabilityReads;
   private readonly rejection: RejectionService;
-  constructor(private readonly db: Database, private readonly authority: ContextualExportAuthority, logger: Logger) {
+  constructor(private readonly db: Database, private readonly authority: ContextualExportAuthority, logger: Logger,
+    private readonly allowsCallback: (runId: string) => boolean) {
+    if (typeof allowsCallback !== "function") throw new TypeError("Contextual callback gate is required");
     this.reads = new SqliteCapabilityReads(db,logger);
     this.rejection = new RejectionService(new SqliteRejectionRepository(db,logger));
+  }
+
+  private grant(invocation: ContextualInvocation): ContextualExportGrant {
+    const grant = grantFor(this.authority,invocation);
+    // Use the same worker's lane as Stop local tracking. No callback work can yield inside invoke().
+    if (this.allowsCallback(grant.runId) !== true) throw new ContextualReadRefusal("fenced");
+    return grant;
   }
 
   invoke(invocation: ContextualInvocation): ReadCapabilityResult {
     // A savepoint cannot make a result durable before its caller's outer commit.
     if (this.db.inTransaction) throw new ContextualReadRefusal("fenced");
     return immediate(this.db,() => {
-      const grant = grantFor(this.authority,invocation);
+      const grant = this.grant(invocation);
       const receipt = this.authority.receipt(grant,invocation);
       let result: ReadCapabilityResult;
       if (receipt) {
@@ -94,11 +103,11 @@ export class ContextualExportReads {
         const visible = scopedRunVisibility(this.rejection);
         if (capabilityReadExposures(result).some(({ref}) => visible(ref) === null)) throw new ContextualReadRefusal("fenced");
       } else {
-        result = this.reads.read(invocation.request).result;
+        result = readCapabilityResult(invocation.request,this.reads.read(invocation.request).result);
         const saved = this.authority.saveReceipt(grant,invocation,{request:invocation.request,result});
         if (saved !== "saved") throw new ContextualReadRefusal("fenced");
       }
-      const current = grantFor(this.authority,invocation);
+      const current = this.grant(invocation);
       if (current.runId !== grant.runId || current.inputId !== grant.inputId || current.claimGeneration !== grant.claimGeneration) {
         throw new ContextualReadRefusal("fenced");
       }

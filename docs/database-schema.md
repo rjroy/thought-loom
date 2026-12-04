@@ -522,6 +522,47 @@ retains that append-only receipt/fence even after the run is gone.
 
 Delete rechecks eligibility in one immediate transaction, authorizes `deleting`, and removes the report, issued membership, operation receipts, reply bookkeeping/drafts, context, binding and all steps (including retained prompt/result/report copies), then the exact restore run fence. The final guarded run deletion consumes the remaining intent witness. Unexpected search/import ownership refuses deletion. Any failure rolls back the entire purge and preserves a preceding local Stop acknowledgement. Core migration installs the combined export/search delete guards after all schema foundations, retaining independent search ownership rules. Knowledge, referenced canonical responses, media, shared execution-owner registry rows, local-stop decisions and unrelated runs/fences are untouched. No deletion-specific tombstone or content-bearing diagnostics are retained. Backup validation refuses a persisted `deleting` disposition. This is logical local deletion, not provider, downloaded-file, backup-history or SQLite free-page/WAL erasure.
 
+### Internal contextual Export read fixture
+
+Normal migration and restore do **not** install this schema. On an isolated,
+owned file only, [`initializeContextualSchema`](../src/storage/contextual-schema.ts)
+requires a real registered execution lease after core migration. It adds an
+immutable `runs.execution_protocol` (`legacy` by default, or `contextual-v1`).
+Only the internal [contextual Export authority](../src/storage/contextual-export-authority.ts)
+admits contextual runs. They have no legacy steps, context witnesses, or reports.
+Compatible run migration skips them; a separately named persistent step trigger
+blocks legacy backfill SQL. The existing closed backup inventory refuses this
+experimental schema; do not initialize it on data that needs capture or restore.
+
+| Table | Purpose |
+| --- | --- |
+| `contextual_admissions` | One immutable prepared input per run. The run fixes the root session and input IDs; the admission stores exact UTF-8 input bytes, their SHA-256 and the preparing execution owner. Preparing does not grant reads. |
+| `contextual_claims` | Append-only `(run_id, generation)` confirmations correlate the exact admission to a current lease. A replacement lease must observe matching inbox or history evidence even if the old lease confirmed admission. The recovery API does not return input bytes or authorize resending. |
+| `contextual_read_receipts` | Immutable canonical request and typed result per `(run_id, assistant_message_id, tool_call_id)`; the run fixes the root and input part of this key. The original claim generation is attribution, not replay identity. |
+| `contextual_read_dependencies` | Per-receipt scoped content references, including exposed parent/source IDs, connection endpoints, explicit connection IDs, and every associated thought of a returned response, including snippet matches. A deferred FK and the callback's top-level transaction keep the receipt and dependency set together. These rows do not attest delivery or full reads. |
+| `contextual_revocations` | Append-only local denial. Rejection of an exposed thought or connection latches denial in the rejection transaction; restoration cannot remove it. Explicit revocation does not claim remote cancellation. |
+| `contextual_mutation_scope`, `contextual_commit_barrier` | Run- and operation-specific SQL write window. Agent writes require the leased execution owner. Trusted user Stop operations can only narrow authority; their windows do not carry a native execution owner. A deferred FK to a permanently empty table prevents an open window from committing. Independent triggers block legacy writes to contextual run state and its legacy step/effect tables. This is a compatibility fence, not protection against an administrator changing SQLite schema or connection settings. |
+
+Ordinary Export Stop uses the stored run status, without projecting a legacy
+step. For an active run it records local revocation, advances the generation
+and marks interruption with cancellation pending. It does not interrupt or
+settle native work. Stop local tracking instead commits local revocation and
+the immutable `local_work_stops` receipt together, without changing generation
+or cancellation evidence. Keyed receipt replay is unchanged. Restore-fenced
+contextual runs stay inert; earlier rejection revocation is never overwritten.
+Contextual export deletion is unavailable.
+
+The broker checks the current lease, claim, stored restore/local-stop fences and
+dependency eligibility before returning fresh or replayed results. It requires
+an explicit synchronous callback gate from the worker that owns `stopLocalTracking`
+(pass `id => worker.allowsContextualCallback(id)`). Request parsing can wait,
+but after entering the synchronous broker there is no separate async callback
+lane to join. Legacy supervisor and direct worker dispatch skip contextual
+runs. There is no daemon callback mount, contextual native cleanup/completion,
+or report publication.
+Use a fresh owned database if an earlier fixture schema lacks these guards.
+Do not enable mixed-store admission before lifecycle and compatibility proof.
+
 ## Markdown import storage foundation
 
 These tables, internal adapters and the lossless Markdown parser exist. The [`import driver`](../src/agent/import-driver.ts) schedules a shared [`import worker`](../src/agent/import-worker.ts): local structural processing without agent configuration, or restricted initial segmentation with the configured standard model/variant. User-only HTTP routes use the command and inspection contracts without exposing raw storage. [`domain/markdown-import.ts`](../src/domain/markdown-import.ts) exposes the range/manifest, parser, admission, report and inspection contracts. [`storage/markdown-import.ts`](../src/storage/markdown-import.ts) owns admission, private input, durable partition choice and finalization; [`import-inspection.ts`](../src/storage/import-inspection.ts) owns deliberately scoped user inspection. Unconfigured scans claim only pending holders with a durable choice or an untouched initial queued/prepared/unknown step without an envelope or later steps. A binding does not exclude that never-submitted path when the exact prepared input is retained; bound rows with missing historical input remain excluded. Finalization retains the binding and truthful prepared/unknown journal, and proven never-submitted cancellation settles locally without a native client. Configured scans also observe existing submitted identities and settle terminal pending cancellation, including completed imports, without reopening execution authority. Neither path infers terminal failure from unknown native history. Terminal local cancellation can settle only when the existing import journal proves no submission.
