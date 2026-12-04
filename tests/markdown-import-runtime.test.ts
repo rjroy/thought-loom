@@ -289,6 +289,7 @@ class ImportClient implements PublicClient {
   readonly sessions = new Map<string, NativeSession>();
   readonly messages = new Map<string, NativeMessage[]>();
   readonly prompts: Parameters<PublicClient["prompt"]>[0][] = [];
+  formatOutput: (output: object) => string = output => JSON.stringify(output);
   constructor(private readonly cuts: readonly string[]) {}
   async serverInfo() { return { version: "99.0.0-fixture" }; }
   async sessionCreate(input: Parameters<PublicClient["sessionCreate"]>[0]): Promise<NativeSession> {
@@ -309,7 +310,7 @@ class ImportClient implements PublicClient {
     const output = isImport ? { version: 1, kind: "segmentation", cuts: this.cuts } : { version: 1, kind: "complete", reply: "no findings" };
     const n = messages.length * 10 + 10;
     messages.push({ id: input.id, type: "user", time: { created: n }, text: input.text },
-      { id: `assistant-${input.id}`, type: "assistant", time: { created: n + 1, completed: n + 2 }, content: [{ type: "text", text: JSON.stringify(output) }], finish: "stop" },
+      { id: `assistant-${input.id}`, type: "assistant", time: { created: n + 1, completed: n + 2 }, content: [{ type: "text", text: this.formatOutput(output) }], finish: "stop" },
       { id: `idle-${input.id}`, type: "idle", time: { created: n + 3 }, outcome: "succeeded" });
     return { id: input.id, sessionID: input.sessionID, type: "user", payload: { text: input.text }, delivery: "queue", time: { created: n } };
   }
@@ -402,6 +403,38 @@ async function drive(timer: Awaited<ReturnType<typeof configured>>, predicate: (
   for (let i = 0; i < limit && !predicate(); i++) await timer.pulse();
   expect(predicate()).toBe(true);
 }
+
+for (const mode of ["wrapped", "ambiguous", "invalid"] as const) test(`structured import ${mode} retains original native evidence`, async () => owned(async ({ path, db, imports, sources }) => {
+  const bytes = encode("# First\nAlpha café\n\n# Second\nBeta");
+  const cuts = prepareMarkdown(bytes).manifest.cuts;
+  const first = cuts[0], last = cuts.at(-1);
+  if (!first || !last) throw new Error("Missing fixture cuts");
+  const client = new ImportClient([first.id, last.id]);
+  const selection = JSON.stringify({ version: 1, kind: "segmentation", cuts: [first.id, last.id] });
+  const output = mode === "wrapped" ? `Private wrapper café\n\`\`\`JSON\r\n${selection}\r\n\`\`\`\nFinished` :
+    mode === "ambiguous" ? `Private wrapper\n${selection}\n${selection}` :
+      `Private wrapper\n\`\`\`json\n{"version":1,"kind":"segmentation","cuts":["foreign"]}\n\`\`\``;
+  client.formatOutput = value => "kind" in value && value.kind === "segmentation" ? output : JSON.stringify(value);
+  const batch = imports.createBatch("user", "wrapped"), file = imports.admitFile("user", batch.id, "file", "owned.md", bytes);
+  if (!file.runId) throw new Error("Missing import run");
+  const logs: LogRecord[] = [];
+  const timer = await configured(path, client, false, record => logs.push(record));
+  try {
+    await drive(timer, () => imports.file("user", batch.id, file.id)?.state === "imported");
+    const result = imports.file("user", batch.id, file.id);
+    expect(result?.segmentation).toEqual(mode === "wrapped" ? { method: "ai", reason: null } : { method: "structural", reason: "ai-invalid" });
+    if (!result?.documentId) throw new Error("Missing import document");
+    const expectedThoughtCount = mode === "wrapped" ? 1 : 2;
+    expect(result.thoughtCount).toBe(expectedThoughtCount);
+    expect(db.query("SELECT count(*) AS n FROM thoughts WHERE import_document_id=?").get(result.documentId)).toEqual({ n: expectedThoughtCount });
+    expect(new SqliteImportInspection(db, sources).raw(history, result.documentId)).toEqual(bytes);
+    const row = db.query("SELECT result_json AS result FROM run_steps WHERE run_id=?").get(file.runId) as { result: string };
+    const saved = JSON.parse(row.result) as { evidence: { outputByteLength: number; outputSha256: string } };
+    expect(saved.evidence).toMatchObject({ outputByteLength: encode(output).length, outputSha256: createHash("sha256").update(output).digest("hex") });
+    expect(JSON.stringify(logs)).not.toContain("Private wrapper");
+    expect(JSON.stringify(logs)).not.toContain(selection);
+  } finally { await timer.daemon.stop(); }
+}), 5000);
 
 test.each(["failed", "empty", "malformed", "invalid-cuts"] as const)("configured %s terminal response retains source via structural fallback", async reply => owned(async ({ path, db, imports, sources }) => {
   const bytes = encode("---\ntitle: private\n---\n# One\nAlpha\n\n# Two\nBeta"), client = new FailureClient(reply);

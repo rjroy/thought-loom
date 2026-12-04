@@ -16,6 +16,7 @@ import type { AgentBinding, ImportObservation, PersistedPrompt } from "./opencod
 import { assertImportRunNotRestoreFenced, isImportRunRestoreFenced } from "../storage/import-authority";
 import { isRestoreFenced, isRunRestoreFenced } from "../storage/restore-fences";
 import { assertRunLocallyTracked, isRunLocallyStopped } from "../storage/local-work-stop-fence";
+import { extractModelReplyJson } from "./model-reply-json";
 
 export interface ImportNative {
   bindingFor(run: RunRecord): Promise<AgentBinding>;
@@ -296,8 +297,17 @@ export class MarkdownImportWorker {
     let segmentation: Segmentation={method:"structural",reason:observed.state==="terminal-failure" ? "ai-failed" : "ai-invalid"};
     let cuts=prepared.fallbackCuts;
     if (observed.state==="terminal-completion" && observed.evidence.finish==="stop") {
-      try { cuts=validateMarkdownSelection(prepared.manifest,observed.output); segmentation={method:"ai",reason:null}; }
-      catch (error) { if (!(error instanceof ValidationError)) throw error; }
+      const selected=extractModelReplyJson(observed.output);
+      if ("reason" in selected) this.logger.warning("[import worker] structured reply fallback",{runId:run.id,kind:"import",reason:selected.reason});
+      else {
+        try {
+          cuts=validateMarkdownSelection(prepared.manifest,selected.candidate); segmentation={method:"ai",reason:null};
+          if (selected.source!=="bare") this.logger.info("[import worker] wrapped envelope parsed",{runId:run.id,kind:"import",wrapKind:selected.source});
+        } catch (error) {
+          if (!(error instanceof ValidationError)) throw error;
+          this.logger.warning("[import worker] structured reply fallback",{runId:run.id,kind:"import",reason:"invalid-envelope"});
+        }
+      }
     }
     const evidence: ImportEvidence={...observed.evidence,state:observed.state};
     return this.choose(owner,ready.source,prepared,cuts,segmentation,evidence);

@@ -138,6 +138,17 @@ test("configured selective send executes once and a zero-save reply survives res
   expect(f.client.prompts.length).toBe(count);
 }));
 
+test("wrapped ideas-only completion publishes its reply without wrapper text", async () => fixture(async f => {
+  const { anchor, base } = await setup(f);
+  const before = thoughts(f.path);
+  f.client.formatOutput = output => `Reply follows\n${JSON.stringify(output)}\nEnd`;
+  f.replies.push({ reply: "Owned selective reply", selections: [] });
+  const { admission } = await send(f, base, "wrapped", anchor, "Owned question");
+  const { turn } = await completed(f, base, admission.turn.id);
+  expect(turn).toMatchObject({ reply: "Owned selective reply", saves: [] });
+  expect(thoughts(f.path)).toEqual(before);
+}));
+
 test("bounded transcript and receipt pages retain large replies and every manual save", async () => fixture(async f => {
   const { anchor, base } = await setup(f);
   // JSON expands these valid non-NUL characters sixfold. The page budget must

@@ -48,6 +48,7 @@ class Client implements PublicClient {
   exportSourceId = "";
   exportWrite: { capability: string; arguments: Record<string, unknown> } | null = null;
   readonly exportProposals: string[] = [];
+  formatOutput: (output: object) => string = output => JSON.stringify(output);
   async serverInfo() { if (this.unavailable) throw new Error(`offline ${secret}`); return { version: "99.0.0-fixture" }; }
   async sessionCreate(input: Parameters<PublicClient["sessionCreate"]>[0]): Promise<NativeSession> {
     const session: NativeSession = { id: input.id, location: input.location, model: input.model, permissions: input.permissions, metadata: input.metadata };
@@ -78,7 +79,7 @@ class Client implements PublicClient {
     if (job.kind === "export" && turn === 1 && this.exportWrite) this.exportProposals.push(this.exportWrite.capability);
     const n = messages.length * 10 + 10;
     messages.push({ id: input.id, type: "user", time: { created: n }, text: input.text },
-      { id: `assistant-${input.id}`, type: "assistant", time: { created: n + 1, completed: n + 2 }, content: [{ type: "text", text: JSON.stringify(output) }], finish: "stop" },
+      { id: `assistant-${input.id}`, type: "assistant", time: { created: n + 1, completed: n + 2 }, content: [{ type: "text", text: this.formatOutput(output) }], finish: "stop" },
       { id: `idle-${input.id}`, type: "idle", time: { created: n + 3 }, outcome: "succeeded" });
     return { id: input.id, sessionID: input.sessionID, type: "user", payload: { text: input.text }, delivery: "queue", time: { created: n } };
   }
@@ -181,6 +182,29 @@ test("agentic export searches, fully reads and downloads cited Markdown without 
     expect(historical.text).toBe(report.text);
     expect((await markdown(daemon, `/exports/agentic/${runId}`, ai)).status).toBe(403);
     expect(JSON.stringify(events)).not.toContain(secret);
+  } finally { await bounded(daemon.stop(), "stop"); }
+}));
+
+test("wrapped agentic export preserves Markdown and code fences inside the report", async () => fixture(async dir => {
+  const path = join(dir, "wrapped-export.sqlite"); seedExport(path);
+  const client = new Client(); client.exportSourceId = "export-source";
+  const reportText = "# Owned report\n\n```ts\nconst text = \"{value}\";\n```\n";
+  client.formatOutput = output => {
+    const payload = "kind" in output && output.kind === "report" ? { ...output, markdown: reportText } : output;
+    return `Result follows\n\`\`\`json\n${JSON.stringify(payload)}\n\`\`\`\nEnd`;
+  };
+  const timer = controlled(client);
+  const daemon = await bounded(startDaemon({ dbPath: path, port: 0, credentials: { user, ai }, agent }, () => {}, timer.deps), "start");
+  try {
+    const before = snapshot(path);
+    const admitted = await call(daemon, "/exports/agentic", "POST", { request: "Owned report" });
+    const runId = string(object(object(admitted.data).run).id);
+    await progress(daemon, timer, async () => object((await call(daemon, `/runs/${runId}`)).data).status === "completed");
+    const report = await markdown(daemon, `/exports/agentic/${runId}`);
+    expect(report.status).toBe(200);
+    expect(report.text).toContain(reportText.trim());
+    expect(report.text).not.toContain("Result follows");
+    expect(snapshot(path)).toEqual(before);
   } finally { await bounded(daemon.stop(), "stop"); }
 }));
 
