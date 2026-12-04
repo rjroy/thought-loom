@@ -118,6 +118,122 @@ export function correlateHistory(sessionId: string, prompts: readonly PersistedP
   return output === null ? {state:"uncertain"} : {state:"completed",output};
 }
 
+export type ContextualExportCapability = "search" | "readThought" | "readConnection" | "readResponse" | "submit_report";
+interface ContextualExportOccurrence {
+  readonly assistantMessageId: string;
+  readonly callId: string;
+}
+export type ContextualExportReceipt = ContextualExportOccurrence & {readonly capability: ContextualExportCapability; readonly outcome?: never};
+export type ContextualExportToolReceipt = ContextualExportReceipt |
+  (ContextualExportOccurrence & {readonly capability:"submit_report"; readonly outcome:"no-effect-refusal"});
+export type ContextualExportObservation =
+  | {readonly state:"pending"|"running"|"uncertain"|"quarantined"|"invalid"}
+  | {readonly state:"completed";readonly report:ContextualExportReceipt};
+
+/**
+ * The caller must first verify the endpoint, owned root session, input and effective
+ * narrow policy, then supply the exact trusted catalog names and committed receipts
+ * for that same run and input. A successful submit_report receipt means a valid
+ * stage; a recorded no-effect refusal must match a native error, never a stage.
+ * Tool array order is not callback commit order. No model argument, history fact or legacy
+ * AgentBinding grants authority. Completion is evidence for a later fenced
+ * finalizer, which must recheck live authority, eligibility and report dependencies.
+ */
+export function correlateContextualExportHistory(input: {
+  readonly sessionId: string;
+  readonly prompt: PersistedPrompt;
+  readonly messages: readonly NativeMessage[];
+  readonly inbox: readonly NativeInboxItem[];
+  readonly active: Readonly<Record<string,unknown>>;
+  readonly names: Readonly<Record<ContextualExportCapability,string>>;
+  readonly receipts: readonly ContextualExportToolReceipt[];
+}): ContextualExportObservation {
+  const {sessionId,prompt,messages,inbox,active,names,receipts} = input;
+  const capabilities: readonly ContextualExportCapability[] = ["search","readThought","readConnection","readResponse","submit_report"];
+  const nativeNames = capabilities.map(capability => names[capability]);
+  if (!sessionId.trim() || !prompt.promptId.trim() || nativeNames.some(name => typeof name !== "string" || !name.trim()) ||
+      new Set(nativeNames).size !== capabilities.length) return {state:"quarantined"};
+
+  const key = (assistantId: string, callId: string) => JSON.stringify([assistantId,callId]);
+  const expected = new Map<string,ContextualExportToolReceipt>();
+  for (const receipt of receipts) {
+    if (!receipt.assistantMessageId?.trim() || !receipt.callId?.trim() ||
+        !capabilities.includes(receipt.capability) ||
+        (receipt.outcome !== undefined && (receipt.outcome !== "no-effect-refusal" || receipt.capability !== "submit_report"))) {
+      return {state:"quarantined"};
+    }
+    const id = key(receipt.assistantMessageId,receipt.callId);
+    if (expected.has(id)) return {state:"quarantined"};
+    expected.set(id,receipt);
+  }
+
+  // Inspect all available facts for definite conflicts before resolving incomplete
+  // evidence or the shared pending/running gates.
+  const correlated = correlateTurn(sessionId,[prompt],messages,inbox,active,true);
+  if (correlated.state === "quarantined") return correlated;
+  const seen = new Set<string>();
+  const userIndex = messages.findIndex(message => message.type === "user");
+  const admitted = userIndex >= 0 ? messages[userIndex] : undefined;
+  let previous = -Infinity, uncertain = false, failed = false, unmatched = false, reports = 0;
+  let report: ContextualExportReceipt | undefined;
+  for (const [index,message] of messages.entries()) {
+    if (message.type === "user" && (message.id !== prompt.promptId || message.text !== prompt.input || message.unsafe)) return {state:"quarantined"};
+    if (message.time.created < previous) uncertain = true;
+    previous = message.time.created;
+    if (message.type === "other") {
+      if (message.nativeType === "shell" || message.nativeType === "tool" || message.nativeType === "synthetic") return {state:"quarantined"};
+      uncertain = true;
+    }
+    if (message.type !== "assistant") continue;
+    if (userIndex < 0 || index < userIndex) uncertain = true;
+    if (message.unsafe || message.error) failed = true;
+    if (message.contextualAmbiguous) uncertain = true;
+    if (!message.hasTools) {
+      if (message.tools?.length) return {state:"quarantined"};
+      if (message.finish === "tool-calls") uncertain = true;
+      continue;
+    }
+    if (!message.tools?.length) { uncertain = true; continue; }
+    for (const tool of message.tools) {
+      if (!tool.callId?.trim() || !tool.name?.trim()) { uncertain = true; continue; }
+      const id = key(message.id,tool.callId);
+      if (seen.has(id)) return {state:"quarantined"};
+      seen.add(id);
+      const receipt = expected.get(id);
+      if (!nativeNames.includes(tool.name) || (receipt && names[receipt.capability] !== tool.name)) return {state:"quarantined"};
+      if (!receipt) unmatched = true;
+      if (receipt?.outcome === "no-effect-refusal") {
+        if (tool.status === "completed") return {state:"quarantined"};
+        if (tool.status !== "error") uncertain = true;
+        continue;
+      }
+      if (tool.status === "error") failed = true;
+      else if (tool.status !== "completed") uncertain = true;
+      if (receipt?.capability === "submit_report") { report = receipt; reports++; }
+    }
+  }
+
+  if (correlated.state !== "idle") return correlated;
+  if (userIndex !== 0 || !admitted || admitted.type !== "user") return {state:"uncertain"};
+  const boundaries = correlated.turn.filter(message => message.type === "assistant" || message.type === "idle");
+  const terminal = boundaries.at(-1), final = boundaries.at(-2);
+  if (terminal?.type !== "idle" || boundaries.filter(message => message.type === "idle").length !== 1) return {state:"uncertain"};
+  for (const message of correlated.turn) {
+    if (message.type !== "assistant") continue;
+    if (message.time.created < admitted.time.created || typeof message.time.completed !== "number" ||
+        !Number.isFinite(message.time.completed) || message.time.completed < message.time.created ||
+        message.time.completed > terminal.time.created) uncertain = true;
+  }
+  if (unmatched) return {state:"quarantined"};
+  if (seen.size !== expected.size || uncertain) return {state:"uncertain"};
+  if (failed || reports > 1) return {state:"invalid"};
+  if (terminal.error || terminal.outcome === "failed" || terminal.outcome === "interrupted") return {state:"invalid"};
+  if (terminal.outcome !== "succeeded" || final?.type !== "assistant" || final.hasTools ||
+      final.finish !== "stop" || typeof final.time.completed !== "number" || !Number.isFinite(final.time.completed) ||
+      final.time.completed < final.time.created || final.time.completed > terminal.time.created) return {state:"uncertain"};
+  return report ? {state:"completed",report} : {state:"invalid"};
+}
+
 /** Cancellation needs terminal execution facts for every dispatched input, not a successful protocol reply. */
 export function cancellationHistorySettled(sessionId: string, prompts: readonly PersistedPrompt[], messages: readonly NativeMessage[],
   inbox: readonly NativeInboxItem[], active: Readonly<Record<string,unknown>>, binding: AgentBinding): boolean {

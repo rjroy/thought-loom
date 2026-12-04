@@ -171,6 +171,21 @@ export class SqliteAgenticExports extends SqliteRunAggregate implements AgenticE
     try { return {row,report:Object.freeze({runId,markdown:row.markdown,sources:exportSources(JSON.parse(row.sources))})}; }
     catch { throw new RunConflictError("Invalid retained export report"); }
   }
+  private readContextual(runId: string): ExportReport | null {
+    const row = this.db.query<{id:string;markdown:Uint8Array;sources:string},[Uint8Array,string]>(
+      `SELECT r.id,p.markdown_bytes AS markdown,p.sources_json AS sources
+         FROM main.runs r JOIN main.contextual_export_publications p ON p.run_id=r.id
+         JOIN main.contextual_report_stages s ON s.run_id=r.id AND s.assistant_message_id=p.stage_assistant_message_id
+           AND s.tool_call_id=p.stage_tool_call_id
+         JOIN main.contextual_export_native_bindings b ON b.run_id=r.id
+         WHERE r.id=CAST(? AS TEXT) AND r.execution_protocol=? AND r.kind='export'
+           AND r.status='completed' AND r.cancellation_state='none' AND r.generation=p.claim_generation+1`).get(bytes(runId),contextualProtocol);
+    if (!row) return null;
+    try {
+      return Object.freeze({runId:row.id,markdown:new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(row.markdown),
+        sources:exportSources(JSON.parse(row.sources))});
+    } catch { throw new RunConflictError("Invalid retained export report"); }
+  }
   finalize(claim: Claim, promptId: string): ExportReport {
     return this.guarded("finalize export report",claim,(run,visible) => {
       if (run.kind !== "export") throw new RunForbiddenError();
@@ -205,6 +220,7 @@ export class SqliteAgenticExports extends SqliteRunAggregate implements AgenticE
     if (actor !== "user") throw new RunForbiddenError();
     nonEmpty(runId,"runId");
     // Deliberate human history access: later rejection cannot rewrite this immutable artifact or expose it to AI.
-    return this.transaction("read export report",runId,() => this.read(runId)?.report ?? null);
+    return this.transaction("read export report",runId,() =>
+      isContextualRun(this.db,runId) ? this.readContextual(runId) : this.read(runId)?.report ?? null);
   }
 }

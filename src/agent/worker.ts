@@ -1,5 +1,6 @@
 import { createLogger, type Logger } from "../logging";
 import type { Database } from "bun:sqlite";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { isAbsolute } from "node:path";
 import { recordedSubjectCancellationSafe } from "../storage/run-cancellation";
 import { RunConflictError, RunFenceError, RunNotFoundError, type Claim, type RunKind, type RunRecord, type RunSources } from "../domain/run";
@@ -104,6 +105,14 @@ class WorkerBindings extends SqliteAgentBindings {
 }
 const terminal = (run: RunRecord): boolean => ["completed","interrupted","failed"].includes(run.status);
 interface RunFlight { readonly execution: Promise<void>; readonly cleanupTail: Promise<void>; retired: boolean }
+export interface ContextualFinalizationTarget {
+  readonly db: Database;
+  readonly lease: ExecutionOwnerLease;
+  readonly runId: string;
+}
+export interface ContextualExportFinalizationLane {
+  runContextualFinalization<T>(target: ContextualFinalizationTarget, work: (allowsFinalization: () => boolean) => Promise<T>): Promise<T>;
+}
 type CancellationRetryCategory = "native-pending" | "binding-conflict" | "authority-fenced" | "native-unavailable" | "local-failure";
 interface CancellationRetry {
   readonly generation: number;
@@ -115,7 +124,7 @@ const CANCELLATION_RETRY_INITIAL_MS = 2_000;
 const CANCELLATION_RETRY_MAX_MS = 60_000;
 
 /** Manual polling seam; the daemon supervisor owns scheduling and can drive independent runs. */
-export class RunWorker {
+export class RunWorker implements ContextualExportFinalizationLane {
   private readonly logger: Logger;
   private readonly bindings: WorkerBindings;
   private readonly runs: SqliteRunRepository;
@@ -129,6 +138,7 @@ export class RunWorker {
   private readonly evolve: SqliteEvolveExecution;
   private readonly owners = new Map<string,Claim>();
   private readonly flights = new Map<string,RunFlight>();
+  private readonly contextualWork = new AsyncLocalStorage<RunFlight>();
   // Technical cadence only. Durable journals remain authoritative; a new worker reconciles immediately after restart.
   private readonly cancellationRetries = new Map<string,CancellationRetry>();
   private readonly retirements = new Map<string,Promise<unknown>>();
@@ -539,9 +549,35 @@ export class RunWorker {
   forgetSearchClock(runId: string): void { this.searchClock.forget(runId); }
   /** The contextual broker checks this after request parsing, immediately before its synchronous work. */
   allowsContextualCallback(runId: string): boolean { return !this.paused && !this.localStops.has(runId); }
+  /** Register the full contextual continuation before entering native observation. There is no native cleanup tail. */
+  async runContextualFinalization<T>(
+    {db,lease,runId}: ContextualFinalizationTarget, work: (allowsFinalization: () => boolean) => Promise<T>,
+  ): Promise<T> {
+    if (db !== this.dependencies.db || lease !== this.dependencies.executionOwner ||
+        !isContextualRun(db,runId) || this.flights.has(runId)) {
+      throw new RunFenceError("Contextual finalization lane is unavailable");
+    }
+    this.localFence(runId);
+    const allowsFinalization = () => this.flights.get(runId) === flight && !flight.retired && this.allowsContextualCallback(runId);
+    const operation = Promise.resolve().then(() => {
+      if (!allowsFinalization()) throw new RunFenceError("Contextual finalization lane closed");
+      this.localFence(runId);
+      return this.contextualWork.run(flight,() => work(allowsFinalization));
+    }).finally(() => {
+      if (this.flights.get(runId) === flight) this.flights.delete(runId);
+    });
+    // Only the caller receives the outcome; Stop and shutdown join settlement without starting cleanup.
+    const joined = operation.then(() => {},() => {});
+    const flight: RunFlight = {execution:joined,cleanupTail:joined,retired:false};
+    this.flights.set(runId,flight);
+    return operation;
+  }
   /** Gate synchronously, then join the captured execution AND cleanup tail; never await a newly-created lane or self. */
   stopLocalTracking<T>(runId:string,commit:()=>T):Promise<T> {
     const preceding=this.localStops.get(runId), flight=this.flights.get(runId);
+    if (flight && this.contextualWork.getStore() === flight) {
+      return Promise.reject(new RunFenceError("Contextual observation cannot join itself"));
+    }
     const operation=Promise.resolve().then(async () => {
       if (preceding) await preceding.catch(() => {});
       if (flight) await flight.cleanupTail.catch(() => {});
@@ -591,7 +627,9 @@ export class RunWorker {
   /** Join actual execution and serialized cleanup tails after admission is paused, including direct non-supervisor ticks. */
   async drain(): Promise<readonly PromiseSettledResult<void>[]> {
     if (!this.paused) throw new RunConflictError("Worker drain requires pause");
-    return Promise.allSettled([...this.flights.values()].map(flight => flight.cleanupTail));
+    const flights = [...this.flights.values()], current = this.contextualWork.getStore();
+    if (current && flights.includes(current)) throw new RunFenceError("Contextual observation cannot join itself");
+    return Promise.allSettled(flights.map(flight => flight.cleanupTail));
   }
   /** Local shutdown only: never a user Stop. */
   pause(): void {

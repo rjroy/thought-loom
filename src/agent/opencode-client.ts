@@ -1,7 +1,7 @@
 import { OpenCode, isSessionNotFoundError, type SessionInfo, type SessionMessageInfo, type SessionInboxInfo } from "@opencode/client";
 import { AgentBindingError, validateServiceUrl } from "./binding";
 import { AgentSessionMissingError, AgentUncertainError } from "./errors";
-import type { NativeInboxItem, NativeMessage, NativeSession, PublicClient, ResolvedAgentService } from "./opencode-adapter";
+import type { NativeInboxItem, NativeMessage, NativeSession, NativeToolFact, PublicClient, ResolvedAgentService } from "./opencode-adapter";
 
 // Per-HTTP-request transport timeout. It neither interrupts model execution nor imposes an effort budget.
 const requestOptions = () => ({signal:AbortSignal.timeout(10_000)});
@@ -27,10 +27,11 @@ function inboxItem(value: SessionInboxInfo): NativeInboxItem {
   return {id:value.id,sessionID:value.sessionID,type:"user",payload:{text:value.payload.text},delivery:value.delivery,time:{created:value.time.created}};
 }
 
-function assistant(value: Extract<SessionMessageInfo,{type:"assistant"}>): NativeMessage {
+function assistant(value: Extract<SessionMessageInfo,{type:"assistant"}>, contextual = false): NativeMessage {
   if (!Array.isArray(value.content)) throw new AgentBindingError("Unexpected native assistant context");
   const content: {type:"text";text:string}[] = [];
-  let unsafe = false, hasTools = false;
+  let unsafe = false, hasTools = false, contextualAmbiguous = false;
+  const tools: NativeToolFact[] = [];
   for (const item of value.content) {
     if (!item || typeof item !== "object") { unsafe = true; continue; }
     switch (item.type) {
@@ -39,22 +40,44 @@ function assistant(value: Extract<SessionMessageInfo,{type:"assistant"}>): Nativ
         else content.push({type:"text",text:item.text});
         break;
       case "reasoning": break; // Known private reasoning is not application output.
-      case "tool": hasTools = true; break;
-      default: break; // Opaque native parts are not application reply text.
+      case "tool": {
+        hasTools = true;
+        if (contextual) {
+          const status = item.state?.status;
+          tools.push({callId:typeof item.id === "string" ? item.id : "",name:typeof item.name === "string" ? item.name : "",
+            status:status === "streaming" || status === "running" || status === "completed" || status === "error" ? status : "unknown"});
+        }
+        break;
+      }
+      default: if (contextual) contextualAmbiguous = true; break; // Legacy output still ignores opaque parts.
     }
   }
   return {id:value.id,type:"assistant",time:{created:value.time.created,...(value.time.completed === undefined ? {} : {completed:value.time.completed})},
-    content,...(hasTools ? {hasTools:true as const} : {}),...(value.finish === undefined ? {} : {finish:value.finish}),
-    ...(value.error ? {error:true} : {}),...(unsafe ? {unsafe:true} : {})};
+    content,...(hasTools ? {hasTools:true as const,...(contextual ? {tools} : {})} : {}),...(value.finish === undefined ? {} : {finish:value.finish}),
+    ...(value.error ? {error:true} : {}),...(unsafe ? {unsafe:true} : {}),
+    ...(contextualAmbiguous ? {contextualAmbiguous:true as const} : {})};
 }
 
-function message(value: SessionMessageInfo): NativeMessage {
+function message(value: SessionMessageInfo, contextual = false): NativeMessage {
   if (value.type === "user") return {id:value.id,type:"user",text:value.text,time:{created:value.time.created},
     ...(value.files?.length || value.agents?.length || value.skills?.length || Object.keys(value.metadata ?? {}).length ? {unsafe:true} : {})};
   if (value.type === "idle") return {id:value.id,type:"idle",time:{created:value.time.created},outcome:value.outcome,...(value.error ? {error:true} : {})};
-  if (value.type === "assistant") return assistant(value);
+  if (value.type === "assistant") return assistant(value,contextual);
   // Do not silently discard synthetic inputs, compaction, switches, shells, or other untracked native context.
   return {id:value.id,type:"other",nativeType:value.type,time:{created:value.time.created}};
+}
+
+/**
+ * Separate reader for a caller that has already verified the owned root, endpoint
+ * and restricted contextual policy. It preserves no tool arguments or results.
+ * SDK assistant.id and assistant.content[].id are the host message and call IDs.
+ */
+export function createPublicContextualHistoryReader(config: ResolvedAgentService): PublicClient["history"] {
+  const client = OpenCode.make({baseUrl:validateServiceUrl(config.url),headers:connectionHeaders(config)});
+  return input => request(async () => {
+    const page = await client.message.list(input,requestOptions());
+    return {data:page.data.map(value => message(value,true)),cursor:page.cursor.next == null ? {} : {next:page.cursor.next}};
+  });
 }
 
 function connectionHeaders(config: ResolvedAgentService): Headers {
@@ -86,7 +109,7 @@ export function createPublicClient(config: ResolvedAgentService): PublicClient {
     inbox:input => request(async () => (await client.session.inbox.list(input,requestOptions())).map(inboxItem)),
     history:input => request(async () => {
       const page = await client.message.list(input,requestOptions());
-      return {data:page.data.map(message),cursor:page.cursor.next == null ? {} : {next:page.cursor.next}};
+      return {data:page.data.map(value => message(value)),cursor:page.cursor.next == null ? {} : {next:page.cursor.next}};
     }),
     active:() => request(() => client.session.active(requestOptions())),
     cancelInbox:input => request(() => client.session.inbox.cancel(input,requestOptions())),

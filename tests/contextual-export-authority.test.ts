@@ -37,9 +37,9 @@ async function open(path: string) {
     const rejection = new RejectionService(new SqliteRejectionRepository(db,logger));
     const titles = new TitleService(new SqliteTitleRepository(db,undefined,logger));
     const worker = new RunWorker({db,...sources,executionOwner:lease});
+    const reads = new ContextualExportReads(db,authority,logger,worker.allowsContextualCallback.bind(worker));
     const app = new Hono();
-    app.route("/",createContextualToolsRoute({credential:token,
-      reads:new ContextualExportReads(db,authority,logger,worker.allowsContextualCallback.bind(worker)),logger}));
+    app.route("/",createContextualToolsRoute({credential:token,reads,logger}));
     const invoke = (body: unknown = invocation) => app.request("/internal/contextual-tools/invoke",{
       method:"POST",headers:{authorization:`Bearer ${token}`,"content-type":"application/json"},body:JSON.stringify(body),
     });
@@ -51,7 +51,7 @@ async function open(path: string) {
       expect(db.query("SELECT * FROM run_context WHERE run_id=? AND full_read=1").all(runId)).toEqual([]);
     };
     let closed = false;
-    return {db,lease,authority,rejection,titles,worker,store:new SqliteStore(db),invoke,knowledge,noLegacy,
+    return {db,lease,authority,rejection,titles,worker,reads,store:new SqliteStore(db),invoke,knowledge,noLegacy,
       close() { if (!closed) { db.close(); lease.release(); closed = true; } }};
   } catch (error) { db.close(); lease.release(); throw error; }
 }
@@ -169,6 +169,97 @@ test("prepared admission and retained read reconcile across a replacement lease 
     expect(await current.json()).toMatchObject({type:"thought",thought:{id:"visible",title:"Current title"}});
     reopened.noLegacy();
   } finally { reopened.close(); }
+}));
+
+test.each([
+  {label:"small",markdown:"# Owned findings\n\nNo relevant sources.",wide:false},
+  {label:"wide CRLF with internal fences",markdown:`# Owned findings\r\n\r\n\`\`\`typescript\r\n${"const synthetic = 42;\r\n".repeat(900)}\`\`\`\r\n`,wide:true},
+])("submit_report stages a $label Markdown report without publishing", async ({markdown,wide}) => fixture(async f => {
+  const identity = prepare(f);
+  f.authority.confirmAdmission({...identity,source:"native-ack"});
+  const agents = new SqliteAgentRuns(f.db,sources);
+  expect(agents.report(runId)).toBeNull();
+  const request = {...invocation,capability:"submit_report",arguments:{markdown,source_ids:[]}};
+  if (wide) expect(new TextEncoder().encode(JSON.stringify(request)).length).toBeGreaterThan(16384);
+  const before = f.knowledge();
+  const response = await f.invoke(request);
+  expect(response.status).toBe(200);
+  const text = await response.text();
+  expect(text.length).toBeLessThan(2048);
+  expect(text).not.toContain(markdown);
+  expect(text).not.toContain("Owned findings");
+  if (wide) expect(text).not.toContain("const synthetic = 42");
+  expect(JSON.parse(text)).toMatchObject({type:"report-staged"});
+  expect(agents.report(runId)).toBeNull();
+  expect(f.db.query("SELECT * FROM export_reports WHERE run_id=?").all(runId)).toEqual([]);
+  expect(f.knowledge()).toEqual(before);
+  f.noLegacy();
+}));
+
+test("only complete assembled read evidence authorizes a cited staged report and seals the turn", async () => fixture(async f => {
+  const identity = prepare(f);
+  f.authority.confirmAdmission({...identity,source:"native-ack"});
+  const before = f.knowledge();
+  const read = await f.invoke();
+  expect(read.status).toBe(200);
+  const output = await read.text();
+  expect(JSON.parse(output)).toMatchObject({type:"thought",thought:{id:"visible",text:"synthetic eligible thought"}});
+  const markdown = "# Owned report\r\n\r\n```ts\r\nconst x = 1;\r\n```\r\n";
+  const report = {...invocation,toolCallId:"report-call",capability:"submit_report",arguments:{markdown,source_ids:["visible"]}};
+  expect((await f.invoke(report)).status).toBe(409);
+  expect(f.db.query("SELECT * FROM contextual_thought_deliveries WHERE run_id=?").all(runId)).toEqual([]);
+  const evidence = {rootSessionId:root,inputId:identity.inputId,assemblyId:"owned-assembly",
+    results:[{assistantMessageId:invocation.assistantMessageId,toolCallId:invocation.toolCallId,output}]};
+  for (const invalid of [output.slice(0,-1),JSON.stringify({type:"thought",thought:{id:"visible",text:"synthetic eligible thought"}})]) {
+    expect(() => f.reads.recordAssembledContext({...evidence,results:[{...evidence.results[0],output:invalid}]})).toThrow();
+    expect((await f.invoke(report)).status).toBe(409);
+    expect(f.db.query("SELECT * FROM contextual_thought_deliveries WHERE run_id=?").all(runId)).toEqual([]);
+  }
+  f.reads.recordAssembledContext(evidence);
+  expect(f.db.query("SELECT thought_id AS id FROM contextual_thought_deliveries WHERE run_id=?").all(runId)).toEqual([{id:"visible"}]);
+  expect((await f.invoke({...report,toolCallId:invocation.toolCallId})).status).toBe(409);
+  const corrected = {...report,toolCallId:"corrected-report-call"};
+  const staged = await f.invoke(corrected);
+  expect(staged.status).toBe(200);
+  expect(await staged.json()).toEqual({type:"report-staged"});
+  const stored = f.db.query<{markdown:Uint8Array},[string]>("SELECT markdown_bytes AS markdown FROM contextual_report_stages WHERE run_id=?").get(runId);
+  expect(stored && Buffer.from(stored.markdown)).toEqual(Buffer.from(markdown));
+  expect(f.db.query("SELECT thought_id AS id FROM contextual_report_sources WHERE run_id=? ORDER BY position").all(runId)).toEqual([{id:"visible"}]);
+  expect(new SqliteAgentRuns(f.db,sources).report(runId)).toBeNull();
+  expect(f.db.query("SELECT * FROM export_reports WHERE run_id=?").all(runId)).toEqual([]);
+  const replay = await f.invoke(corrected);
+  expect(replay.status).toBe(200);
+  expect(await replay.json()).toEqual({type:"report-staged"});
+  expect((await f.invoke({...corrected,arguments:{...corrected.arguments,markdown:markdown+"changed"}})).status).toBe(409);
+  expect((await f.invoke({...corrected,toolCallId:"second-report"})).status).toBe(409);
+  expect((await f.invoke()).status).toBe(409);
+  expect((await f.invoke({...invocation,toolCallId:"new-read"})).status).toBe(409);
+  expect(f.knowledge()).toEqual(before);
+  f.noLegacy();
+}));
+
+test("fault staging a cited report rolls back its source links and allows a retry", async () => fixture(async f => {
+  const identity = prepare(f);
+  f.authority.confirmAdmission({...identity,source:"native-ack"});
+  const read = await f.invoke();
+  expect(read.status).toBe(200);
+  f.reads.recordAssembledContext({rootSessionId:root,inputId:identity.inputId,assemblyId:"owned-assembly",
+    results:[{assistantMessageId:invocation.assistantMessageId,toolCallId:invocation.toolCallId,output:await read.text()}]});
+  f.db.exec(`CREATE TRIGGER fixture_stage_failure BEFORE INSERT ON contextual_report_stages
+    BEGIN SELECT RAISE(ABORT,'owned stage failure'); END`);
+  const report = {...invocation,toolCallId:"report-call",capability:"submit_report",
+    arguments:{markdown:"# Synthetic report",source_ids:["visible"]}};
+  const before = f.knowledge();
+  expect((await f.invoke(report)).status).toBe(500);
+  expect(f.db.query("SELECT * FROM contextual_report_sources WHERE run_id=?").all(runId)).toEqual([]);
+  expect(f.db.query("SELECT * FROM contextual_report_stages WHERE run_id=?").all(runId)).toEqual([]);
+  expect(f.knowledge()).toEqual(before);
+  f.db.exec("DROP TRIGGER fixture_stage_failure");
+  const retry = await f.invoke(report);
+  expect(retry.status).toBe(200);
+  expect(await retry.json()).toEqual({type:"report-staged"});
+  expect(new SqliteAgentRuns(f.db,sources).report(runId)).toBeNull();
+  f.noLegacy();
 }));
 
 test("contextual callback cannot disclose when the worker gate is omitted", async () => fixture(async f => {

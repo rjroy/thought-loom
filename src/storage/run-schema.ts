@@ -5,7 +5,7 @@ import type { ExecutionOwnerId } from "./execution-owner";
 import { immediate } from "./transaction";
 
 export const contextualProtocol = "contextual-v1";
-export type ContextualOwnerMutation = "admit" | "claim" | "receipt" | "revoke";
+export type ContextualOwnerMutation = "admit" | "claim" | "receipt" | "revoke" | "deliver" | "stage" | "publish";
 export type ContextualStopMutation = "stop" | "local-stop";
 
 export function hasContextualRunProtocol(db: Database): boolean {

@@ -6,7 +6,7 @@ import { normalizeBinding, validateServiceUrl } from "./binding";
 import { AgentUnavailableError } from "./errors";
 import { OpenCodeAdapter, type AgentBinding, type PublicClient, type ResolvedAgentService } from "./opencode-adapter";
 import type { SupervisedWorker } from "./supervisor";
-import { RunWorker, type ConnectionScreeningPort, type WorkerNative } from "./worker";
+import { RunWorker, type ConnectionScreeningPort, type ContextualFinalizationTarget, type WorkerNative } from "./worker";
 import { SqliteAgentBindings } from "../storage/agent-binding";
 import { SqliteRunRepository } from "../storage/run";
 import { SqliteAgenticExports } from "../storage/agentic-export";
@@ -158,6 +158,9 @@ export class ConfiguredRunWorker implements SupervisedWorker {
   tick(runId: string): Promise<void> { return this.worker.tick(runId,() => this.beforePoll(runId)); }
   retireWeave<T>(runId: string, commit: () => T): Promise<T> { return this.worker.retireWeave(runId,commit); }
   allowsContextualCallback(runId: string): boolean { return this.worker.allowsContextualCallback(runId); }
+  runContextualFinalization<T>(target: ContextualFinalizationTarget, work: (allowsFinalization: () => boolean) => Promise<T>): Promise<T> {
+    return this.worker.runContextualFinalization(target,work);
+  }
   stopLocalTracking<T>(runId:string,commit:()=>T):Promise<T> { return this.worker.stopLocalTracking(runId,commit); }
   searchRetention(): SqliteSearchRetention | null { return this.worker.searchRetention(); }
   onSearchCleanupAvailable(notify: () => void): () => void { return this.worker.onSearchCleanupAvailable(notify); }
