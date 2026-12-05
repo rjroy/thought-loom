@@ -3,7 +3,6 @@ import type { Database } from "bun:sqlite";
 import { assertRestoreFenceSchema } from "../storage/restore-fences-schema";
 import { recordedSubjectCancellationSafeSql } from "../storage/run-cancellation";
 import { localRunStoppedSql } from "../storage/local-work-stop-fence";
-import { hasContextualRunProtocol } from "../storage/run-schema";
 
 const concurrency=8;
 
@@ -59,7 +58,6 @@ export class RunSupervisor {
     const table = source === "runs" ? "runs" : "search_native_cleanup";
     cursor.through ??= (this.dependencies.db.query(`SELECT COALESCE(MAX(rowid),0) AS n FROM ${table}`).get() as {n:number}).n;
     const sql = source === "runs" ? `SELECT r.id,r.rowid AS position FROM runs r WHERE r.kind IN ('weave','evolve','export','search') AND
-      ${hasContextualRunProtocol(this.dependencies.db) ? "r.execution_protocol='legacy' AND " : ""}
       (r.status IN ('queued','submitting','running','uncertain') OR (r.status IN ('completed','interrupted','failed') AND r.cancellation_state='pending')
          OR (r.kind IN ('weave','evolve') AND r.status IN ('interrupted','failed') AND r.cancellation_state='settled' AND NOT ${recordedSubjectCancellationSafeSql}))
       AND NOT EXISTS(SELECT 1 FROM main.restore_fences rf WHERE rf.entity_kind='run' AND rf.entity_id=r.id)

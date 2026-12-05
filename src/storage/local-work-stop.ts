@@ -7,7 +7,6 @@ import { createLogger } from "../logging";
 import { isRunRestoreFenced } from "./restore-fences";
 import { isImportOwnerRestoreFenced } from "./import-authority";
 import { immediate } from "./transaction";
-import { stopContextualExport } from "./agentic-export";
 
 const bytes=(id:string):Uint8Array => new TextEncoder().encode(id);
 interface FileIdentity {readonly id:string;readonly importId:string;readonly runId:string|null;readonly generation:string|null;readonly waitingOnFileId:string|null;readonly outcome:string|null}
@@ -94,22 +93,15 @@ export class SqliteLocalWorkStops {
             ? this.db.query<{id:string},[Uint8Array]>("SELECT id FROM markdown_import_files WHERE run_id=CAST(? AS TEXT)").get(bytes(expected.id))?.id ?? null : null;
           const row:LocalStopRecord={target_kind:target.type,target_id:target.id,request_key:key,identity_json:protocolJson(expected),
             stopped_at:this.sources.now(),run_id:runId,import_file_id:fileId};
-           const receipt=localStopReceipt(row);
-           const recordReceipt=() => {
-             this.db.run(`INSERT INTO local_work_stops(target_kind,target_id,request_key,identity_json,stopped_at,run_id,import_file_id)
-               VALUES (?,CAST(? AS TEXT),?,?,?,CAST(? AS TEXT),CAST(? AS TEXT))`,
-               [row.target_kind,bytes(row.target_id),row.request_key,row.identity_json,row.stopped_at,runId === null ? null : bytes(runId),fileId === null ? null : bytes(fileId)]);
-           };
-           if (expected.type === "run" && expected.kind === "export" &&
-               stopContextualExport(this.db,expected.id,{operation:"local-stop",recordReceipt}) === "stopped") {
-             return {receipt,replayed:false};
-           }
-           // Dedicated local transitions: no draft publication, native cancellation intent, sibling cascade or journal rewriting.
+          const receipt=localStopReceipt(row);
+          // Dedicated local transitions: no draft publication, native cancellation intent, sibling cascade or journal rewriting.
           if (runId !== null) this.db.run(`UPDATE runs SET status='interrupted' WHERE id=CAST(? AS TEXT)
             AND status IN ('queued','submitting','running','uncertain')`,[bytes(runId)]);
           if (fileId !== null) this.db.run(`UPDATE markdown_import_files SET outcome='interrupted',reason_code='interrupted'
             WHERE id=CAST(? AS TEXT) AND outcome IS NULL`,[bytes(fileId)]);
-           recordReceipt();
+          this.db.run(`INSERT INTO local_work_stops(target_kind,target_id,request_key,identity_json,stopped_at,run_id,import_file_id)
+            VALUES (?,CAST(? AS TEXT),?,?,?,CAST(? AS TEXT),CAST(? AS TEXT))`,
+          [row.target_kind,bytes(row.target_id),row.request_key,row.identity_json,row.stopped_at,runId === null ? null : bytes(runId),fileId === null ? null : bytes(fileId)]);
           return {receipt,replayed:false};
         });
         this.logger.info("[background work] local stop recorded",{targetType:target.type,targetId:target.id,replayed:result.replayed,remoteState:"unknown"});
