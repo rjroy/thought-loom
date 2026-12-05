@@ -16,15 +16,9 @@ export { AgentUncertainError, AgentUnavailableError } from "./errors";
 export { createPublicClient } from "./opencode-client";
 export { requireAgentConfig, resolveAgentService } from "./service";
 export interface PersistedPrompt { readonly promptId: string; readonly input: string }
-/** Public native history facts only. These are not authorization or proof of delivery. */
-export interface NativeToolFact {
-  readonly callId: string;
-  readonly name: string;
-  readonly status: "streaming" | "running" | "completed" | "error" | "unknown";
-}
 export type NativeMessage =
   | { readonly id: string; readonly type: "user"; readonly time: { readonly created: number }; readonly text: string; readonly unsafe?: boolean }
-  | { readonly id: string; readonly type: "assistant"; readonly time: { readonly created: number; readonly completed?: number }; readonly content: readonly { readonly type: "text"; readonly text: string }[]; readonly hasTools?: true; readonly tools?: readonly NativeToolFact[]; readonly contextualAmbiguous?: true; readonly finish?: string; readonly error?: boolean; readonly unsafe?: boolean }
+  | { readonly id: string; readonly type: "assistant"; readonly time: { readonly created: number; readonly completed?: number }; readonly content: readonly { readonly type: "text"; readonly text: string }[]; readonly hasTools?: true; readonly finish?: string; readonly error?: boolean; readonly unsafe?: boolean }
   | { readonly id: string; readonly type: "idle"; readonly time: { readonly created: number }; readonly outcome: string; readonly error?: boolean }
   | { readonly id: string; readonly type: "other"; readonly nativeType: string; readonly time: { readonly created: number } };
 export interface NativeSession {

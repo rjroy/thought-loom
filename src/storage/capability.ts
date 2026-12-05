@@ -1,20 +1,23 @@
 import type { Database } from "bun:sqlite";
-import { capabilityOperation, parseCapabilityRequest, readCapabilityResult, type CapabilityDispatcher, type CapabilityResult, type ReadCapabilityRequest } from "../domain/capability";
+import { capabilityOperation, parseCapabilityRequest, readCapabilityResult, type CapabilityDispatcher, type CapabilityResult, type ReadCapabilityRequest, type ReadCapabilityResult } from "../domain/capability";
 import { RunConflictError, RunFenceError, RunForbiddenError, type Claim, type ContextRef, type RunSources } from "../domain/run";
 import { stepOperationScope } from "../domain/run-operations";
 import { protocolJson } from "../domain/run-protocol";
+import { SearchService } from "../domain/search";
 import { SqliteRunAggregate } from "./run-aggregate";
 import { SqliteRunOperations } from "./run-operations";
-import { SqliteCapabilityReads } from "./capability-read";
+import { SqliteSearchRepository } from "./search";
+
+const scope = { actor: "ai", mode: "normal" } as const;
 
 /** Extends run_context and the existing fenced transaction/effect boundary. */
 export class SqliteCapabilityDispatcher extends SqliteRunAggregate implements CapabilityDispatcher {
   private readonly operations: SqliteRunOperations;
-  private readonly reads: SqliteCapabilityReads;
+  private readonly search: SearchService;
   constructor(db: Database, sources: RunSources) {
     super(db,sources.logger);
     this.operations = new SqliteRunOperations(db,sources);
-    this.reads = new SqliteCapabilityReads(db,this.logger);
+    this.search = new SearchService(new SqliteSearchRepository(db,undefined,sources.logger));
   }
   dispatch(claim: Claim, promptId: string, input: unknown): CapabilityResult {
     return this.guarded("dispatch capability",claim,run => {
@@ -42,9 +45,7 @@ export class SqliteCapabilityDispatcher extends SqliteRunAggregate implements Ca
         // The discriminated write cases have already been handled; check the remaining read shape.
         const read = this.readRequest(request);
         if (step.result !== null) return readCapabilityResult(read,step.result);
-        const scoped = this.reads.read(read);
-        for (const exposure of scoped.exposures) this.track(run.id,exposure.ref,exposure.complete);
-        result = scoped.result;
+        result = this.read(run.id,read);
       }
       const encoded = protocolJson(result);
       if (step.result !== null && protocolJson(step.result) !== encoded) throw new RunConflictError("Dispatched capability result differs");
@@ -55,6 +56,30 @@ export class SqliteCapabilityDispatcher extends SqliteRunAggregate implements Ca
   private readRequest(request: ReturnType<typeof parseCapabilityRequest>): ReadCapabilityRequest {
     if (request.capability === "search" || request.capability === "readThought" || request.capability === "readConnection" || request.capability === "readResponse") return request;
     throw new RunForbiddenError();
+  }
+  private read(runId: string, request: ReadCapabilityRequest): ReadCapabilityResult {
+    const rejection = this.rejection();
+    if (request.capability === "search") {
+      const candidates = this.search.query(scope,request.arguments.query).results.map(({kind,id,thoughtId,title,author,snippet}) => ({kind,id,thoughtId,title,author,snippet}));
+      for (const candidate of candidates) {
+        this.track(runId,{kind:candidate.kind,id:candidate.id});
+        this.track(runId,{kind:"thought",id:candidate.thoughtId});
+      }
+      return { type: "search", candidates };
+    }
+    if (request.capability === "readThought") {
+      const thought = rejection.listThoughts(scope).find(item => item.id === request.arguments.id) ?? null;
+      if (thought) this.trackThought(runId,thought);
+      return { type: "thought", thought };
+    }
+    if (request.capability === "readConnection") {
+      const connection = rejection.listConnections(scope).find(item => item.id === request.arguments.id) ?? null;
+      if (connection) this.trackConnection(runId,connection);
+      return { type: "connection-read", connection };
+    }
+    const response = rejection.getResponse(scope,request.arguments.id);
+    if (response) this.trackResponse(runId,response);
+    return { type: "response", response };
   }
   fullReadWitnesses(runId: string): readonly ContextRef[] {
     return this.db.query("SELECT kind,ref_id AS id FROM run_context WHERE run_id=? AND full_read=1 ORDER BY rowid").all(runId) as ContextRef[];

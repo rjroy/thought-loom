@@ -3,7 +3,7 @@ import type { AgentRunRepository, AgentRunView, EvolveAdmission, OrdinaryAgentRu
 import { RunAdmissionService, RunConflictError, RunNotFoundError, type RunSources } from "../domain/run";
 import { SqliteRunRepository } from "./run";
 import type { ExportIntent, ExportReport } from "../domain/agentic-export";
-import { contextualExportRunView, SqliteAgenticExports } from "./agentic-export";
+import { SqliteAgenticExports } from "./agentic-export";
 import { createLogger, type Logger } from "../logging";
 import { logCommittedInterruption } from "./run-fences";
 import { evolveRunView } from "./evolve-records";
@@ -22,7 +22,7 @@ export class SqliteAgentRuns implements AgentRunRepository {
   }
   private read(id: string): AgentRunView | null {
     const run = this.runs.get(id);
-    if (!run) return contextualExportRunView(this.db,id);
+    if (!run) return null;
     if (run.kind === "search") return null; // Search-specific public status/Stop DTOs belong to their later route scope.
     if (run.kind === "import") {
       const file=this.db.query("SELECT id AS fileId,import_id AS importId FROM markdown_import_files WHERE run_id=?").get(id) as {fileId:string;importId:string}|null;
