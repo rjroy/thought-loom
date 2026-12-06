@@ -21,13 +21,24 @@ export const searchCleanupTable = `CREATE TABLE search_native_cleanup (
 /** These owned definitions change deliberately; all other cleanup indexes/triggers survive migration verbatim. */
 export const searchCleanupGuardNames = ["search_native_cleanup_identity_immutable","search_native_cleanup_no_replace",
   "search_native_cleanup_owner","search_native_cleanup_transition","search_native_cleanup_settled_delete",
-  "search_native_cleanup_manifest","search_native_cleanup_proof"] as const;
+  "search_native_cleanup_manifest","search_native_cleanup_proof","search_native_cleanup_receipts_append"] as const;
 
 function object(value: string, keys: readonly string[]): string {
   return `(json_type(${value}) IS NOT 'object' OR (SELECT COUNT(*) FROM json_each(${value}))!=${keys.length}
     OR EXISTS (SELECT 1 FROM json_each(${value}) WHERE key NOT IN (${keys.map(key => `'${key}'`).join(",")})))`;
 }
 const manifest = "NEW.prompt_manifest_json";
+const manifestFields = ["version","runId","searchSessionId","nativeSessionId","fencedGeneration","setupOwnerId","steps"];
+const bindingFields = ["sessionId","serviceUrl","location","model","permissions","protocolVersion"];
+const native = `json_extract(${manifest},'$.version') IS 2`;
+const receiptPath = "$.receiptIdentities";
+const invalidReceipts = `(json_type(${manifest},'${receiptPath}') IS NOT 'array'
+  OR json_array_length(${manifest},'${receiptPath}')!=(SELECT COUNT(*) FROM native_workflow_tool_receipts WHERE run_id=NEW.run_id)
+  OR EXISTS (SELECT 1 FROM json_each(${manifest},'${receiptPath}') j WHERE
+    ${object("j.value",["messageId","toolCallId","tool"])}
+    OR NOT EXISTS (SELECT 1 FROM native_workflow_tool_receipts r WHERE r.run_id=NEW.run_id AND r.ordinal=CAST(j.key AS INTEGER)
+      AND r.message_id IS json_extract(j.value,'$.messageId') AND r.tool_call_id IS json_extract(j.value,'$.toolCallId')
+      AND r.tool IS json_extract(j.value,'$.tool'))))`;
 const focus = `(SELECT value FROM json_each(${manifest},'$.steps')
   ORDER BY (json_extract(value,'$.authorization')!='never-authorized') DESC,CAST(key AS INTEGER) DESC LIMIT 1)`;
 const uncertain = `EXISTS (SELECT 1 FROM json_each(${manifest},'$.steps') WHERE json_extract(value,'$.authorization')!='never-authorized')`;
@@ -42,8 +53,18 @@ const unqualified = `(NOT EXISTS (SELECT 1 FROM execution_owners WHERE id=json_e
 /** Necessary metadata checks only. SQL cannot verify a remote terminal certificate or a real joined execution flight. */
 export const searchCleanupGuards = `
   CREATE TRIGGER search_native_cleanup_identity_immutable BEFORE UPDATE OF rowid,_rowid_,oid,
-    run_id,session_id,binding_json,last_prompt_id,submit_owner,prompt_sha256,prompt_manifest_json ON search_native_cleanup
+    run_id,session_id,binding_json,last_prompt_id,submit_owner,prompt_sha256 ON search_native_cleanup
   BEGIN SELECT RAISE(ABORT,'search cleanup identity immutable'); END;
+  CREATE TRIGGER search_native_cleanup_receipts_append BEFORE UPDATE OF prompt_manifest_json ON search_native_cleanup
+  WHEN NOT (${native} AND json_extract(OLD.prompt_manifest_json,'$.version') IS 2 AND OLD.state IN ('pending','ownership-conflict')
+    AND NEW.state IS OLD.state AND NEW.drain_state IS OLD.drain_state AND NEW.admission_state IS OLD.admission_state
+    AND NEW.evidence_json IS OLD.evidence_json AND EXISTS (SELECT 1 FROM runs WHERE id=NEW.run_id AND cancellation_state='pending')
+    AND json_remove(${manifest},'${receiptPath}') IS json_remove(OLD.prompt_manifest_json,'${receiptPath}')
+    AND json_array_length(${manifest},'${receiptPath}')>json_array_length(OLD.prompt_manifest_json,'${receiptPath}')
+    AND NOT EXISTS (SELECT 1 FROM json_each(OLD.prompt_manifest_json,'${receiptPath}') j
+      WHERE json_extract(${manifest},'${receiptPath}['||j.key||']') IS NOT j.value)
+    AND NOT ${invalidReceipts})
+  BEGIN SELECT RAISE(ABORT,'search cleanup identity immutable or receipt append invalid'); END;
   CREATE TRIGGER search_native_cleanup_no_replace BEFORE INSERT ON search_native_cleanup
   WHEN EXISTS (SELECT 1 FROM search_native_cleanup WHERE rowid=NEW.rowid OR run_id=NEW.run_id)
   BEGIN SELECT RAISE(ABORT,'search cleanup cannot be replaced'); END;
@@ -57,7 +78,7 @@ export const searchCleanupGuards = `
   CREATE TRIGGER search_native_cleanup_manifest BEFORE INSERT ON search_native_cleanup
   WHEN NEW.prompt_manifest_json IS NULL OR NEW.state!='pending' OR NEW.drain_state='drained'
     OR NEW.evidence_json IS NOT NULL OR NEW.admission_state NOT IN ('never-submitted','uncertain')
-    OR ${object("NEW.binding_json",["sessionId","serviceUrl","location","model","permissions","protocolVersion"])}
+    OR (CASE WHEN ${native} THEN ${object("NEW.binding_json",[...bindingFields,"workflowAgent"])} ELSE ${object("NEW.binding_json",bindingFields)} END)
     OR ${object("json_extract(NEW.binding_json,'$.location')",["directory"])}
     OR json_type(NEW.binding_json,'$.model') IS NOT 'object'
     OR json_type(NEW.binding_json,'$.model.providerID') IS NOT 'text' OR json_type(NEW.binding_json,'$.model.id') IS NOT 'text'
@@ -66,9 +87,16 @@ export const searchCleanupGuards = `
     OR NOT EXISTS (SELECT 1 FROM json_each(NEW.binding_json,'$.permissions') WHERE json_extract(value,'$.action')='*'
       AND json_extract(value,'$.resource')='*' AND json_extract(value,'$.effect')='deny')
     OR EXISTS (SELECT 1 FROM json_each(NEW.binding_json,'$.permissions') j WHERE
-      ${object("j.value",["action","resource","effect"])} OR json_extract(j.value,'$.effect') IS NOT 'deny')
-    OR ${object(manifest,["version","runId","searchSessionId","nativeSessionId","fencedGeneration","setupOwnerId","steps"])}
-    OR json_extract(${manifest},'$.version') IS NOT 1 OR json_type(${manifest},'$.version') IS NOT 'integer'
+      ${object("j.value",["action","resource","effect"])} OR
+      (json_extract(j.value,'$.effect') IS NOT 'deny' AND NOT (${native} AND json_extract(j.value,'$.effect') IS 'allow'
+        AND json_extract(j.value,'$.action') GLOB 'thoughtloom_*' AND json_extract(j.value,'$.resource') IS '*')))
+    OR (CASE WHEN ${native} THEN ${object(manifest,[...manifestFields,"receiptIdentities"])} ELSE ${object(manifest,manifestFields)} END)
+    OR json_type(${manifest},'$.version') IS NOT 'integer' OR json_extract(${manifest},'$.version') NOT IN (1,2)
+    OR (${native} AND (json_extract(NEW.binding_json,'$.workflowAgent') IS NOT 'thoughtloom-search'
+      OR json_array_length(${manifest},'$.steps') IS NOT 1 OR ${invalidReceipts}
+      OR NOT EXISTS (SELECT 1 FROM native_workflow_tool_runs n JOIN agent_bindings b ON b.run_id=n.run_id
+        WHERE n.run_id=NEW.run_id AND n.agent='thoughtloom-search' AND n.operator_tools=0 AND n.permissions_json=b.permissions_json)))
+    OR (NOT (${native}) AND EXISTS (SELECT 1 FROM native_workflow_tool_runs WHERE run_id=NEW.run_id))
     OR json_type(${manifest},'$.runId') IS NOT 'text' OR json_extract(${manifest},'$.runId') IS NOT NEW.run_id
     OR json_type(${manifest},'$.searchSessionId') IS NOT 'text' OR json_extract(${manifest},'$.searchSessionId') IS NOT NEW.session_id
     OR json_type(${manifest},'$.nativeSessionId') IS NOT 'text'
@@ -132,10 +160,11 @@ export const searchCleanupGuards = `
     NEW.prompt_manifest_json IS NULL OR json_type(NEW.evidence_json) IS NOT 'object'
     OR json_extract(NEW.evidence_json,'$.version') IS NOT 1
     OR json_type(NEW.evidence_json,'$.drainOwnerId') IS NOT 'text'
-    OR NOT EXISTS (SELECT 1 FROM execution_owners setup JOIN execution_owners drainer
+     OR NOT EXISTS (SELECT 1 FROM execution_owners setup JOIN execution_owners drainer
       ON drainer.database_identity=setup.database_identity AND drainer.lease_protocol=setup.lease_protocol
       WHERE setup.id=json_extract(${manifest},'$.setupOwnerId') AND drainer.id=json_extract(NEW.evidence_json,'$.drainOwnerId'))
-    OR ${unqualified}
+     OR ${unqualified}
+     OR (${native} AND NEW.state='settled' AND EXISTS (SELECT 1 FROM runs WHERE id=NEW.run_id) AND ${invalidReceipts})
     OR ((NEW.admission_state='terminal' OR NEW.state='settled') AND ${uncertain} AND (
       NEW.admission_state!='terminal' OR json_type(NEW.evidence_json,'$.inboxEmpty') IS NOT 'true'
       OR json_type(NEW.evidence_json,'$.inactive') IS NOT 'true'

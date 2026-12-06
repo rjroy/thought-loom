@@ -8,7 +8,7 @@ import { TitleConflictError, TitleForbiddenError, TitleNotFoundError, type Title
 import type { SearchService } from "../domain/search";
 import { SimpleExportNotFoundError, type SimpleExportService } from "../domain/simple-export";
 import { createLogger, type Logger } from "../logging";
-import { AgentNotConfiguredError, type AgentService } from "../domain/agent";
+import { AgentExportUnavailableError, AgentNotConfiguredError, type AgentService } from "../domain/agent";
 import { RunConflictError, RunFenceError, RunForbiddenError, RunNotFoundError } from "../domain/run";
 import { ImportConflictError, ImportForbiddenError, ImportNotFoundError, ImportPreservationError, type ImportInspectionRepository, type MarkdownImportRepository } from "../domain/markdown-import";
 import { createMarkdownImportRoutes } from "./markdown-import-routes";
@@ -30,6 +30,7 @@ import { createBackgroundWorkRoutes } from "./background-work-routes";
 import type { LocalStopController } from "../domain/local-work-stop";
 import { EvolveConflictError, EvolveNotFoundError, EvolvePageSizeError, type EvolveSessions } from "../domain/evolve-sessions";
 import { createEvolveSessionRoutes } from "./evolve-session-routes";
+import { createExportToolRoutes, exportCallbackPath, exportToolPrefix, isExportCallbackPath, type ExportToolCallbacks } from "./export-tool-routes";
 
 export interface BoundaryEvent {
   readonly phase: "attempt" | "outcome";
@@ -53,6 +54,7 @@ export interface AppOptions {
   readonly searchClockReceipts?: SearchClockReceipts;
   readonly simpleExport?: SimpleExportService;
   readonly exportHistory?: ExportHistoryService;
+  readonly exportToolCallbacks?: ExportToolCallbacks;
   readonly backgroundWork?: BackgroundWorkRepository;
   readonly localStops?:LocalStopController;
   readonly diagnostics?: Logger;
@@ -112,6 +114,7 @@ function thoughtInput(data: Record<string, unknown>): ThoughtInput {
 }
 
 function safePath(path: string): string {
+  if (isExportCallbackPath(path)) return exportCallbackPath(path);
   const parts = path.split("/");
   if (path === "/search") return "/search";
   if (path === "/settings/agent-instructions") return path;
@@ -142,10 +145,13 @@ export function createApp(options: AppOptions): Hono<AppEnv> {
   if (!credentials.user.trim() || !credentials.ai.trim() || credentials.user === credentials.ai) {
     throw new Error("Invalid credentials configuration");
   }
+  const callback = options.exportToolCallbacks;
+  if (callback && (!callback.token.trim() || callback.token === credentials.user || callback.token === credentials.ai)) throw new Error("Invalid callback credential configuration");
   const app = new Hono<AppEnv>();
   const browseSecret = randomBytes(32);
   const browseSign = (value: string) => createHmac("sha256", browseSecret).update(value).digest();
   app.onError((error, c) => {
+    if (error instanceof AgentExportUnavailableError) return c.json({error:"Agentic Export requires a configured native OpenCode integration"},503);
     const status: ErrorStatus = error instanceof ApiError || error instanceof ImportHttpError || error instanceof SearchHttpError ? error.status :
       error instanceof EvolvePageSizeError ? 413 :
       error instanceof AgentNotConfiguredError ? 503 :
@@ -155,10 +161,10 @@ export function createApp(options: AppOptions): Hono<AppEnv> {
       error instanceof CreationNotFoundError || error instanceof TitleNotFoundError || error instanceof SimpleExportNotFoundError || error instanceof RunNotFoundError || error instanceof ImportNotFoundError || error instanceof SearchNotFoundError || error instanceof EvolveNotFoundError ? 404 :
       error instanceof ImportPreservationError && error.message.startsWith("Unsupported source") ? 422 :
       error instanceof ValidationError ? 400 : 500;
-    if (status === 500) diagnostics.error("[daemon] request failed", { method: c.req.method, path: safePath(new URL(c.req.url).pathname) });
+    const path = safePath(c.req.path);
+    if (status === 500) diagnostics.error("[daemon] request failed", { method: c.req.method, path });
     if (error instanceof ReinterpretationConflictError) return c.json({error:"Conflict",code:error.code,...error.snapshot},409);
-    const mediaPath = safePath(new URL(c.req.url).pathname);
-    if (mediaPath.startsWith("/imports/media") || mediaPath.startsWith("/media-sources")) {
+    if (path.startsWith("/imports/media") || path.startsWith("/media-sources")) {
       const code = error instanceof ImportHttpError ? error.code : error instanceof MediaImportError ? error.code === "invalid-media" ? "unsupported-source-content" : error.code :
         error instanceof RunConflictError && error.message === "Media idempotency conflict" ? "idempotency-conflict" :
         status === 409 ? "media-processing-conflict" : status === 400 ? "invalid-media-request" : status === 403 ? "forbidden" : status === 404 ? "not-found" : "media-request-failed";
@@ -168,7 +174,6 @@ export function createApp(options: AppOptions): Hono<AppEnv> {
     if (error instanceof ImportHttpError) return c.json({error:status===403 ? "Forbidden" : status===404 ? "Not found" : status===503 ? "Service unavailable" : "Bad request",code:error.code},status);
     if (error instanceof ImportConflictError) return c.json({error:"Conflict",code:error.message === "import-sealed" ? "import-sealed" : "idempotency-conflict"},status);
     if (error instanceof ImportPreservationError && status===422) return c.json({error:"Unsupported source",code:error.message === "Unsupported source content" ? "unsupported-source-content" : "unsupported-source-encoding"},status);
-    const path=safePath(new URL(c.req.url).pathname);
     if (path.startsWith("/evolve-sessions")) {
       const code = error instanceof EvolveConflictError ? error.code : error instanceof EvolvePageSizeError ? "record-too-large" : error instanceof SearchHttpError && error.status === 413 ? "request-too-large" :
         error instanceof SearchHttpError && error.status === 415 ? "unsupported-media-type" : status === 400 ? "invalid-evolve-request" :
@@ -187,10 +192,17 @@ export function createApp(options: AppOptions): Hono<AppEnv> {
   });
 
   app.use("*", async (c, next) => {
-    const event = { method: c.req.method, path: safePath(new URL(c.req.url).pathname) };
+    // Hono matches against req.path, not the raw pathname embedded in req.url.
+    const event = { method: c.req.method, path: safePath(c.req.path) };
+    const privateCallback = isExportCallbackPath(c.req.path);
+    if (privateCallback) c.header("cache-control","private, no-store");
     if (event.path === "/settings/agent-instructions" || event.path.startsWith("/exports/agentic") || event.path.startsWith("/search-sessions") || event.path.startsWith("/evolve-sessions") || event.path.startsWith("/runs/") || event.path.startsWith("/imports/markdown") || event.path.startsWith("/import-sources") || event.path.startsWith("/imports/media") || event.path.startsWith("/media-sources") || event.path.startsWith("/thoughts/:id/reinterpret") || event.path === "/import-namespaces" || event.path === "/thoughts/:id/import-source") c.header("cache-control","private, no-store");
     logger({ phase: "attempt", ...event });
     try {
+      if (privateCallback) {
+        if (!callback) { c.res = c.json({error:"Unauthorized"},401); return; }
+        await next(); return;
+      }
       const auth = c.req.header("authorization");
       const actor = auth === `Bearer ${credentials.user}` ? "user" : auth === `Bearer ${credentials.ai}` ? "ai" : null;
       if (!actor) { c.header("cache-control","private, no-store"); c.res = c.json({ error: "Unauthorized" }, 401); return; }
@@ -201,6 +213,7 @@ export function createApp(options: AppOptions): Hono<AppEnv> {
     }
   });
 
+  if (callback) app.route(exportToolPrefix,createExportToolRoutes(callback));
   if (options.imports) app.route("/",createMarkdownImportRoutes(options.imports.commands,options.imports.inspection,options.imports.maxBytes));
   if (options.backgroundWork) app.route("/",createBackgroundWorkRoutes(options.backgroundWork,options.localStops));
   if (options.media) app.route("/",createMediaRoutes(options.media.commands,options.media.maxBytes,options.media.notify));
@@ -299,7 +312,7 @@ export function createApp(options: AppOptions): Hono<AppEnv> {
   app.post("/exports/agentic", async c => {
     user(c); noQuery(c);
     const data = await body(c,["request","effort"]);
-    if (!options.agents) throw new ApiError(503);
+    if (!options.agents) throw new AgentExportUnavailableError();
     const admission = options.agents.export(c.get("actor"),data);
     diagnostics.info("[agent] export admitted", { runId: admission.run.id });
     return c.json(admission,201);

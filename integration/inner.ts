@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:net";
 import { createRequire } from "node:module";
 import { realpathSync } from "node:fs";
@@ -11,12 +12,14 @@ import type { InboxItem, NativeMessage, NativeSession, PublicClient } from "../s
 import { AgentSessionMissingError } from "../src/agent/errors";
 import { independentPng } from "../tests/fixtures/media-rasters";
 import { resolveWeavePurpose } from "../src/domain/weave-scheduling";
+import { nativeWorkflowOperationId } from "../src/domain/native-workflow-tools";
 const ownedRequire = createRequire(new URL("../apps/web/package.json", import.meta.url));
 const { chromium, expect } = ownedRequire("@playwright/test") as typeof import("@playwright/test");
 
 const user = "owned-integration-user-0123456789012345";
 const ai = "owned-integration-agent-012345678901234";
 const privateToken = "owned-integration-native-never-networked";
+const callbackToken = "owned-integration-export-callback-0123456789";
 const root = process.cwd();
 const web = resolve(root, "apps/web");
 for (const dependency of ["@playwright/test", "next/package.json"]) {
@@ -36,6 +39,9 @@ class FixtureClient implements PublicClient {
   readonly sessions = new Map<string, NativeSession>();
   readonly messages = new Map<string, NativeMessage[]>();
   readonly prompts = new Map<string, string[]>();
+  readonly protectedExports = new Set<string>();
+  readonly executing = new Set<string>();
+  callback?: (path: string, data: unknown) => Promise<Response>;
   private readonly instructions = new Map<string, Map<string, InstructionValue>>();
   private releaseHeld: (() => void) | undefined;
   holdEvolve = true;
@@ -43,10 +49,157 @@ class FixtureClient implements PublicClient {
   release() { this.holdEvolve = false; this.releaseHeld?.(); this.releaseHeld = undefined; }
   async serverInfo() { return { version: "99.0.0-owned" }; }
   async sessionCreate(input: Parameters<PublicClient["sessionCreate"]>[0]): Promise<NativeSession> {
-    const value: NativeSession = { id: input.id, location: input.location, model: input.model, permissions: input.permissions, metadata: input.metadata };
+    const value: NativeSession = { id: input.id, location: input.location, model: input.model, permissions: input.permissions, metadata: input.metadata,
+      ...(input.agent === undefined ? {} : { agent: input.agent }) };
     this.sessions.set(input.id, value); this.messages.set(input.id, []); return value;
   }
   async sessionGet(input: { readonly sessionID: string }): Promise<NativeSession> { const value = this.sessions.get(input.sessionID); if (!value) throw new AgentSessionMissingError("Owned session absent"); return value; }
+  async protectExportSession({ sessionID }: { sessionID: string }): Promise<void> {
+    assert.ok(["thoughtloom-export", "thoughtloom-search", "thoughtloom-weaver", "thoughtloom-evolve", "thoughtloom-ideas"]
+      .includes((await this.sessionGet({ sessionID })).agent ?? ""));
+    assert.ok(this.callback);
+    const response = await this.callback("/dispatch", { sessionId: sessionID });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { state: "prepared" });
+    this.protectedExports.add(sessionID);
+  }
+  private async workflowPrompt(input: Parameters<PublicClient["prompt"]>[0], agent: string): Promise<InboxItem> {
+    const { sessionID: sessionId, id: promptId, text } = input;
+    assert.ok(this.callback && this.protectedExports.has(sessionId));
+    const post = this.callback, messages = this.messages.get(sessionId);
+    assert.ok(messages);
+    assert.equal(messages.length, 0, "Native workflow must use one owned input");
+    const history = this.prompts.get(sessionId) ?? [];
+    history.push(text); this.prompts.set(sessionId, history);
+    const first = record(JSON.parse(text));
+    const context = record(first.context);
+    const job = agent === "thoughtloom-ideas" ? undefined : record(context.job);
+    if (agent === "thoughtloom-evolve" && this.holdEvolve) await new Promise<void>(done => { this.releaseHeld = done; });
+    const hash = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
+    const postChecked = async (path: string, data: unknown, status: number) => {
+      const response = await post(path, data);
+      assert.equal(response.status, status, `Native fixture ${path} returned ${response.status}`);
+      return response;
+    };
+    const witnesses: { messageId: string; toolCallId: string; contentSha256: string }[] = [];
+    let sequence = 0;
+    this.executing.add(sessionId);
+    try {
+      messages.push({ id: promptId, type: "user", time: { created: 10 }, text });
+      const dispatch = record(await (await postChecked("/dispatch", { sessionId }, 200)).json());
+      assert.equal(dispatch.state, "active");
+      assert.equal(dispatch.promptId, promptId);
+      assert.equal(dispatch.inputSha256, hash(text));
+      assert.equal(dispatch.agent, agent);
+      assert.ok(Array.isArray(dispatch.tools));
+      const tools = dispatch.tools;
+      const invoke = async (tool: string, args: object): Promise<string> => {
+        assert.ok(tools.includes(tool), `${agent} did not grant ${tool}`);
+        const index = ++sequence;
+        const key = { sessionId, promptId, requestId: `${promptId}-request-${index}` };
+        await postChecked("/model-context", { ...key, results: [...witnesses] }, 204);
+        const occurrence = { messageId: `${promptId}-message-${index}`, toolCallId: `${promptId}-call-${index}` };
+        const response = await postChecked("/tool-call", { ...key, ...occurrence, tool, arguments: args }, 200);
+        const content = string(record(await response.json()).content);
+        const decoded = record(JSON.parse(content));
+        assert.notEqual(decoded.ok, false, `${agent} ${tool} refused: ${content}`);
+        const created = 10 + index * 10;
+        messages.push({ id: occurrence.messageId, type: "assistant", time: { created, completed: created + 1 }, content: [],
+          hasTools: true, finish: "tool-calls", toolCalls: [{ id: occurrence.toolCallId, name: tool, state: "completed" }] });
+        witnesses.push({ ...occurrence, contentSha256: hash(content) });
+        return content;
+      };
+      if (agent === "thoughtloom-search") {
+        const found = await invoke("thoughtloom_find_thoughts", { query: "cobalt", authors: [], kinds: [], from: null, until: null, sort: "oldest", limit: 25, cursor: null });
+        assert.ok(found.includes(this.sourceId), "Owned source must be an eligible search result");
+        await invoke("thoughtloom_read_thought", { id: this.sourceId });
+        await invoke("thoughtloom_add_discovery", { thoughtId: this.sourceId, why: "Owned evidence is relevant.", evidenceThoughtIds: [] });
+        await invoke("thoughtloom_submit_search_reply", { reply: "Owned search finding is ready.", disposition: "awaiting-user", sourceThoughtIds: [this.sourceId] });
+      } else if (agent === "thoughtloom-ideas") {
+        const zero = /^(Owned selective question:|Owned paging turn )/.test(string(context.text));
+        const reply = zero ? "Owned selective clarification only." : "Owned selective AI reply remains dialogue.";
+        const selections = zero ? [] : [{ speaker: "user", text: "A returning neighbor needs a useful first visit." },
+          { speaker: "ai", text: "A brief handoff helps neighbors return.", source: "synthesis", parentSelection: 0 }];
+        await invoke("thoughtloom_submit_ideas_reply", { reply, selections });
+      } else if (agent === "thoughtloom-weaver") {
+        assert.ok(job);
+        if (tools.includes("thoughtloom_interpretation")) {
+          const subjectId = string(job.subjectId);
+          await invoke("thoughtloom_read_thought", { id: subjectId });
+          await invoke("thoughtloom_interpretation", { text: job.purpose === "reinterpretation" ? "Owned fresh integrated interpretation" : "Owned integrated interpretation", sourceIds: [subjectId] });
+        }
+        if (tools.includes("thoughtloom_title_fill")) await invoke("thoughtloom_title_fill", {
+          title: Array.isArray(first.originals) && first.originals.length > 0 ? "Owned generated media title" : "Owned generated title",
+        });
+        await invoke("thoughtloom_complete_weave", job.purpose === "daily-review"
+          ? { titleCheck: "complete", connectionCheck: "complete" }
+          : { reply: job.purpose === "reinterpretation" ? "Owned fresh reinterpretation reply" : "No further findings" });
+      } else if (agent === "thoughtloom-evolve") {
+        assert.ok(job);
+        await invoke("thoughtloom_development", { parentId: string(job.contributionId), text: "Owned integrated development", sourceIds: [] });
+        await invoke("thoughtloom_title_fill", { title: "Owned integrated contribution" });
+        await invoke("thoughtloom_complete_evolve", { reply: "Owned integrated reply" });
+      } else throw new Error(`Unexpected owned native agent: ${agent}`);
+      await postChecked("/model-context", { sessionId, promptId, requestId: `${promptId}-final-request`, results: [...witnesses] }, 204);
+      const created = 20 + sequence * 10;
+      messages.push({ id: `${promptId}-final`, type: "assistant", time: { created, completed: created + 1 },
+        content: [{ type: "text", text: "Native fixture complete." }], finish: "stop" },
+      { id: `${promptId}-idle`, type: "idle", time: { created: created + 2 }, outcome: "succeeded" });
+      return { id: promptId, sessionID: sessionId, type: "user", payload: { text }, delivery: "queue", time: { created: 10 } };
+    } finally { this.executing.delete(sessionId); }
+  }
+  private async exportPrompt(input: Parameters<PublicClient["prompt"]>[0]): Promise<InboxItem> {
+    const { sessionID: sessionId, id: promptId, text } = input;
+    assert.ok(this.callback);
+    assert.ok(this.protectedExports.has(sessionId));
+    const messages = this.messages.get(sessionId);
+    assert.ok(messages);
+    assert.equal(messages.length, 0, "Export must use one owned input");
+    const sourceId = this.sourceId;
+    assert.ok(sourceId);
+    const post = this.callback;
+    const hash = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
+    const call = async (path: string, body: unknown, status: number) => {
+      const response = await post(path, body);
+      assert.equal(response.status, status, `Export fixture ${path} returned ${response.status}`);
+      return response;
+    };
+    this.executing.add(sessionId);
+    try {
+      messages.push({ id: promptId, type: "user", time: { created: 10 }, text });
+      const dispatch = record(await (await call("/dispatch", { sessionId }, 200)).json());
+      assert.equal(dispatch.state, "active");
+      assert.equal(dispatch.promptId, promptId);
+      assert.equal(dispatch.inputSha256, hash(text));
+      assert.equal(dispatch.agent, "thoughtloom-export");
+      assert.ok(Array.isArray(dispatch.tools) && dispatch.tools.includes("thoughtloom_read_thought") && dispatch.tools.includes("thoughtloom_submit_report"));
+      const key = { sessionId, promptId, requestId: `${promptId}-read-request` };
+      await call("/model-context", { ...key, results: [] }, 204);
+      const read = { ...key, messageId: `${promptId}-read-message`, toolCallId: `${promptId}-read-call`,
+        tool: "thoughtloom_read_thought", arguments: { id: sourceId } };
+      const readResult = record(await (await call("/tool-call", read, 200)).json());
+      const readContent = string(readResult.content);
+      assert.ok(readContent.includes(sourceId), "Export read must return the owned source");
+      messages.push({ id: read.messageId, type: "assistant", time: { created: 20, completed: 21 }, content: [], hasTools: true,
+        finish: "tool-calls", toolCalls: [{ id: read.toolCallId, name: read.tool, state: "completed" }] });
+      const witness = { messageId: read.messageId, toolCallId: read.toolCallId, contentSha256: hash(readContent) };
+      const next = { ...key, requestId: `${promptId}-submit-request` };
+      await call("/model-context", { ...next, results: [witness] }, 204);
+      const submit = { ...next, messageId: `${promptId}-submit-message`, toolCallId: `${promptId}-submit-call`,
+        tool: "thoughtloom_submit_report", arguments: { markdown: "# Owned integrated report\n\nEvidence from the captured thought.", sourceThoughtIds: [sourceId] } };
+      const submitted = record(await (await call("/tool-call", submit, 200)).json());
+      const submittedContent = string(submitted.content);
+      messages.push({ id: submit.messageId, type: "assistant", time: { created: 30, completed: 31 }, content: [], hasTools: true,
+        finish: "tool-calls", toolCalls: [{ id: submit.toolCallId, name: submit.tool, state: "completed" }] });
+      await call("/model-context", { ...key, requestId: `${promptId}-final-request`, results: [
+        witness, { messageId: submit.messageId, toolCallId: submit.toolCallId, contentSha256: hash(submittedContent) },
+      ] }, 204);
+      messages.push({ id: `${promptId}-final`, type: "assistant", time: { created: 40, completed: 41 },
+        content: [{ type: "text", text: "Report submitted." }], finish: "stop" },
+      { id: `${promptId}-idle`, type: "idle", time: { created: 42 }, outcome: "succeeded" });
+      return { id: promptId, sessionID: sessionId, type: "user", payload: { text }, delivery: "queue", time: { created: 10 } };
+    } finally { this.executing.delete(sessionId); }
+  }
   async instructionList(input: Parameters<PublicClient["instructionList"]>[0]): ReturnType<PublicClient["instructionList"]> {
     return [...(this.instructions.get(input.sessionID)?.entries() ?? [])].map(([key, value]) => ({ key, value }));
   }
@@ -58,23 +211,11 @@ class FixtureClient implements PublicClient {
     this.instructions.get(input.sessionID)?.delete(input.key);
   }
   async prompt(input: Parameters<PublicClient["prompt"]>[0]): Promise<InboxItem> {
+    const agent = (await this.sessionGet({ sessionID: input.sessionID })).agent;
+    if (agent === "thoughtloom-export") return this.exportPrompt(input);
+    if (agent && ["thoughtloom-search", "thoughtloom-weaver", "thoughtloom-evolve", "thoughtloom-ideas"].includes(agent)) return this.workflowPrompt(input, agent);
     const history = this.prompts.get(input.sessionID) ?? []; history.push(input.text); this.prompts.set(input.sessionID, history);
     const first = record(JSON.parse(history[0]));
-    if (first.kind === "ideas-job") {
-      const context = record(first.context);
-      const zero = /^(Owned selective question:|Owned paging turn )/.test(string(context.text));
-      const output = zero
-        ? { version: 1, kind: "ideas-reply", reply: "Owned selective clarification only.", selections: [] }
-        : { version: 1, kind: "ideas-reply", reply: "Owned selective AI reply remains dialogue.", selections: [
-          { speaker: "user", text: "A returning neighbor needs a useful first visit." },
-          { speaker: "ai", text: "A brief handoff helps neighbors return.", source: "synthesis", parentSelection: 0 },
-        ] };
-      const messages = this.messages.get(input.sessionID); assert.ok(messages);
-      messages.push({ id: input.id, type: "user", time: { created: 10 }, text: input.text },
-        { id: `assistant-${input.id}`, type: "assistant", time: { created: 11, completed: 12 }, content: [{ type: "text", text: JSON.stringify(output) }], finish: "stop" },
-        { id: `idle-${input.id}`, type: "idle", time: { created: 13 }, outcome: "succeeded" });
-      return { id: input.id, sessionID: input.sessionID, type: "user", payload: { text: input.text }, delivery: "queue", time: { created: 10 } };
-    }
     if (first.kind === "import-job") {
       assert.equal(history.length, 1);
       assert.deepEqual(Object.keys(first).sort(), ["capabilities", "document", "instructions", "kind", "manifest", "version"]);
@@ -87,58 +228,11 @@ class FixtureClient implements PublicClient {
         { id: `idle-${input.id}`, type: "idle", time: { created: 13 }, outcome: "succeeded" });
       return { id: input.id, sessionID: input.sessionID, type: "user", payload: { text: input.text }, delivery: "queue", time: { created: 10 } };
     }
-    const job = record(record(first.context).job);
-    if (job.kind === "search") {
-      const current = record(JSON.parse(input.text));
-      const capability = (name: string, args: object) => ({ version: 1, kind: "request", request: { capability: name, arguments: args } });
-      let output: object;
-      if (history.length === 1) output = capability("findThoughts", { query: "cobalt", authors: [], kinds: [], from: null, until: null, sort: "oldest", limit: 25, cursor: null });
-      else {
-        const request = record(current.request);
-        if (request.capability === "findThoughts") {
-          assert.ok(JSON.stringify(current.result).includes(this.sourceId), "owned source must be an eligible search result");
-          output = capability("readThought", { id: this.sourceId });
-        } else if (request.capability === "readThought") output = capability("addDiscovery", { thoughtId: this.sourceId, why: "Owned evidence is relevant.", evidenceThoughtIds: [] });
-        else {
-          assert.equal(request.capability, "addDiscovery");
-          output = { version: 1, kind: "search-reply", reply: "Owned search finding is ready.", disposition: "awaiting-user", sourceThoughtIds: [this.sourceId] };
-        }
-      }
-      const messages = this.messages.get(input.sessionID); assert.ok(messages);
-      const n = messages.length * 10 + 10;
-      messages.push({ id: input.id, type: "user", time: { created: n }, text: input.text },
-        { id: `assistant-${input.id}`, type: "assistant", time: { created: n + 1, completed: n + 2 }, content: [{ type: "text", text: JSON.stringify(output) }], finish: "stop" },
-        { id: `idle-${input.id}`, type: "idle", time: { created: n + 3 }, outcome: "succeeded" });
-      return { id: input.id, sessionID: input.sessionID, type: "user", payload: { text: input.text }, delivery: "queue", time: { created: n } };
-    }
-    if (job.kind === "evolve" && this.holdEvolve) await new Promise<void>(done => { this.releaseHeld = done; });
-    const step = history.length;
-    const output = job.purpose === "daily-review" ? {version:1,kind:"review-complete",titleCheck:"complete",connectionCheck:"complete"} :
-      job.purpose === "connection-only" || job.purpose === "connection-review" ? { version: 1, kind: "complete", reply: "No further findings" } :
-      job.purpose === "media-title-only" || job.purpose === "title-only" ? (step === 1
-        ? {version:1,kind:"request",request:{capability:"title-fill",arguments:{title:"Owned generated media title"}}}
-        : {version:1,kind:"complete",reply:"Media title regenerated"}) : job.kind === "export" ? (step === 1
-      ? { version: 1, kind: "request", request: { capability: "readThought", arguments: { id: this.sourceId } } }
-      : { version: 1, kind: "report", markdown: "# Owned integrated report\n\nEvidence from the captured thought.", sourceThoughtIds: [this.sourceId] })
-      : job.kind === "evolve" && step === 1
-        ? { version: 1, kind: "request", request: { capability: "development", arguments: { parentId: string(job.contributionId), text: "Owned integrated development", sourceIds: [] } } }
-        : job.kind === "evolve" && step === 2
-          ? { version: 1, kind: "request", request: { capability: "title-fill", arguments: { title: "Owned integrated contribution" } } }
-        : job.kind === "weave" && step === 1
-          ? { version: 1, kind: "request", request: { capability: "interpretation", arguments: { text: job.purpose === "reinterpretation" ? "Owned fresh integrated interpretation" : "Owned integrated interpretation", sourceIds: [string(job.subjectId)] } } }
-        : job.kind === "weave" && step === 2
-          ? { version: 1, kind: "request", request: { capability: "title-fill", arguments: { title: Array.isArray(first.originals) && first.originals.length > 0 ? "Owned generated media title" : "Owned generated title" } } }
-        : { version: 1, kind: "complete", reply: job.kind === "evolve" ? "Owned integrated reply" : job.purpose === "reinterpretation" ? "Owned fresh reinterpretation reply" : "No further findings" };
-    const messages = this.messages.get(input.sessionID); assert.ok(messages);
-    const n = messages.length * 10 + 10;
-    messages.push({ id: input.id, type: "user", time: { created: n }, text: input.text },
-      { id: `assistant-${input.id}`, type: "assistant", time: { created: n + 1, completed: n + 2 }, content: [{ type: "text", text: JSON.stringify(output) }], finish: "stop" },
-      { id: `idle-${input.id}`, type: "idle", time: { created: n + 3 }, outcome: "succeeded" });
-    return { id: input.id, sessionID: input.sessionID, type: "user", payload: { text: input.text }, delivery: "queue", time: { created: n } };
+    throw new Error("Unexpected unprotected workflow prompt");
   }
   async inbox() { return []; }
   async history(input: Parameters<PublicClient["history"]>[0]) { return { data: this.messages.get(input.sessionID) ?? [], cursor: {} }; }
-  async active() { return {}; }
+  async active() { return Object.fromEntries([...this.executing].map(id => [id, {}])); }
   async cancelInbox() {}
   async interrupt() { return { interrupted: true }; }
 }
@@ -527,11 +621,15 @@ async function walkthrough(viewport: { width: number; height: number }): Promise
   let daemon: RunningDaemon | undefined, server: ChildProcess | undefined, browser: Browser | undefined;
   const failures: unknown[] = [];
   try {
-    daemon = await startDaemon({ dbPath, port: 0, credentials: { user, ai }, agent: { service: { url: "http://127.0.0.1:44991", token: privateToken }, directory: root, model: { providerID: "owned", id: "fixture" }, effort: { quick: "q", standard: "s", thorough: "t" } } }, () => {}, {
+    daemon = await startDaemon({ dbPath, port: 0, credentials: { user, ai }, agent: { service: { url: "http://127.0.0.1:44991", token: privateToken }, directory: root, model: { providerID: "owned", id: "fixture" }, effort: { quick: "q", standard: "s", thorough: "t" }, exportTools: { callbackToken } } }, () => {}, {
       resolveAgentService: async () => ({ url: "http://127.0.0.1:44991", token: privateToken }), createPublicClient: () => fake,
       startTimer(poll) { tick = poll; return () => { tick = undefined; }; }, logSink: entry => { if (entry.level === "warning" || entry.level === "error") console.error("Owned daemon:", entry.message); },
     });
     const running = daemon;
+    fake.callback = (path, data) => fetch(new URL(`/internal/opencode/v1${path}`, running.url), {
+      method: "POST", headers: { authorization: `Bearer ${callbackToken}`, "content-type": "application/json" },
+      body: JSON.stringify(data), signal: AbortSignal.timeout(3000),
+    });
     const pulse = () => { assert.ok(tick); tick(); };
     const webPort = await port(); const origin = `http://127.0.0.1:${webPort}`;
     const env: NodeJS.ProcessEnv = { NODE_ENV: "production", PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, NEXT_TELEMETRY_DISABLED: "1", THOUGHTLOOM_WEB_ORIGIN: origin, THOUGHTLOOM_DAEMON_URL: new URL(running.url).origin, THOUGHTLOOM_USER_TOKEN: user };
@@ -763,9 +861,39 @@ async function walkthrough(viewport: { width: number; height: number }): Promise
     assert.equal(discoveryStatus.kind, "weave"); assert.equal(discoveryStatus.status, "completed");
     assert.deepEqual(discoveryStatus.confirmedThoughtIds, [], "connection-only work cannot issue recursive interpretations");
     assert.equal(discoveryStatus.responseId, null, "connection-only work cannot publish a Full reply");
-    const discoveryStep = dbRows(dbPath,"SELECT run_id,envelope_json FROM run_steps ORDER BY position DESC").map(record).find(row => row.run_id === discoveryId);
-    assert.ok(discoveryStep);
-    assert.equal(record(JSON.parse(string(discoveryStep.envelope_json))).kind,"complete", "connection-only work must retain its canonical internal outcome");
+    const discoveryStep = dbRows(dbPath,"SELECT run_id,prompt_id,input,state,native_state,envelope_json,result_json FROM run_steps ORDER BY position").map(record).filter(row => row.run_id === discoveryId);
+    assert.equal(discoveryStep.length, 1, "connection-only work must use its single owned input");
+    const step = discoveryStep[0], promptId = string(step.prompt_id);
+    assert.equal(step.state, "completed"); assert.equal(step.native_state, "completed");
+    assert.equal(step.envelope_json, null); assert.equal(step.result_json, null);
+    const prompt = record(JSON.parse(string(step.input))), promptContext = record(prompt.context), promptJob = record(promptContext.job);
+    assert.equal(promptJob.kind, "weave"); assert.equal(promptJob.purpose, "connection-only");
+    assert.equal(promptJob.subjectId, developmentId);
+    const policy = dbRows(dbPath,"SELECT run_id,agent,protected FROM native_workflow_tool_runs").map(record).find(row => row.run_id === discoveryId);
+    assert.ok(policy); assert.equal(policy.agent, "thoughtloom-weaver"); assert.equal(policy.protected, 1);
+    const binding = dbRows(dbPath,"SELECT run_id,session_id FROM agent_bindings").map(record).find(row => row.run_id === discoveryId);
+    assert.ok(binding); const sessionId = string(binding.session_id);
+    const receipts = dbRows(dbPath,`SELECT run_id,request_id,message_id,tool_call_id,operation_id,tool,arguments_json,
+      disposition,content,publication_json FROM native_workflow_tool_receipts ORDER BY ordinal`).map(record).filter(row => row.run_id === discoveryId);
+    assert.equal(receipts.length, 1, "connection-only work must stage exactly its internal completion");
+    const receipt = receipts[0];
+    assert.equal(receipt.disposition, "accepted"); assert.equal(receipt.tool, "thoughtloom_complete_weave");
+    assert.equal(receipt.request_id, `${promptId}-request-1`);
+    assert.equal(receipt.message_id, `${promptId}-message-1`); assert.equal(receipt.tool_call_id, `${promptId}-call-1`);
+    const args = record(JSON.parse(string(receipt.arguments_json)));
+    assert.deepEqual(args, { reply: "No further findings" });
+    assert.equal(receipt.operation_id, nativeWorkflowOperationId(discoveryId, { sessionId, promptId,
+      requestId: string(receipt.request_id), messageId: string(receipt.message_id), toolCallId: string(receipt.tool_call_id),
+      tool: string(receipt.tool), arguments: args }));
+    assert.deepEqual(record(JSON.parse(string(receipt.content))), { ok: true, status: "staged" });
+    assert.deepEqual(record(JSON.parse(string(receipt.publication_json))), { version: 1, kind: "complete", reply: "No further findings" });
+    const modelRequest = dbRows(dbPath,"SELECT run_id,request_id,results_json,tools_enabled FROM native_workflow_tool_requests").map(record)
+      .find(row => row.run_id === discoveryId && row.request_id === receipt.request_id);
+    assert.ok(modelRequest); assert.equal(modelRequest.tools_enabled, 1); assert.deepEqual(JSON.parse(string(modelRequest.results_json)), []);
+    const occurrences = fake.messages.get(sessionId)?.filter(message => message.type === "assistant" &&
+      message.id === receipt.message_id && message.toolCalls?.some(call => call.id === receipt.tool_call_id &&
+        call.name === receipt.tool && call.state === "completed"));
+    assert.equal(occurrences?.length, 1, "the accepted completion must match its native occurrence");
     const beforeExport = knowledge(dbPath);
     await page.getByRole("banner").getByRole("link", { name: /(?:back|return).*idea/i }).click();
     await expect(page).toHaveURL(url => url.pathname === `/ideas/${encodeURIComponent(id)}`);

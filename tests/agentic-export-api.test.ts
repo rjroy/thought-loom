@@ -11,13 +11,13 @@ import { TitleService } from "../src/domain/title";
 import { createLogger } from "../src/logging";
 import { SqliteAgentRuns } from "../src/storage/agent";
 import { SqliteAgenticExports } from "../src/storage/agentic-export";
-import { SqliteCapabilityDispatcher } from "../src/storage/capability";
 import { SqliteRejectionRepository } from "../src/storage/rejection";
 import { SqliteRunProtocolRepository } from "../src/storage/run-protocol";
 import { SqliteRunRepository } from "../src/storage/run";
 import { SqliteRunWorkerState } from "../src/storage/run-worker";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
 import { SqliteTitleRepository } from "../src/storage/title";
+import { seedLegacyExport, seedLegacyExportReport } from "./fixtures/export-history";
 
 const credentials = { user: "owned-user-token", ai: "owned-ai-token" };
 const logger = createLogger("error", () => {});
@@ -35,14 +35,14 @@ function setup() {
     createThought: thought => store.saveThought(thought), createConnection: connection => store.saveConnection(connection),
   } });
   const titles = new TitleService(new SqliteTitleRepository(db, sources));
-  const agents = new AgentService(new SqliteAgentRuns(db, sources), true);
+  const agents = new AgentService(new SqliteAgentRuns(db, sources), true, true);
   const exports = new SqliteAgenticExports(db, sources), runs = new SqliteRunRepository(db, sources);
   const app = createApp({ rejection, creation, titles, agents, exportHistory: new ExportHistoryService(exports), credentials, logger: () => {}, diagnostics: logger });
   const runService = new RunService({ repository: runs, ...sources, dispatcher: {
     submit: async () => { nativeCalls++; throw new Error("unexpected provider submit"); },
     observe: async () => { nativeCalls++; throw new Error("unexpected provider observation"); },
   } });
-  const steps = new SqliteRunProtocolRepository(db, logger), capabilities = new SqliteCapabilityDispatcher(db, sources);
+  const steps = new SqliteRunProtocolRepository(db, logger);
   store.saveThought({ id: "source", text: "owned library thought", title: null, titleAuthor: null, author: "user",
     kind: "captured-original", createdAt: clock.now, origin: "fixture", parentId: null, sourceIds: [] });
   function request(path: string, options: { actor?: "user" | "ai" | "none"; method?: string; raw?: string } = {}) {
@@ -52,15 +52,10 @@ function setup() {
     return app.request(path, { method: options.method ?? "GET", headers, body: options.raw });
   }
   function complete() {
-    const run = exports.admit("user", { request: "Gather source", effort: "thorough" });
-    const claim = runs.claim(run.id); steps.prepare(claim, { promptId: run.promptId, input: "PRIVATE-PROMPT-SENTINEL" });
-    const read = { capability: "readThought", arguments: { id: "source" } };
-    steps.completeStep(claim, run.promptId, { version: 1, kind: "request", request: read });
-    const result = capabilities.dispatch(claim, run.promptId, read);
-    const next = { promptId: `${run.id}-next`, input: JSON.stringify(result) };
-    steps.advance(claim, run.promptId, result, next);
-    steps.completeStep(claim, next.promptId, { version: 1, kind: "report", markdown: "# Owned report", sourceThoughtIds: ["source"] });
-    return {run, report:exports.finalize(claim, next.promptId)};
+    const run = seedLegacyExport(db,sources,{request:"Gather source",effort:"thorough"});
+    const report = seedLegacyExportReport(db,run,"PRIVATE-PROMPT-SENTINEL","# Owned report",
+      [{id:"source",title:"owned library thought",kind:"captured-original",author:"user"}]);
+    return {run,report};
   }
   const knowledge = () => ["thoughts", "thought_titles", "thought_sources", "thought_source_seals", "rejected_thoughts", "connections", "responses"]
     .map(table => db.query(`SELECT rowid,* FROM ${table} ORDER BY rowid`).all());
@@ -76,7 +71,7 @@ test("export catalog is bounded, deterministic, user-only and exposes only expor
   const ids: string[] = [];
   for (let i = 0; i < 51; i++) ids.push(f.exports.admit("user", { request: `Owned question ${i}`, effort: "quick" }).id);
   const weave = f.runService.admit("user", "weave").run;
-  const legacy = f.runService.admit("user", "export").run;
+  const legacy = seedLegacyExport(f.db,f.sources);
   const first = await f.request("/exports/agentic");
   expect(first.status).toBe(200); privateResponse(first);
   const page = await first.json() as Page;

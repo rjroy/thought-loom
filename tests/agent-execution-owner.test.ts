@@ -118,7 +118,8 @@ test("shutdown retains runtime ownership until an entered configured resolver se
   let stopping: Promise<void> | undefined;
   try {
     daemon = await bounded(startDaemon({ ...config(path), agent: { service: { url: "http://127.0.0.1:44991" }, directory: "/tmp/opencode/owned-fixture",
-      model: { providerID: "fixture", id: "fixture-model" }, effort: { quick: null, standard: null, thorough: null } } }, () => {}, {
+      model: { providerID: "fixture", id: "fixture-model" }, effort: { quick: null, standard: null, thorough: null },
+      exportTools:{callbackToken:"owned-callback-token-0123456789"} } }, () => {}, {
       logSink: () => {}, startTimer(poll) { timer = poll; return () => { timer = undefined; }; },
       resolveAgentService: async () => { resolverCalls++; entered(); await held; return { url: "http://127.0.0.1:44991" }; },
       createPublicClient: () => { clientCalls++; throw new Error("unexpected owned client construction"); },
@@ -150,7 +151,7 @@ test("shutdown retains runtime ownership until an entered configured resolver se
     if (daemon) await bounded(daemon.stop(), "daemon cleanup");
     if (after) await bounded(after.stop(), "restart cleanup");
   }
-}));
+}), 15000);
 
 test("hard-linked databases and unsafe sidecars are refused; the sidecar is private", async () => owned(async dir => {
   const path = join(dir, "db.sqlite"), alias = join(dir, "hardlink.sqlite"), sidecar = `${path}.execution-owner.sqlite`;

@@ -27,10 +27,12 @@ export interface AgentRunRepository {
   stop(id: string): AgentRunView;
 }
 export class AgentNotConfiguredError extends Error {}
+export class AgentExportUnavailableError extends Error {}
 
 /** Private application service: agents cannot use user history/status or gain user mutation authority. */
 export class AgentService {
-  constructor(private readonly repository: AgentRunRepository, private readonly configured: boolean) {}
+  constructor(private readonly repository: AgentRunRepository, private readonly configured: boolean,
+    private readonly nativeExportConfigured = false) {}
   private user(actor: Actor): void { if (actor !== "user") throw new RunForbiddenError(); }
   evolve(actor: Actor, parentId: string, text: string): EvolveAdmission {
     this.user(actor); nonEmpty(parentId,"parentId"); nonEmpty(text,"text");
@@ -40,7 +42,7 @@ export class AgentService {
   export(actor: Actor, input: unknown): AgenticExportAdmission {
     this.user(actor);
     const intent = exportIntent(input);
-    if (!this.configured) throw new AgentNotConfiguredError();
+    if (!this.nativeExportConfigured) throw new AgentExportUnavailableError();
     return {run:this.repository.admitExport(intent)};
   }
   report(actor: Actor, id: string): string {

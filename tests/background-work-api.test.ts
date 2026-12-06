@@ -10,7 +10,7 @@ import { encodeManifest, encodeTable, type RawCell, type RawRow } from "../src/b
 import { shapesForSchema } from "../src/backup/schema";
 import { stageRestoreSnapshot, recoverRestoreStage, restoreBackup } from "../src/backup/restore-staging";
 import { createBackgroundWorkRoutes } from "../src/daemon/background-work-routes";
-import { RunAdmissionService } from "../src/domain/run";
+import { RunAdmissionService, type RunRecord } from "../src/domain/run";
 import { protocolJson } from "../src/domain/run-protocol";
 import type { BackgroundItem } from "../src/domain/background-work";
 import type { Actor } from "../src/domain/rejection";
@@ -20,6 +20,7 @@ import { SqliteAgenticExports } from "../src/storage/agentic-export";
 import { SqliteMarkdownImports } from "../src/storage/markdown-import";
 import { SqliteRunOperations } from "../src/storage/run-operations";
 import { SqliteRunRepository } from "../src/storage/run";
+import { insertRun } from "../src/storage/run-record";
 import { recordedSubjectCancellationSafe } from "../src/storage/run-cancellation";
 import { readSearchCleanupSnapshot } from "../src/storage/search-cleanup-snapshot";
 import { purgeSearchSessionContent } from "../src/storage/search-purge";
@@ -31,6 +32,7 @@ import { SqliteSearchCleanup } from "../src/storage/search-cleanup";
 import { body, mediaApiFixture, object, type MediaApiFixture } from "./fixtures/media-import-api";
 import { confirmedLocalStop, heldLocalStop, localStopCommand, localStopIdentity, localStopLookup, localStopPath, workPath } from "./fixtures/background-local-stop";
 import { sealDailyReview } from "./fixtures/seal-daily-review";
+import { seedLegacyExport } from "./fixtures/export-history";
 
 const logger = createLogger("error", () => {});
 const stamp = "2031-01-01T00:00:00.000Z";
@@ -57,7 +59,6 @@ function seed(f: MediaApiFixture) {
     const advance = () => { clock += 1_000; };
     const store = new SqliteStore(db);
     const runs = new SqliteRunRepository(db, sources);
-    const operations = new SqliteRunOperations(db, sources);
     const imports = new SqliteMarkdownImports(db, sources);
     const exports = new SqliteAgenticExports(db, sources);
     const rejection = new RejectionService(new SqliteRejectionRepository(db, logger));
@@ -65,7 +66,11 @@ function seed(f: MediaApiFixture) {
       author:"user", kind:"captured-original", createdAt:stamp, origin:"fixture", parentId:null, sourceIds:[] });
     store.saveThought({ id:"hidden", text:"PRIVATE REJECTED BODY", title:"PRIVATE REJECTED TITLE", titleAuthor:"user",
       author:"user", kind:"captured-original", createdAt:stamp, origin:"fixture", parentId:null, sourceIds:[] });
-    const weave = operations.admitWeave("user",{subjectId:"hidden",triggerId:"owned-weave"});
+    // Reconstruct a predecessor journal directly, without admitting a new native workflow.
+    const weave: RunRecord = {id:sources.id(),kind:"weave",status:"queued",sessionId:sources.id(),promptId:sources.id(),
+      createdAt:sources.now(),generation:0,inputThoughtId:null,nativeState:"unknown"};
+    insertRun(db,weave,{subjectId:"hidden",triggerId:"owned-weave"});
+    expect(db.query("SELECT run_id FROM native_workflow_tool_runs WHERE run_id=?").get(weave.id)).toBeNull();
     db.run("UPDATE run_steps SET input=?,state='uncertain' WHERE run_id=?",["PRIVATE PROMPT",weave.id]);
     db.run("UPDATE runs SET status='uncertain' WHERE id=?",[weave.id]);
     rejection.rejectThought("user","hidden");
@@ -120,7 +125,7 @@ function seed(f: MediaApiFixture) {
     expect(db.query("SELECT id FROM runs WHERE id=?").get(erasedRun.id)).toBeNull();
     expect(db.query("SELECT state FROM search_native_cleanup WHERE run_id=?").get(erasedRun.id)).toEqual({state:"pending"});
     advance();
-    const complete = exports.admit("user",{request:"PRIVATE COMPLETED REQUEST",effort:"quick"});
+    const complete = seedLegacyExport(db,sources,{request:"PRIVATE COMPLETED REQUEST",effort:"quick"});
     db.run("UPDATE runs SET status='completed' WHERE id=?",[complete.id]);
     const restored = exports.admit("user",{request:"PRIVATE RESTORED REQUEST",effort:"quick"});
     db.run("INSERT INTO restore_fences(entity_kind,entity_id,snapshot_sha256,restored_at,original_state_json) VALUES ('run',?,?,?,?)",
@@ -598,7 +603,7 @@ test("next logical capture and staged recovery preserve append-only local-stop f
   await mkdir(output,{mode:0o700}); await mkdir(staging,{mode:0o700});
   const captured = await captureBackup({databasePath:f.dbPath,mediaDirectory:f.mediaDirectory,outputDirectory:output,logger});
   const manifest = decodeManifest(await readFile(join(captured.snapshotDirectory,"manifest.json")));
-  expect(String(manifest.appSchema)).toBe("thoughtloom-logical-11");
+  expect(String(manifest.appSchema)).toBe("thoughtloom-logical-13");
   expect(manifest.tables.find(table => table.name === "local_work_stops")?.rowCount).toBe("2");
   for (const schema of ["thoughtloom-logical-1","thoughtloom-logical-2","thoughtloom-logical-3","thoughtloom-logical-4",
     "thoughtloom-logical-5","thoughtloom-logical-6","thoughtloom-logical-7","thoughtloom-logical-8"] as const) {
@@ -710,6 +715,21 @@ test("logical-8 projected restore does not infer local-stop receipts from interr
 
 for (const boundary of ["search-ack","search-cleanup","import-driver"] as const)
   test(`local stop joins actual ${boundary} flight and forbids the remaining native/publication tail`, async () => mediaApiFixture(async f => {
+    if (boundary !== "import-driver") {
+      // This flight stops before any model tool call. Simulate the protected native
+      // session boundary while leaving callback execution outside this fixture.
+      await f.stop();
+      const create = f.client.sessionCreate.bind(f.client);
+      f.client.sessionCreate = async input => {
+        const session = {...await create(input),agent:input.agent};
+        f.client.sessions.set(input.id,session);
+        return session;
+      };
+      Object.assign(f.client,{protectExportSession:async ({sessionID}: {sessionID:string}) => {
+        if (!f.client.sessions.has(sessionID)) throw new Error("Expected owned native session before protection");
+      }});
+      await f.start({THOUGHTLOOM_AGENT_CONFIG:JSON.stringify({...f.agent,exportTools:{callbackToken:"owned-test-callback-token"}})});
+    }
     const release = Promise.withResolvers<void>();
     let entered = false, stopRequest: Promise<Response> | undefined;
     const hold = async () => { entered=true; await release.promise; };

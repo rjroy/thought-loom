@@ -15,7 +15,8 @@ import { SqliteRunOperations } from "../src/storage/run-operations";
 import { SqliteRunProtocolRepository } from "../src/storage/run-protocol";
 import { SqliteRunRepository } from "../src/storage/run";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
-import { ScriptedClient, config, logger, now, setup } from "./agentic-search-capability-fixture";
+import { logger, now, setup } from "./agentic-search-capability-fixture";
+import { NativeSearchClient, nativeReply, nativeSearchConfig, nativeSearchService } from "./agentic-search-native-client";
 
 const restoredAt = "2031-02-03T04:05:06.000Z";
 const credentials = { user: "user-0123456789-0123456789-abcdef", ai: "agent-0123456789-0123456789-abcdef" };
@@ -56,14 +57,17 @@ async function fixture(action: (fixture: Fixture) => Promise<void>, overflow = f
       migrate(db, logger); lease.register(db);
       let sequence = 0; const id = () => `fixture${String(++sequence).padStart(24, "0")}`;
       const sources = { id, now, logger }, store = new SqliteStore(db);
-      const client = new ScriptedClient(() => ({ version: 1, kind: "search-reply", reply: "owned reply", disposition: "done", sourceThoughtIds: [] }));
-      worker = new ConfiguredRunWorker({ db, config, id, now, logger, executionOwner: lease,
-        resolve: async () => ({ url: "http://127.0.0.1:44991" }), client: () => client });
+      const client = new NativeSearchClient(nativeReply("owned reply"));
+      worker = new ConfiguredRunWorker({ db, config:nativeSearchConfig, id, now, logger, executionOwner: lease,
+        resolve: async () => ({ url:nativeSearchService }), client: () => client });
+      client.connect(worker);
       const purged = setup(db, store, id), retention = worker.searchRetention();
       if (!retention) throw new Error("Missing owned retention controller");
       client.dropNextAck = true;
       for (let i = 0; i < 96 && client.prompts.length === 0; i++) await bounded(worker.tick(purged.runId));
       if (client.prompts.length !== 1) throw new Error("Owned search did not reach native submission");
+      expect(client.scriptErrors).toEqual([]);
+      expect(db.query("SELECT status FROM runs WHERE id=?").get(purged.runId)).toEqual({status:"uncertain"});
       client.historyMode = "empty";
       store.searchSessions(sources, retention).delete("user", purged.session.id);
       if (!db.query("SELECT run_id FROM search_native_cleanup WHERE run_id=?").get(purged.runId) ||

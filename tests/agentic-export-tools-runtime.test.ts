@@ -1,0 +1,458 @@
+import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { AgentSessionMissingError } from "../src/agent/errors";
+import type { InboxItem, NativeMessage, NativeSession, PublicClient } from "../src/agent/opencode-adapter";
+import type { AgentConfig } from "../src/daemon/agent-config";
+import { startDaemon, type RunningDaemon } from "../src/daemon/runtime";
+import type { TextThought } from "../src/domain/thought";
+import { SqliteDailyReviews } from "../src/storage/daily-review";
+import { SqliteRunRepository } from "../src/storage/run";
+import { SqliteRunWorkerState } from "../src/storage/run-worker";
+import { migrate, SqliteStore } from "../src/storage/sqlite";
+
+const user = "test-user-01234567890123456789012345";
+const ai = "test-agent-0123456789012345678901234";
+const callbackToken = "test-owned-export-callback-0123456789";
+const callback = "/internal/opencode/v1";
+const serviceUrl = "http://127.0.0.1:44991";
+const now = () => "2031-01-01T12:00:00.000Z";
+const source = { id: "export-tool-source", title: "Owned terrace notes", text: "A café terrace can retain rainwater." };
+const forged = "# Fabricated assistant report";
+const early = "# Report submitted before the model received the full read";
+const report = "# Terrace findings\n\nThe recorded terrace design retains rainwater.";
+const readTool = "thoughtloom_read_thought";
+const submitTool = "thoughtloom_submit_report";
+
+type Prompt = Parameters<PublicClient["prompt"]>[0];
+type DispatchKey = { sessionId: string; promptId: string; requestId: string };
+type ToolCall = DispatchKey & {
+  messageId: string; toolCallId: string; tool: string; arguments: Record<string, unknown>;
+};
+type ToolResultWitness = Pick<ToolCall, "messageId" | "toolCallId"> & { contentSha256: string };
+type NativeToolOccurrence = { id: string; name: string; state: "completed" };
+type ToolMessage = Extract<NativeMessage, { type: "assistant" }> & { toolCalls: readonly NativeToolOccurrence[] };
+type Reply = (prompt: Prompt, messages: NativeMessage[]) => Promise<string>;
+
+function sha256(text: string) {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function request(daemon: RunningDaemon, path: string, data?: unknown, token = user) {
+  return fetch(new URL(path, daemon.url), {
+    method: data === undefined ? "GET" : "POST",
+    headers: { authorization: `Bearer ${token}`, ...(data === undefined ? {} : { "content-type": "application/json" }) },
+    body: data === undefined ? undefined : JSON.stringify(data),
+    signal: AbortSignal.timeout(1500),
+  });
+}
+
+type Post = (path: string, data: unknown, token?: string) => Promise<Response>;
+type SessionCreate = Parameters<PublicClient["sessionCreate"]>[0] & { readonly agent?: string };
+type ExportNativeSession = NativeSession & { readonly agent?: string };
+
+/** Decoded OpenCode transport and paired plugin fake; all HTTP goes to the owned daemon. */
+class ExportClient implements PublicClient {
+  readonly sessions = new Map<string, ExportNativeSession>();
+  readonly messages = new Map<string, NativeMessage[]>();
+  readonly prompts: Prompt[] = [];
+  readonly protected = new Set<string>();
+  readonly executing = new Set<string>();
+  callback?: Post;
+  reply?: Reply;
+  failure?: { error: unknown };
+
+  async serverInfo() { return { version: "99.0.0-fixture" }; }
+  async sessionCreate(input: SessionCreate): Promise<NativeSession> {
+    const { id, location, model, permissions, metadata, agent } = input;
+    const session = { id, location, model, permissions, metadata, ...(agent === undefined ? {} : { agent }) };
+    this.sessions.set(id, session);
+    this.messages.set(id, []);
+    return session;
+  }
+  async sessionGet({ sessionID }: { sessionID: string }) {
+    const session = this.sessions.get(sessionID);
+    if (!session) throw new AgentSessionMissingError("No such fixture session");
+    return session;
+  }
+  async protectExportSession({ sessionID }: { sessionID: string }): Promise<void> {
+    try {
+      if (!this.callback) throw new Error("Fixture plugin callback was not installed");
+      await this.sessionGet({ sessionID });
+      const response = await this.callback("/dispatch", { sessionId: sessionID });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ state: "prepared" });
+      this.protected.add(sessionID);
+    } catch (error) {
+      this.failure = { error };
+      throw error;
+    }
+  }
+  async prompt(input: Prompt): Promise<InboxItem> {
+    const { id, sessionID, text } = input;
+    try {
+      const messages = this.messages.get(sessionID);
+      if (!messages || !this.reply) throw new Error("Unscripted native prompt");
+      expect(this.protected.has(sessionID)).toBe(true);
+      expect(messages).toHaveLength(0);
+      this.prompts.push(input);
+      this.executing.add(sessionID);
+      messages.push({ id, type: "user", time: { created: 10 }, text });
+      const output = await this.reply(input, messages);
+      const created = nextTime(messages);
+      messages.push({ id: `${id}-final`, type: "assistant", time: { created, completed: created + 1 },
+        content: [{ type: "text", text: output }], finish: "stop" },
+      { id: `${id}-idle`, type: "idle", time: { created: created + 2 }, outcome: "succeeded" });
+      return { id, sessionID, type: "user", payload: { text }, delivery: "queue", time: { created: 10 } };
+    } catch (error) {
+      this.failure = { error };
+      throw error;
+    } finally {
+      this.executing.delete(sessionID);
+    }
+  }
+  async history({ sessionID }: { sessionID: string }) { return { data: this.messages.get(sessionID) ?? [], cursor: {} }; }
+  async active() { return Object.fromEntries([...this.executing].map(id => [id, {}])); }
+  async inbox() { return []; }
+  async cancelInbox() { throw new Error("Unexpected inbox cancellation"); }
+  async interrupt(): Promise<never> { throw new Error("Unexpected interruption"); }
+  async instructionList(): Promise<never> { throw new Error("Unexpected instruction list"); }
+  async instructionPut(): Promise<never> { throw new Error("Unexpected instruction write"); }
+  async instructionRemove(): Promise<never> { throw new Error("Unexpected instruction removal"); }
+}
+
+function nextTime(messages: readonly NativeMessage[]) {
+  return (messages.at(-1)?.time.created ?? 0) + 10;
+}
+
+function recordTools(messages: NativeMessage[], messageId: string, calls: readonly ToolCall[]) {
+  const created = nextTime(messages);
+  const message: ToolMessage = { id: messageId, type: "assistant", time: { created, completed: created + 1 },
+    content: [], hasTools: true, finish: "tool-calls",
+    toolCalls: calls.map(({ toolCallId, tool }) => ({ id: toolCallId, name: tool, state: "completed" })) };
+  messages.push(message);
+}
+
+async function authorize(post: Post, key: DispatchKey, results: readonly ToolResultWitness[] = []) {
+  const response = await post("/model-context", { ...key, results });
+  expect(response.status).toBe(204);
+}
+
+async function toolContent(post: Post, call: ToolCall): Promise<string> {
+  const response = await post("/tool-call", call);
+  expect(response.status).toBe(200);
+  const { content } = await response.json() as { content: string };
+  expect(typeof content).toBe("string");
+  return content;
+}
+
+async function denied(post: Post, call: ToolCall, status: 401 | 403, token?: string) {
+  const response = await post("/tool-call", call, token);
+  expect(response.status).toBe(status);
+  expect(await response.text()).not.toContain(source.text);
+}
+
+function resultWitness({ messageId, toolCallId }: ToolCall, content: string): ToolResultWitness {
+  return { messageId, toolCallId, contentSha256: sha256(content) };
+}
+
+async function exerciseToolExport(post: Post, prompt: Prompt, messages: NativeMessage[], download: () => Promise<Response>) {
+  const { id: promptId, sessionID: sessionId, text } = prompt;
+  const dispatch = await post("/dispatch", { sessionId });
+  expect(dispatch.status).toBe(200);
+  expect(await dispatch.json()).toEqual({
+    state: "active", promptId, inputSha256: sha256(text), agent: expect.any(String),
+    tools: expect.arrayContaining([readTool, submitTool]),
+  });
+
+  const first = { sessionId, promptId, requestId: "request-first" };
+  const read: ToolCall = { ...first, messageId: "msg_read", toolCallId: "call_read", tool: readTool, arguments: { id: source.id } };
+  const tooEarly: ToolCall = { ...read, toolCallId: "call_early_submit", tool: submitTool,
+    arguments: { markdown: early, sourceThoughtIds: [source.id] } };
+  expect((await post("/tool-call", { sessionId })).status).toBe(400);
+  for (const call of [read, tooEarly]) {
+    await denied(post, { ...call, requestId: "request-ungranted" }, 403);
+    await denied(post, { ...call, sessionId: "ses_unowned" }, 403);
+  }
+  await authorize(post, first);
+  for (const call of [read, tooEarly]) await denied(post, call, 401, user);
+
+  const full = await toolContent(post, read);
+  expect(full).toContain(source.text);
+  // The read receipt exists, but the model request that issued both calls never saw that result.
+  const refusal = await toolContent(post, tooEarly);
+  recordTools(messages, read.messageId, [read, tooEarly]);
+
+  const second = { sessionId, promptId, requestId: "request-after-read" };
+  const witnessed = [resultWitness(read, full), resultWitness(tooEarly, refusal)];
+  await authorize(post, second, witnessed);
+  const submit: ToolCall = { ...second, messageId: "msg_submit", toolCallId: "call_submit", tool: submitTool,
+    arguments: { markdown: report, sourceThoughtIds: [source.id] } };
+  const accepted = await toolContent(post, submit);
+  expect(accepted).not.toBe(refusal);
+  recordTools(messages, submit.messageId, [submit]);
+  expect((await download()).status).toBe(409); // A staged report is still private before native settlement.
+  await authorize(post, { ...second, requestId: "request-farewell" }, [...witnessed, resultWitness(submit, accepted)]);
+  return { read, submit };
+}
+
+function seed(path: string, extraThoughts: readonly TextThought[] = []) {
+  const db = new Database(path);
+  try {
+    migrate(db);
+    const store = new SqliteStore(db);
+    store.saveThought({ ...source, titleAuthor: "user", author: "user", kind: "captured-original",
+      createdAt: "2030-01-01T00:00:00.000Z", origin: "fixture", parentId: null, sourceIds: [] });
+    for (const thought of extraThoughts) store.saveThought(thought);
+    // Seal the owned date through actual admission and Stop, as in the existing Export runtime fixture.
+    let sequence = 0;
+    const ids = { id: () => `review-seed-${++sequence}`, now };
+    const review = new SqliteDailyReviews(db, ids).admitDueBatch(now(), true);
+    if (review.kind !== "admitted") throw new Error("Fixture daily review was not admitted");
+    const runs = new SqliteRunRepository(db, ids), state = new SqliteRunWorkerState(db, ids);
+    for (const id of review.runIds) {
+      runs.stop(id);
+      if (!state.settleUnsubmitted(id)) throw new Error("Fixture daily review did not settle locally");
+    }
+  } finally { db.close(); }
+}
+
+async function admit(daemon: RunningDaemon, task: string) {
+  const response = await request(daemon, "/exports/agentic", { request: task });
+  expect(response.status).toBe(201);
+  const { run } = await response.json() as { run: { id: string; status: string } };
+  expect(run.status).toBe("queued");
+  return run.id;
+}
+
+async function settled(daemon: RunningDaemon, runId: string, pulse: () => void, client: ExportClient) {
+  let status = "queued";
+  const deadline = performance.now() + 3000;
+  do {
+    pulse();
+    const response = await request(daemon, `/runs/${runId}`);
+    expect(response.status).toBe(200);
+    ({ status } = await response.json() as { status: string });
+    if (client.failure) throw client.failure.error;
+    if (["completed", "failed", "interrupted"].includes(status)) return status;
+    await Bun.sleep(10);
+  } while (performance.now() < deadline);
+  throw new Error(`Export did not settle (last status: ${status})`);
+}
+
+async function withOwnedExport(run: (fixture: {
+  owned: RunningDaemon; dbPath: string; client: ExportClient; pulse: () => void; post: Post;
+}) => Promise<void>, extraThoughts: readonly TextThought[] = [], configure: "native" | "ordinary" | "none" = "native") {
+  const dir = await mkdtemp(join("/tmp/opencode", "export-tools-runtime-"));
+  let daemon: RunningDaemon | undefined;
+  try {
+    const dbPath = join(dir, "export.sqlite");
+    seed(dbPath,extraThoughts);
+    const client = new ExportClient();
+    const agent: AgentConfig = { service: { url: serviceUrl }, directory: dir, model: { providerID: "fixture", id: "model" },
+      effort: { quick: null, standard: null, thorough: null }, ...(configure === "native" ? {exportTools:{callbackToken,
+        directory:join(dir,"guarded"),model:{providerID:"export-fixture",id:"model"}}} : {}) };
+    let poll: (() => void) | undefined;
+    const owned = await startDaemon({ dbPath, port: 0, credentials: { user, ai }, ...(configure !== "none" ? {agent} : {}) }, () => {}, {
+      now, async resolveAgentService() { return { url: serviceUrl }; },
+      createPublicClient() { return client; },
+      startTimer(tick) { poll = tick; return () => { poll = undefined; }; },
+    });
+    daemon = owned;
+    const pulse = () => { if (!poll) throw new Error("Daemon did not install its poll"); poll(); };
+    const post: Post = (path, data, token = callbackToken) => request(owned, `${callback}${path}`, data, token);
+    client.callback = post;
+    await run({owned,dbPath,client,pulse,post});
+  } finally {
+    try { await daemon?.stop(); } finally { await rm(dir, { recursive: true, force: true }); }
+  }
+}
+
+test.each(["none","ordinary"] as const)("Agentic Export rejects admission without a native integration (%s)", async configure =>
+  withOwnedExport(async ({owned,dbPath,client}) => {
+    const response = await request(owned,"/exports/agentic",{request:"Do not admit a JSON Export"});
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({error:"Agentic Export requires a configured native OpenCode integration"});
+    const db = new Database(dbPath,{readonly:true});
+    try {
+      expect(db.query("SELECT id FROM runs WHERE kind='export'").all()).toEqual([]);
+      expect(db.query("SELECT run_id FROM export_intents").all()).toEqual([]);
+    } finally { db.close(); }
+    expect(client.sessions.size).toBe(0);
+    expect(client.prompts).toEqual([]);
+  },[],configure));
+
+test("tool-mode Export only publishes a native submission citing a read from a prior model request", async () =>
+  withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {
+    const unbound = await post("/dispatch", { sessionId: "ses_unowned" });
+    expect(unbound.status).toBe(200);
+    expect(await unbound.json()).toEqual({ state: "unbound" });
+
+    client.reply = async ({ id: promptId, sessionID: sessionId }) => {
+      await authorize(post, { sessionId, promptId, requestId: "request-forged" });
+      // This is valid under the legacy envelope protocol, including the honest no-findings shape.
+      return JSON.stringify({ version: 1, kind: "report", markdown: forged, sourceThoughtIds: [] });
+    };
+    const forgedId = await admit(owned, "Report with a fabricated assistant envelope");
+    expect(await settled(owned, forgedId, pulse, client)).toBe("failed");
+    expect((await request(owned, `/exports/agentic/${forgedId}`)).status).toBe(409);
+    expect(client.prompts).toHaveLength(1);
+
+    const download = async () => request(owned, `/exports/agentic/${await admission}`);
+    let calls: Awaited<ReturnType<typeof exerciseToolExport>> | undefined;
+    client.reply = async (input, messages) => {
+      calls = await exerciseToolExport(post, input, messages, download);
+      return "All done. This assistant prose is not the downloadable report.";
+    };
+    const admission = admit(owned, `Write a report about ${source.id}`);
+    const runId = await admission;
+    expect(await settled(owned, runId, pulse, client)).toBe("completed");
+    expect(client.prompts).toHaveLength(2); // One owned OpenCode prompt per export; no result-relay prompts.
+    const published = await download();
+    expect(published.status).toBe(200);
+    expect(published.headers.get("content-type")).toMatch(/^text\/markdown\b/);
+    const markdown = await published.text();
+    expect(markdown.startsWith(`${report}\n\n## Sources\n`)).toBe(true);
+    expect(markdown).toContain(source.id);
+    expect(markdown).toContain(source.title);
+    expect(markdown).not.toContain("All done.");
+    expect((await request(owned,`/exports/agentic/${runId}`,undefined,ai)).status).toBe(403);
+    const rejected = await request(owned,`/thoughts/${source.id}/reject`,{});
+    expect(rejected.status).toBe(204);
+    expect(await (await download()).text()).toBe(markdown);
+
+    if (!calls) throw new Error("Fixture did not execute the native tools");
+    for (const call of [calls.read, calls.submit]) await denied(post, call, 403);
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      expect(db.query("SELECT run_id AS runId, markdown FROM export_reports").all()).toEqual([{ runId, markdown }]);
+    } finally { db.close(); }
+  }));
+
+test("attributable malformed native Export arguments get a durable refusal and allow Stop settlement", async () =>
+  withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {
+    const admitted = admit(owned,"Look up the owned terrace");
+    const content = '{"code":"invalid_arguments","ok":false}';
+    client.reply = async ({id:promptId,sessionID:sessionId},messages) => {
+      const key = {sessionId,promptId,requestId:"malformed-argument-request"};
+      await authorize(post,key);
+      const occurrence = {...key,messageId:"msg_malformed",toolCallId:"call_malformed",tool:readTool};
+      const postRaw = (literal: string, identity = occurrence) => fetch(new URL(`${callback}/tool-call`,owned.url),{
+        method:"POST",headers:{authorization:`Bearer ${callbackToken}`,"content-type":"application/json"},
+        body:` ${JSON.stringify(identity).slice(0,-1)},"arguments":{ "id":${literal} }}`,signal:AbortSignal.timeout(1500),
+      });
+      // Both raw numbers are valid JSON and parse as Infinity, but are different malformed argument bytes.
+      for (let i = 0; i < 2; i++) {
+        const response = await postRaw("1e309");
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({content});
+      }
+      expect((await postRaw("1e310")).status).toBe(403);
+      expect((await postRaw(JSON.stringify(source.id))).status).toBe(403);
+      const validOccurrence = {...occurrence,toolCallId:"call_valid"};
+      const valid = {...validOccurrence,arguments:{id:source.id}};
+      const validContent = await toolContent(post,valid);
+      expect(validContent).toContain(source.text);
+      const validReplay = await postRaw(JSON.stringify(source.id),validOccurrence);
+      expect(validReplay.status).toBe(200);
+      expect(await validReplay.json()).toEqual({content:validContent});
+      recordTools(messages,occurrence.messageId,[{...occurrence,arguments:{}},valid]);
+      const stop = await request(owned,`/runs/${await admitted}/stop`,{});
+      expect(stop.status).toBe(200);
+      return "Stopped";
+    };
+    const runId = await admitted;
+    expect(await settled(owned,runId,pulse,client)).toBe("interrupted");
+    const deadline = performance.now() + 3000;
+    let deletionState = "";
+    do {
+      pulse();
+      const response = await request(owned,`/exports/agentic/${runId}/metadata`);
+      expect(response.status).toBe(200);
+      ({deletionState} = await response.json() as {deletionState:string});
+      if (client.failure) throw client.failure.error;
+      if (deletionState === "ready") break;
+      await Bun.sleep(10);
+    } while (performance.now() < deadline);
+    expect(deletionState).toBe("ready");
+    expect((await request(owned,`/exports/agentic/${runId}`)).status).toBe(409);
+    const db = new Database(dbPath,{readonly:true});
+    try {
+      expect(db.query(`SELECT disposition,content,content_sha256 AS digest,thought_id AS thoughtId FROM export_tool_receipts
+        WHERE run_id=? AND tool_call_id='call_malformed'`).all(runId)).toEqual([
+        {disposition:"refused-no-effect",content,digest:sha256(content),thoughtId:null},
+      ]);
+      expect(db.query(`SELECT arguments_sha256 AS digest FROM export_tool_receipts WHERE run_id=? AND tool_call_id='call_valid'`).get(runId))
+        .toEqual({digest:sha256(JSON.stringify({id:source.id}))});
+    } finally { db.close(); }
+  }));
+
+test("private Export routes require the plugin bearer on ordinary and percent-encoded paths", async () =>
+  withOwnedExport(async ({owned}) => {
+    const paths = [`${callback}/dispatch`,"/%69nternal/opencode/v1/dispatch","/internal/%6fpencode/v1/dispatch",
+      `${callback}/%64ispatch`];
+    const auth = [{role:"callback",token:callbackToken,status:200},{role:"user",token:user,status:401},{role:"ai",token:ai,status:401}];
+    const observed = [];
+    for (const path of paths) {
+      for (const {role,token} of auth) {
+        const response = await request(owned,path,{sessionId:"ses_unowned"},token);
+        observed.push({path,role,status:response.status,cache:response.headers.get("cache-control"),body:await response.json()});
+      }
+    }
+    expect(observed).toEqual(paths.flatMap(path => auth.map(({role,status}) => ({path,role,status,cache:"private, no-store",
+      body:status === 200 ? {state:"unbound"} : {error:"Unauthorized"},
+    }))));
+    expect((await request(owned,"/thoughts",undefined,callbackToken)).status).toBe(401);
+    expect((await request(owned,"/internal/opencode/v10/dispatch",{sessionId:"ses_unowned"},callbackToken)).status).toBe(401);
+  }));
+
+const pluginResponseCap = 1024 * 1024; // The paired plugin caps the final HTTP response stream, not the inner content.
+function escapeSizedThought(id: string, targetResponseBytes: number): TextThought {
+  const base = {id,title:"Owned escape-heavy note",titleAuthor:"user",author:"user",kind:"captured-original",
+    createdAt:"2030-01-01T00:00:00.000Z",origin:"fixture",parentId:null,sourceIds:[]} as const;
+  const empty = JSON.stringify({content:JSON.stringify({type:"thought",thought:{...base,text:""}})});
+  const textBytes = targetResponseBytes - Buffer.byteLength(empty);
+  // One literal backslash encodes to four bytes after the two JSON string encodings; ASCII padding encodes once.
+  return {...base,text:"\\".repeat(Math.floor(textBytes / 4)) + "a".repeat(textBytes % 4)};
+}
+
+test("Export full-read result is bounded by the final callback response bytes", async () => {
+  const within = escapeSizedThought("export-wire-within",pluginResponseCap);
+  const over = escapeSizedThought("export-wire-over",pluginResponseCap+1);
+  const refusal = '{"code":"result_too_large","ok":false}';
+  await withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {
+    client.reply = async ({id:promptId,sessionID:sessionId},messages) => {
+      const key = {sessionId,promptId,requestId:"wire-budget-request"};
+      await authorize(post,key);
+      const accepted: ToolCall = {...key,messageId:"msg_wire_budget",toolCallId:"call_within",tool:readTool,arguments:{id:within.id}};
+      const oversized = {...accepted,toolCallId:"call_over",arguments:{id:over.id}};
+      const acceptedResponse = await post("/tool-call",accepted);
+      expect(acceptedResponse.status).toBe(200);
+      const acceptedBytes = await acceptedResponse.arrayBuffer();
+      expect(acceptedBytes.byteLength).toBe(pluginResponseCap);
+      const acceptedResult = JSON.parse(new TextDecoder().decode(acceptedBytes)) as {content:string};
+      expect(JSON.parse(acceptedResult.content).thought.text).toBe(within.text);
+      const rejectedResponse = await post("/tool-call",oversized);
+      expect(rejectedResponse.status).toBe(200);
+      const rejectedBytes = await rejectedResponse.arrayBuffer();
+      expect(rejectedBytes.byteLength).toBeLessThanOrEqual(pluginResponseCap);
+      expect(JSON.parse(new TextDecoder().decode(rejectedBytes))).toEqual({content:refusal});
+      expect(await toolContent(post,oversized)).toBe(refusal);
+      recordTools(messages,accepted.messageId,[accepted,oversized]);
+      return "No report requested by this fixture.";
+    };
+    const runId = await admit(owned,"Read two test-owned notes");
+    expect(await settled(owned,runId,pulse,client)).toBe("failed");
+    const db = new Database(dbPath,{readonly:true});
+    try {
+      expect(db.query(`SELECT disposition,content,content_sha256 AS digest,thought_id AS thoughtId FROM export_tool_receipts
+        WHERE run_id=? AND tool_call_id='call_over'`).get(runId)).toEqual({
+        disposition:"refused-no-effect",content:refusal,digest:sha256(refusal),thoughtId:null,
+      });
+      expect(db.query(`SELECT ref_id AS id,full_read AS fullRead FROM run_context WHERE run_id=? AND kind='thought'`).all(runId))
+        .toEqual([{id:within.id,fullRead:1}]);
+    } finally { db.close(); }
+  },[within,over]);
+});

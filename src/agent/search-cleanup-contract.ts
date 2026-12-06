@@ -1,5 +1,6 @@
 import type { AgentBinding } from "./binding";
 import type { SearchCleanupManifest } from "../storage/search-cleanup-manifest";
+import type { NativeWorkflowOccurrence } from "../domain/native-workflow-tools";
 
 /** Cancellation-only identity; never carries prompt input, model output or an active execution claim. */
 export interface SearchCleanupIdentity {
@@ -24,6 +25,10 @@ export interface SearchTerminalCertificate {
   readonly idleMessageId: string;
   readonly outcome: "completed" | "failed" | "interrupted";
 }
+/** Transport observation only; the persisted certificate does not repeat native tool states. */
+export interface SearchObservedTerminal extends SearchTerminalCertificate {
+  readonly nativeOccurrences?: readonly NativeWorkflowOccurrence[];
+}
 export type SearchCleanupObservation = { readonly state: "ownership-conflict" }
   | { readonly state: "pending" | "terminal"; readonly admissions: readonly SearchAdmissionFact[];
-    readonly prompts: readonly SearchTerminalCertificate[]; readonly inboxEmpty: boolean | null; readonly inactive: boolean | null };
+    readonly prompts: readonly SearchObservedTerminal[]; readonly inboxEmpty: boolean | null; readonly inactive: boolean | null };

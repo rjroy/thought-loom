@@ -11,7 +11,8 @@ import { SqliteDailyReviews } from "../src/storage/daily-review";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
 import { createLogger, type LogRecord } from "../src/logging";
 import { systemOneScreening } from "../src/agent/system-one-screening";
-import { ScriptedClient, config as agent, now } from "./agentic-search-capability-fixture";
+import { config as agent, now } from "./agentic-search-capability-fixture";
+import { EvolveNativeClient } from "./fixtures/evolve-native-client";
 
 const user = "owned-user-01234567890123456789012345";
 const ai = "owned-agent-0123456789012345678901234";
@@ -56,23 +57,23 @@ test("direct daemon configuration is revalidated at startup boundary", () => {
   expect(() => validateConfig({...base,screening:{url:"file:///private-secret",model:"d3",timeoutMs:10}})).toThrow(ConfigError);
 });
 
-class OwnedClient extends ScriptedClient {
-  override async instructionList(): Promise<[]> { return []; }
-  override async instructionPut(): Promise<void> {}
-  override async instructionRemove(): Promise<void> {}
-}
 type RequestBody = {model:string;state:{thought_a:string;thought_b:string};questions:Record<string,{type:string;instructions:string;criteria:typeof criteria}>};
 
 async function runtimeCase(response: "success" | "invalid" | "missing" | "out-of-range" | "non-number" | "non-json" | "http-failure" | "timeout", action: (fixture: {
   requests: {method:string;path:string;body:RequestBody;authorization:string|null;promptsAtRequest:number}[];
-  client:OwnedClient; records:LogRecord[]; status:string; connectionCount:number;
+  client:EvolveNativeClient; records:LogRecord[]; status:string; connectionCount:number;
 }) => void): Promise<void> {
   const dir = await mkdtemp(join("/tmp/opencode","screening-runtime-"));
   const requests: {method:string;path:string;body:RequestBody;authorization:string|null;promptsAtRequest:number}[] = [];
-  const client = new OwnedClient(() => ({version:1,kind:"complete",reply:"no connection warranted"}));
+  const token = "owned-screening-callback-token-012345";
+  let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
+  const client = new EvolveNativeClient((path,body) => {
+    if (!daemon) throw new Error("Owned daemon unavailable");
+    return fetch(new URL(`/internal/opencode/v1${path}`,daemon.url),{method:"POST",
+      headers:{authorization:`Bearer ${token}`,"content-type":"application/json"},body:JSON.stringify(body)});
+  });
   let releaseResponse: () => void = () => {};
   let server: ReturnType<typeof Bun.serve> | undefined;
-  let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
   let reader: Database | undefined;
   let ownedRunId = "";
   try {
@@ -106,7 +107,7 @@ async function runtimeCase(response: "success" | "invalid" | "missing" | "out-of
     } finally { db.close(); }
     const records: LogRecord[] = [];
     let pulse: (() => void) | undefined;
-    daemon = await startDaemon({port:0,dbPath:path,credentials:{user,ai},agent,
+    daemon = await startDaemon({port:0,dbPath:path,credentials:{user,ai},agent:{...agent,exportTools:{callbackToken:token}},
       screening:{url:`http://127.0.0.1:${server.port}/v1/systemone`,model:"d3",timeoutMs:100}},() => {},{
       now:() => "2031-01-01T12:00:00.000Z",
       logSink:record => records.push(record),resolveAgentService:async () => ({url:"http://127.0.0.1:44991"}),

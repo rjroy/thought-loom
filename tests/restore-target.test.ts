@@ -20,6 +20,7 @@ import { readSqlSnapshot } from "../src/backup/records";
 import { encodeTable } from "../src/backup/format";
 import { insertMediaSource, mediaBytes, mediaThought } from "./fixtures/media-source";
 import { SqliteAgenticExports } from "../src/storage/agentic-export";
+import { seedLegacyExport, seedLegacyExportReport } from "./fixtures/export-history";
 import { SqliteRunRepository } from "../src/storage/run";
 import { SqliteRunProtocolRepository } from "../src/storage/run-protocol";
 import { AgentService } from "../src/domain/agent";
@@ -113,11 +114,8 @@ async function legacySnapshot(root: string, version: 1 | 2 | 3 | 4 = 1): Promise
     const legacyWeave = new SqliteRunOperations(writer,sources)
       .admitWeave("user",{subjectId:"legacy-root",triggerId:"legacy-trigger"});
     writer.run("UPDATE run_steps SET input='legacy exact input' WHERE position=0");
-    const exports = new SqliteAgenticExports(writer,sources), run = exports.admit("user",{request:"Legacy report question",effort:"quick"});
-    const claim = new SqliteRunRepository(writer,sources).claim(run.id), steps = new SqliteRunProtocolRepository(writer,logger);
-    steps.prepare(claim,{promptId:run.promptId,input:"legacy export input"});
-    steps.completeStep(claim,run.promptId,{version:1,kind:"report",markdown:"Legacy report body.",sourceThoughtIds:[]});
-    exports.finalize(claim,run.promptId);
+    const run = seedLegacyExport(writer,sources,{request:"Legacy report question",effort:"quick"});
+    seedLegacyExportReport(writer,run,"legacy export input","Legacy report body.",[]);
     if (version >= 2) new SqliteAgentInstructions(writer,logger).save({...settings,revision:0});
     if (version === 4) {
       new SqliteRunOperations(writer,sources).fail(new SqliteRunRepository(writer,sources).claim(legacyWeave.id));
@@ -255,7 +253,7 @@ test("logical-3 preserves restored export local Stop across capture and restore,
   finally { source.close(); }
   const output = join(f.dir,"export-capture"); await mkdir(output,{mode:0o700});
   const first = await captureBackup({databasePath:f.source,mediaDirectory:`${f.source}.media`,outputDirectory:output,logger});
-  expect((JSON.parse(await readFile(join(first.snapshotDirectory,"manifest.json"),"utf8")) as {appSchema:string}).appSchema).toBe("thoughtloom-logical-11");
+  expect((JSON.parse(await readFile(join(first.snapshotDirectory,"manifest.json"),"utf8")) as {appSchema:string}).appSchema).toBe("thoughtloom-logical-13");
   const restored = await restoreBackup({snapshotDirectory:first.snapshotDirectory,targetDirectory:join(f.dir,"export-first"),restoredAt,logger});
   const firstDb = new Database(restored.databasePath);
   let originalFence: unknown;
@@ -324,7 +322,7 @@ test("final restore installs the exact recovered snapshot on one exclusively own
   }
   finally { await reference.dispose(); }
   const sourceBefore = tables(f.source), manifest = await readFile(join(f.snapshot.snapshotDirectory, "manifest.json"));
-  expect((JSON.parse(manifest.toString()) as {appSchema:string}).appSchema).toBe("thoughtloom-logical-11");
+  expect((JSON.parse(manifest.toString()) as {appSchema:string}).appSchema).toBe("thoughtloom-logical-13");
   const boundaries: { message: string; inode: bigint; marker: boolean; competing?: number | null; schemaObjects?: number }[] = [];
   const boundaryLogger = createLogger("verbose", record => {
     if (["[restore] target ownership acquired", "[restore] target marker durable", "[restore] target database committed", "[restore] target validated"].includes(record.message)) {

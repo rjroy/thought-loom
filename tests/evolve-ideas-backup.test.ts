@@ -56,7 +56,7 @@ test("empty store captures and restores the new complete logical inventory witho
   await owned(async f => {
     const snapshot = await f.capture("empty-output");
     const manifest = decodeManifest(await readFile(join(snapshot, "manifest.json")));
-    expect(manifest.appSchema).toBe("thoughtloom-logical-11");
+    expect(manifest.appSchema).toBe("thoughtloom-logical-13");
     const legacyNames = new Set(shapesForSchema("thoughtloom-logical-10").map(shape => shape.name));
     const added = manifest.tables.filter(table => !legacyNames.has(table.name));
     expect(added.length).toBeGreaterThanOrEqual(2);
@@ -83,7 +83,7 @@ test("captured Evolve session and turn receipt survive restore without a duplica
     const original = await admitted.json() as { receipt: unknown; turn: { id: string } };
     const snapshot = await f.capture("conversation-output");
     const manifest = decodeManifest(await readFile(join(snapshot, "manifest.json")));
-    expect(manifest.appSchema).toBe("thoughtloom-logical-11");
+    expect(manifest.appSchema).toBe("thoughtloom-logical-13");
     const previous = new Set(shapesForSchema("thoughtloom-logical-9").map(shape => shape.name));
     expect(manifest.tables.filter(table => !previous.has(table.name) && Number(table.rowCount) > 0).length).toBeGreaterThanOrEqual(2);
     const restored = await restoreBackup({ snapshotDirectory: snapshot, targetDirectory: join(f.dir, "conversation-target"), restoredAt, logger });
@@ -146,29 +146,34 @@ test("repository accepts and restores 4096 UTF-8 bytes and rejects 4097 before a
   });
 }, 45000);
 
-test("frozen logical-9 snapshot with real prior library records restores into the new store", async () => {
+test.each(["thoughtloom-logical-9","thoughtloom-logical-11","thoughtloom-logical-12"] as const)("frozen %s snapshot restores prior library records into the new store", async appSchema => {
   await owned(async f => {
-    const created = await f.request("/thoughts", "POST", { text: "owned logical nine knowledge" });
+    const text = `owned prior knowledge for ${appSchema}`;
+    const created = await f.request("/thoughts", "POST", { text });
     expect(created.status).toBe(201);
     const thought = await created.json() as { id: string };
     const source = await f.capture("legacy-source-output");
-    const legacy = join(f.dir, "logical-9");
+    const legacy = join(f.dir, appSchema);
     await cp(source, legacy, { recursive: true, errorOnExist: true });
     const manifestPath = join(legacy, "manifest.json");
     const captured = decodeManifest(await readFile(manifestPath));
-    const names = new Set(shapesForSchema("thoughtloom-logical-9").map(shape => shape.name));
+    const names = new Set(shapesForSchema(appSchema).map(shape => shape.name));
     const removed = captured.tables.filter(table => !names.has(table.name));
-    // This is a real logical-9 projection: the source has no new conversation records to discard.
+    // Project frozen records without discarding any populated new table.
     expect(removed.every(table => table.rowCount === "0")).toBe(true);
+    if (appSchema === "thoughtloom-logical-11") expect(removed.map(table => table.name))
+      .toEqual(["export_tool_receipts","export_tool_requests","export_tool_runs","native_workflow_tool_receipts","native_workflow_tool_requests","native_workflow_tool_runs","search_discovery_native_origins"]);
+    if (appSchema === "thoughtloom-logical-12") expect(removed.map(table => table.name))
+      .toEqual(["native_workflow_tool_receipts","native_workflow_tool_requests","native_workflow_tool_runs","search_discovery_native_origins"]);
     for (const entry of removed) await rm(join(legacy, entry.path));
-    const manifest = { ...captured, appSchema: "thoughtloom-logical-9" as const, tables: captured.tables.filter(table => names.has(table.name)) };
+    const manifest = { ...captured, appSchema, tables: captured.tables.filter(table => names.has(table.name)) };
     await writeFile(manifestPath, encodeManifest(manifest), { mode: 0o600 });
     expect(decodeManifest(await readFile(manifestPath))).toEqual(manifest);
     const restored = await restoreBackup({ snapshotDirectory: legacy, targetDirectory: join(f.dir, "legacy-target"), restoredAt, logger });
     await f.startRestored(restored.databasePath, restored.mediaDirectory);
     const read = await f.request(`/thoughts/${thought.id}`);
     expect(read.status).toBe(200);
-    expect(await read.json()).toMatchObject({ id: thought.id, text: "owned logical nine knowledge" });
+    expect(await read.json()).toMatchObject({ id: thought.id, text });
     const create = await f.request("/evolve-sessions", "POST", { anchorThoughtId: thought.id });
     expect(create.status).toBe(201);
   });

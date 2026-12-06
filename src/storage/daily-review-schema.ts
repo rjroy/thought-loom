@@ -39,11 +39,20 @@ export function migrateDailyReview(db: Database): void {
   WHEN NEW.run_id IS NOT OLD.run_id OR NEW.review_date IS NOT OLD.review_date OR NEW.thought_id IS NOT OLD.thought_id
     OR NEW.position IS NOT OLD.position OR OLD.completed_at IS NOT NULL OR NEW.completed_at IS NULL
     OR NOT EXISTS(SELECT 1 FROM runs r JOIN run_steps s ON s.run_id=r.id
+      LEFT JOIN native_workflow_tool_runs n ON n.run_id=r.id
+      LEFT JOIN native_workflow_tool_receipts c ON c.run_id=n.run_id AND c.publication_json IS NOT NULL
+        AND c.tool='thoughtloom_complete_weave' AND c.disposition='accepted'
+      LEFT JOIN native_workflow_tool_requests q ON q.run_id=c.run_id AND q.request_id=c.request_id AND q.tools_enabled=1
       WHERE r.id=OLD.run_id AND r.status='completed' AND r.kind='weave' AND r.weave_subject_id=OLD.thought_id
-        AND s.position=(SELECT max(position) FROM run_steps WHERE run_id=r.id) AND s.state='completed'
-        AND ((r.weave_schedule_kind IS NULL AND r.weave_trigger_id='daily-review:'||OLD.review_date AND json_extract(s.envelope_json,'$.kind')='review-complete'
-          AND json_extract(s.envelope_json,'$.titleCheck')='complete' AND json_extract(s.envelope_json,'$.connectionCheck')='complete')
-          OR (r.weave_schedule_kind='connection-review' AND r.weave_trigger_id='connection-review:'||OLD.review_date AND json_extract(s.envelope_json,'$.kind')='complete')))
+         AND s.position=(SELECT max(position) FROM run_steps WHERE run_id=r.id) AND s.state='completed'
+         AND (n.run_id IS NULL OR (n.protected=1 AND s.position=0 AND s.native_state='completed'
+           AND s.envelope_json IS NULL AND s.result_json IS NULL AND q.request_id IS NOT NULL))
+         AND ((r.weave_schedule_kind IS NULL AND r.weave_trigger_id='daily-review:'||OLD.review_date
+           AND json_extract(COALESCE(c.publication_json,s.envelope_json),'$.kind')='review-complete'
+           AND json_extract(COALESCE(c.publication_json,s.envelope_json),'$.titleCheck')='complete'
+           AND json_extract(COALESCE(c.publication_json,s.envelope_json),'$.connectionCheck')='complete')
+           OR (r.weave_schedule_kind='connection-review' AND r.weave_trigger_id='connection-review:'||OLD.review_date
+             AND json_extract(COALESCE(c.publication_json,s.envelope_json),'$.kind')='complete')))
     OR EXISTS(SELECT 1 FROM restore_fences f WHERE f.entity_kind='run' AND f.entity_id=OLD.run_id)
   BEGIN SELECT RAISE(ABORT,'review completion immutable or unconfirmed'); END;
   CREATE TRIGGER IF NOT EXISTS daily_review_items_delete BEFORE DELETE ON daily_review_items

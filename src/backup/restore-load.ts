@@ -6,7 +6,7 @@ import { rebuildResponseSearch, rebuildThoughtSearch } from "../storage/search-p
 import { assertRestoreFenceSchema } from "../storage/restore-fences-schema";
 import { BackupCaptureError, check, type Guard } from "./capture-files";
 import { encodeTable, type BackupManifest, type RawCell } from "./format";
-import { backupTableDefinitions, backupTableShapes, currentBackupSchema, shapesForSchema, validateSourceSchema } from "./schema";
+import { backupTableDefinitions, backupTableShapes, currentBackupSchema, shapesForSchema, validateSourceSchema, type BackupAppSchema } from "./schema";
 import { readSqlSnapshot, table, validateBytes, type CapturedTable, type SqlSnapshot } from "./records";
 
 export class RestoreLoadError extends Error {
@@ -50,6 +50,37 @@ function binding(cell: RawCell): SQLQueryBindings {
   throw new RestoreLoadError();
 }
 
+/** Compare a legacy payload to its frozen projection only after verifying defaults of the added data. */
+function validateLegacyDefaults(loaded: SqlSnapshot, sourceSchema: BackupAppSchema): void {
+  check(["native_workflow_tool_runs","native_workflow_tool_requests","native_workflow_tool_receipts","search_discovery_native_origins"]
+    .every(name => table(loaded,name).rows.length === 0),"inconsistent-source");
+  if (sourceSchema === "thoughtloom-logical-12") return;
+  check(["export_tool_runs","export_tool_requests","export_tool_receipts"].every(name => table(loaded,name).rows.length === 0),"inconsistent-source");
+  if (sourceSchema === "thoughtloom-logical-11") return;
+  check(table(loaded,"evolve_saves").rows.length === 0 && table(loaded,"evolve_turn_history").rows.length === 0 &&
+    table(loaded,"evolve_turns").rows.every(row => row.values.run_id.storage === "null" && row.values.reply.storage === "null"),"inconsistent-source");
+  if (sourceSchema !== "thoughtloom-logical-10") check(table(loaded,"evolve_sessions").rows.length === 0 && table(loaded,"evolve_turns").rows.length === 0,"inconsistent-source");
+  if (sourceSchema !== "thoughtloom-logical-10" && sourceSchema !== "thoughtloom-logical-9") check(table(loaded,"local_work_stops").rows.length === 0,"inconsistent-source");
+  if (sourceSchema !== "thoughtloom-logical-10" && sourceSchema !== "thoughtloom-logical-9" && sourceSchema !== "thoughtloom-logical-8") {
+    check(table(loaded,"runs").rows.every(row => row.values.weave_schedule_kind.storage === "null"),"inconsistent-source");
+    if (sourceSchema !== "thoughtloom-logical-7") check(table(loaded,"run_screening_pairs").rows.every(row => row.values.excluded_connection_id.storage === "null"),"inconsistent-source");
+    if (sourceSchema !== "thoughtloom-logical-6" && sourceSchema !== "thoughtloom-logical-7") {
+      check(table(loaded,"daily_review_batches").rows.length === 0 && table(loaded,"daily_review_items").rows.length === 0,"inconsistent-source");
+      if (sourceSchema !== "thoughtloom-logical-5") check(table(loaded,"run_screening_passes").rows.length === 0 && table(loaded,"run_screening_pairs").rows.length === 0,"inconsistent-source");
+    }
+    if (sourceSchema === "thoughtloom-logical-1") {
+      check(table(loaded,"agent_instructions").rows.length === 0,"inconsistent-source");
+      check(table(loaded,"run_steps").rows.every(row => row.values.guidance?.storage === "null"),"inconsistent-source");
+    }
+    if (["thoughtloom-logical-1","thoughtloom-logical-2","thoughtloom-logical-3"].includes(sourceSchema)) check(table(loaded,"runs").rows.every(row => row.values.weave_retired_at?.storage === "null"),"inconsistent-source");
+    if (sourceSchema === "thoughtloom-logical-1" || sourceSchema === "thoughtloom-logical-2") {
+      const retained = new TextEncoder().encode("retained");
+      check(table(loaded,"export_intents").rows.every(row => row.values.local_disposition?.storage === "text" &&
+        Buffer.from(row.values.local_disposition.bytes).equals(retained)),"inconsistent-source");
+    }
+  }
+}
+
 /** Newly created empty DB only. All schema/trigger SQL comes from current app migration, never the payload. */
 export function loadRestoreDatabase(file: RestoreDatabaseFile, decoded: readonly CapturedTable[], manifest: BackupManifest, logger: Logger, guard: Guard): {schema:string;manifest:BackupManifest} {
   // Normal migration uses number-valued PRAGMAs; raw record loading uses a separate exact-integer connection.
@@ -83,29 +114,7 @@ export function loadRestoreDatabase(file: RestoreDatabaseFile, decoded: readonly
     const loaded = readSqlSnapshot(db,guard); validateBytes(loaded);
     const sourceSchema = manifest.appSchema ?? "thoughtloom-logical-1";
     if (sourceSchema !== currentBackupSchema) {
-      check(table(loaded,"evolve_saves").rows.length === 0 && table(loaded,"evolve_turn_history").rows.length === 0 &&
-        table(loaded,"evolve_turns").rows.every(row => row.values.run_id.storage === "null" && row.values.reply.storage === "null"),"inconsistent-source");
-      // Validate explicit additive defaults and compare every original byte against its frozen projection.
-      if (sourceSchema !== "thoughtloom-logical-10") check(table(loaded,"evolve_sessions").rows.length === 0 && table(loaded,"evolve_turns").rows.length === 0,"inconsistent-source");
-      if (sourceSchema !== "thoughtloom-logical-10" && sourceSchema !== "thoughtloom-logical-9") check(table(loaded,"local_work_stops").rows.length === 0,"inconsistent-source");
-      if (sourceSchema !== "thoughtloom-logical-10" && sourceSchema !== "thoughtloom-logical-9" && sourceSchema !== "thoughtloom-logical-8") {
-        check(table(loaded,"runs").rows.every(row => row.values.weave_schedule_kind.storage === "null"),"inconsistent-source");
-        if (sourceSchema !== "thoughtloom-logical-7") check(table(loaded,"run_screening_pairs").rows.every(row => row.values.excluded_connection_id.storage === "null"),"inconsistent-source");
-        if (sourceSchema !== "thoughtloom-logical-6" && sourceSchema !== "thoughtloom-logical-7") {
-          check(table(loaded,"daily_review_batches").rows.length === 0 && table(loaded,"daily_review_items").rows.length === 0,"inconsistent-source");
-          if (sourceSchema !== "thoughtloom-logical-5") check(table(loaded,"run_screening_passes").rows.length === 0 && table(loaded,"run_screening_pairs").rows.length === 0,"inconsistent-source");
-        }
-        if (sourceSchema === "thoughtloom-logical-1") {
-          check(table(loaded,"agent_instructions").rows.length === 0,"inconsistent-source");
-          check(table(loaded,"run_steps").rows.every(row => row.values.guidance?.storage === "null"),"inconsistent-source");
-        }
-        if (["thoughtloom-logical-1","thoughtloom-logical-2","thoughtloom-logical-3"].includes(sourceSchema)) check(table(loaded,"runs").rows.every(row => row.values.weave_retired_at?.storage === "null"),"inconsistent-source");
-        if (sourceSchema === "thoughtloom-logical-1" || sourceSchema === "thoughtloom-logical-2") {
-          const retained = new TextEncoder().encode("retained");
-          check(table(loaded,"export_intents").rows.every(row => row.values.local_disposition?.storage === "text" &&
-            Buffer.from(row.values.local_disposition.bytes).equals(retained)),"inconsistent-source");
-        }
-      }
+      validateLegacyDefaults(loaded,sourceSchema);
       const legacy = readSqlSnapshot(db,guard,shapesForSchema(sourceSchema));
       validateBytes(legacy,sourceSchema); compareRestoreRecords(legacy,manifest);
     } else compareRestoreRecords(loaded,manifest);

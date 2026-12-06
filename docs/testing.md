@@ -267,6 +267,8 @@ The format/schema suites use test-owned raw bytes/integers and migrated in-memor
 
 Daemon source-copy allowlists must include `storage/restore-fences-schema.ts`, `storage/restore-fences.ts`, `storage/search-projections.ts`, `domain/export-history.ts`, `storage/export-lifecycle-sql.ts` and the actual backup runtime closure: scheduler/whole-attempt/capture/Git/workspace codecs now also import `backup/records.ts`, `backup/snapshot.ts` and `backup/decode.ts`. Include the fixed `capture-worker.ts` subprocess entry and its reader inputs for configured capture. The integration bootstrap includes these dependencies even when automatic backup is disabled; the standalone `restore-staging.ts` API is not a daemon runtime import. The separate browser foundation harness needs no backup inputs unless its own import closure changes. No private environment or ignored build output is a fixture.
 
+The shared-record integration copy also includes the Export tool runtime and backup dependencies: `domain/export-tools.ts`, `backup/export-tool-records.ts`, `daemon/export-tool-routes.ts`, `agent/export-tool-history.ts`, `storage/export-tools.ts` and `storage/export-tools-schema.ts`.
+
 The shared-record source copy also includes `domain/local-work-stop.ts` and
 `storage/local-work-stop.ts`, `storage/local-work-stop-schema.ts`,
 `storage/local-work-stop-fence.ts` for the actual runtime/backup import closure.
@@ -935,6 +937,60 @@ Acceptance exercises the actual daemon, maintained SDK and native service: weavi
 The fixture records application/native/provider receipts and checks owned listeners, process group and observed descendants during cleanup. SIGINT/SIGTERM and normal completion share idempotent cleanup with bounded actions; failures are recorded without skipping later cleanup actions. Pure lifecycle tests exercise interruption using owned Bun subprocesses, not OpenCode. SIGKILL cannot be caught, and cleanup cannot guarantee absence of unknown detached descendants. Forced large history-page boundaries and universal model variants are not exercised by this fixture; separate controlled pagination and effort-mapping tests cover those contracts.
 
 This validates the owned setup, not personal-service configuration, arbitrary plugins, future releases or model quality. Restricted-role native deny rules are defense in depth, not a universal sandbox; Weaver/Evolve native execution is permissive. Omitting either explicit selector fails the dedicated command actionably rather than silently falling back to a shared service or installing packages.
+
+### Synthetic native plugin compatibility smoke
+
+```sh
+OPENCODE_TEST_BINARY=/absolute/verified-install/node_modules/.mise/@opencode+cli@2.4.5/node_modules/@opencode/cli/bin/opencode.exe \
+bun --no-env-file scripts/opencode-plugin-compatibility.ts
+```
+
+This separate probe observed OpenCode 2.4.5. It checks the direct executable against its installed platform package, requires system configuration to be absent, and owns its temporary HOME, XDG paths, database, workspace, service and loopback provider. It installs the public `@opencode/plugin@2.4.5` package in the temporary fixture; it does not use operator state or a real provider. The probe asserts direct tool execution identities and the exact matching tool result in the immediately following provider request. For a synthetic foreign continuation it requires the prompt's failed idle boundary, an empty inbox and zero additional provider requests. It retains a synthetic receipt under `/tmp/opencode`; normal completion and catchable termination use bounded cleanup for the owned installer, service, provider and fixture data.
+
+This generic plugin smoke is separate from the multi-workflow tool path below and does not use its network-namespace launcher. It does not prove authorization correlation between a particular model request and its executor, durable protection, or the Export workflow. The plugin SDK version is a fixture pin, not a production version gate. SIGKILL cannot be caught, and cleanup cannot guarantee absence of unknown detached descendants.
+
+### Synthetic native multi-workflow acceptance
+
+**Unavailable:** the native run is disabled while filesystem, dependency and
+process containment are being verified. The command below fails before
+preloading packages or starting a native service.
+
+The ordinary owned runtime fixture in `tests/agentic-export-tools-runtime.test.ts`
+checks admission refusal without native configuration, callback identity, and
+publication only after one owned prompt and an actual report tool submission.
+`tests/agent-runtime.test.ts` checks pre-content failure without the protection
+RPC. `tests/agentic-export-tools-storage.test.ts` checks that predecessor work
+cannot execute or publish; the history/restore fixtures seed retained
+predecessor records without reviving the old execution path.
+
+```sh
+OPENCODE_TEST_BINARY=/absolute/verified-install/node_modules/.mise/@opencode+cli@2.4.5/node_modules/@opencode/cli/bin/opencode.exe \
+bun --no-env-file scripts/opencode-acceptance-isolation.ts
+```
+
+Once enabled, select an existing verified direct Linux x86-64 OpenCode 2.4.5 executable and matching platform package; the path is a placeholder, not an installation command. The opt-in fixture is intended to own its native process, Hono daemon, SQLite database, temporary HOME/XDG paths and deterministic loopback provider. Its launcher must preload the pinned public `@opencode/plugin@2.4.5` SDK into a disposable directory outside isolated execution, then copy it into the fixture with the Export plugin. The fixture must not use the operator service, configuration or credentials. Project configuration discovery is disabled, and native `provider.use` policies deny all providers except the fixture's private Export provider.
+
+The separate synthetic containment probe runs without OpenCode or downloads:
+
+```sh
+bun --no-env-file scripts/opencode-containment-probe.ts
+```
+
+It requires Linux unprivileged user and network namespaces and `bwrap`. It checks private network, PID and mount namespaces, private loopback with no external routes, and host-positive file, Unix socket and IP sentinels that are unreachable inside. An explicitly mounted owned control socket remains usable. It also checks that a separately sessioned helper loses its host witness connection when the PID namespace exits and that its synthetic cancellation worker rejects a later spawn. Its system executable and library mounts are explicitly listed for this host. These checks do not yet establish containment for the real fixture or its dependencies.
+
+To check the copied-layout preparation separately, run:
+
+```sh
+bun --no-env-file scripts/opencode-acceptance-snapshot.ts
+```
+
+After the containment probe succeeds, this creates an owned temporary source snapshot from the static import graph and explicit runtime resources. It uses frozen root and fixture SDK lockfiles, an isolated home and caches, and disables install scripts. Those dependency installs can access the public registry. Inside the private namespace it checks daemon and plugin imports, both relative worker paths, private `/proc` access, spellfix loading in an in-memory database, and namespace checks against two synthetic child processes. It does not start OpenCode or a daemon. It is a preparation smoke, not a full native acceptance or a substitute for review of the eventual launcher.
+
+Both the launcher and direct invocation of `scripts/opencode-export-acceptance.ts` currently reject native acceptance. The planned SDK preload needs access to the public package registry.
+
+The intended tool path exercises the real plugin and daemon with the deterministic provider: Export search, full thought read and report submission, plus Search, Weaver, Evolve and Ideas tool calls. It checks owned input and session routing, cited Markdown publication, stale-call denial, and synthetic fork, move and plugin-free restart boundaries. A synthetic receipt, including redacted setup diagnostics, remains under `/tmp/opencode`. These are intended checks, not a claim that the current guarded acceptance has passed.
+
+This is not a live-provider test and does not verify an operator deployment or model quality. A successful synthetic run would not establish those behaviors.
 
 ## Isolated walkthrough
 

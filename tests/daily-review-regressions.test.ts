@@ -8,6 +8,7 @@ import { RunWorker } from "../src/agent/worker";
 import { captureBackup } from "../src/backup/capture";
 import { recoverRestoreStage, restoreBackup, stageRestoreSnapshot } from "../src/backup/restore-staging";
 import { RunAdmissionService } from "../src/domain/run";
+import { SqliteAgentBindings } from "../src/storage/agent-binding";
 import { ScriptedClient } from "./agentic-search-capability-fixture";
 import { dailyReviewFixture, type DailyReviewFixture } from "./fixtures/daily-review";
 import { pathBinding } from "./fixtures/media-path-worker";
@@ -16,30 +17,24 @@ function worker(f: DailyReviewFixture,client: ScriptedClient): RunWorker {
   return new RunWorker({db:f.db,...f.sources,bindingFor:run => pathBinding(run,f.dir),
     native:bindings => new OpenCodeAdapter(client,bindings,bindings.assertActive.bind(bindings),f.sources.logger)});
 }
-async function deniedReview(f: DailyReviewFixture): Promise<string> {
+function deniedReview(f: DailyReviewFixture): string {
   f.seed("subject");
   const batch = f.admit();
   if (batch.kind !== "admitted" || !batch.runIds[0]) throw new Error("Expected an owned daily review");
   const id = batch.runIds[0];
-  const client = new ScriptedClient(() => ({version:1,kind:"request",request:{capability:"interpretation",arguments:{text:"Forbidden owned output",sourceIds:[]}}}));
-  const w = worker(f,client);
-  try {
-    for (let i=0;i<30 && f.run(id).status !== "failed";i++) await w.tick(id);
-    expect(f.run(id).status).toBe("failed");
-    expect(client.prompts).toHaveLength(1);
-    const step = f.steps.steps(id).at(-1);
-    expect(step?.envelope).toMatchObject({kind:"request",request:{capability:"interpretation"}});
-    expect(step?.state).toBe("completed");
-    expect(step?.result).toBeNull();
-    expect(f.ops.stepReceipt(id,step?.promptId ?? "missing")).toBeNull();
-    expect(f.reviews.lastReviewedAt("subject")).toBeNull();
-    expect(f.db.query("SELECT id FROM thoughts WHERE parent_id='subject'").all()).toEqual([]);
-    return id;
-  } finally { w.pause(); await w.drain(); }
+  const {claim,promptId} = f.seedHistoricalRequest(id,pathBinding(f.run(id),f.dir),
+    {capability:"interpretation",arguments:{text:"Forbidden owned output",sourceIds:[]}});
+  f.ops.fail(claim);
+  expect(f.run(id).status).toBe("failed");
+  expect(f.steps.steps(id).at(-1)).toMatchObject({state:"completed",envelope:{kind:"request",request:{capability:"interpretation"}},result:null});
+  expect(f.ops.stepReceipt(id,promptId)).toBeNull();
+  expect(f.reviews.lastReviewedAt("subject")).toBeNull();
+  expect(f.db.query("SELECT id FROM thoughts WHERE parent_id='subject'").all()).toEqual([]);
+  return id;
 }
 
 test("real backup and staging preserve an inert denied final daily request", async () => dailyReviewFixture(async f => {
-  const id = await deniedReview(f), output = join(f.dir,"backup"), staging = join(f.dir,"staging");
+  const id = deniedReview(f), output = join(f.dir,"backup"), staging = join(f.dir,"staging");
   await mkdir(output,{mode:0o700}); await mkdir(staging,{mode:0o700});
   const backup = await captureBackup({databasePath:f.path,mediaDirectory:f.media,outputDirectory:output,logger:f.sources.logger});
   const stage = await stageRestoreSnapshot({snapshotDirectory:backup.snapshotDirectory,stagingParentDirectory:staging,logger:f.sources.logger});
@@ -66,14 +61,14 @@ test("real backup and staging preserve an inert denied final daily request", asy
 }),45000);
 
 test("real backup still refuses a denied daily request with a fabricated retained result", async () => dailyReviewFixture(async f => {
-  const id = await deniedReview(f), output = join(f.dir,"backup");
+  const id = deniedReview(f), output = join(f.dir,"backup");
   f.db.run("UPDATE run_steps SET result_json=? WHERE run_id=?",[JSON.stringify({type:"interpretation",thought:"fabricated"}),id]);
   await mkdir(output,{mode:0o700});
   await expect(captureBackup({databasePath:f.path,mediaDirectory:f.media,outputDirectory:output,logger:f.sources.logger})).rejects.toMatchObject({code:"inconsistent-source"});
 }),45000);
 
 test("real backup still refuses a forbidden processed daily predecessor", async () => dailyReviewFixture(async f => {
-  const id = await deniedReview(f), output = join(f.dir,"backup");
+  const id = deniedReview(f), output = join(f.dir,"backup");
   f.db.run("UPDATE run_steps SET state='processed',result_json='{}' WHERE run_id=?",[id]);
   f.db.run("INSERT INTO run_steps(run_id,position,prompt_id,input,state,native_state) VALUES (?,1,'forged-successor','Owned forged successor','prepared','unknown')",[id]);
   await mkdir(output,{mode:0o700});
@@ -84,13 +79,17 @@ async function legacySettledEvolve(f: DailyReviewFixture) {
   f.seed("root");
   const admission = new RunAdmissionService({...f.sources,repository:f.runs}).admit("user","evolve",{parentId:"root",text:"Owned contribution"});
   if (!admission.contribution) throw new Error("Expected owned contribution");
-  const client = new ScriptedClient(() => ({version:1,kind:"complete",reply:"Owned native completion"}));
-  client.holdOutput = true;
-  const initial = worker(f,client);
-  try {
-    for (let i=0;i<20 && client.prompts.length === 0;i++) await initial.tick(admission.run.id);
-    expect(client.prompts).toHaveLength(1);
-  } finally { initial.pause(); await initial.drain(); }
+  const client = new ScriptedClient(() => { throw new Error("Historical run must not submit again"); });
+  const {id,promptId,sessionId} = admission.run, claim = f.prepare(id), binding = pathBinding(admission.run,f.dir);
+  const text = f.steps.steps(id)[0]?.input;
+  if (text === null || text === undefined) throw new Error("Expected historical exact prompt");
+  new SqliteAgentBindings(f.db,f.sources.logger).bind(id,binding,claim);
+  await client.sessionCreate({id:sessionId,location:binding.location,model:binding.model,permissions:binding.permissions,
+    metadata:{owner:"thoughtloom",runId:id,protocolVersion:"1"}});
+  f.steps.setStepState(claim,promptId,"submitting");
+  // Retained native history proves only terminal execution. No historical assistant reply is authored or adopted.
+  client.messages.set(sessionId,[{id:promptId,type:"user",time:{created:10},text},
+    {id:"owned-historical-idle",type:"idle",time:{created:15},outcome:"interrupted"}]);
   f.runs.stop(admission.run.id);
   const discovery = f.db.query<{id:string},[string]>("SELECT id FROM runs WHERE weave_subject_id=? AND kind='weave'").get(admission.contribution.id);
   if (!discovery) throw new Error("Expected creation discovery owner");
@@ -101,7 +100,6 @@ async function legacySettledEvolve(f: DailyReviewFixture) {
   expect(f.steps.steps(admission.run.id)[0]?.state).toBe("submitting");
   f.rejection.rejectThought("user","root");
   expect(f.admit().kind).toBe("deferred");
-  client.holdOutput = false;
   return {runId:admission.run.id,subjectId:admission.contribution.id,client};
 }
 
@@ -113,7 +111,7 @@ test.each(["direct","supervisor"] as const)("%s reconciliation proves a historic
     const generation = f.run(historical.runId).generation;
     if (mode === "direct") await w.tick(historical.runId); else await supervisor.poll();
     expect(historical.client.historyRequests.length).toBeGreaterThan(previousReads);
-    expect(historical.client.prompts).toHaveLength(1);
+    expect(historical.client.prompts).toEqual([]);
     expect(f.run(historical.runId).status).toBe("interrupted");
     expect(f.run(historical.runId).generation).toBe(generation);
     expect(f.runs.reply(historical.runId)).toBeNull();
@@ -132,7 +130,7 @@ test("historically settled Evolve with missing native history stays blocking and
     const previousReads = historical.client.historyRequests.length;
     await w.tick(historical.runId);
     expect(historical.client.historyRequests.length).toBeGreaterThan(previousReads);
-    expect(historical.client.prompts).toHaveLength(1);
+    expect(historical.client.prompts).toEqual([]);
     expect(f.steps.steps(historical.runId)[0]?.state).toBe("submitting");
     expect(f.admit().kind).toBe("deferred");
   } finally { w.pause(); await w.drain(); }
@@ -147,7 +145,7 @@ test("historically settled Evolve with conflicting native input stays blocking w
     const previousReads = historical.client.historyRequests.length;
     await w.tick(historical.runId);
     expect(historical.client.historyRequests.length).toBeGreaterThan(previousReads);
-    expect(historical.client.prompts).toHaveLength(1); expect(historical.client.interrupts).toEqual([]);
+    expect(historical.client.prompts).toEqual([]); expect(historical.client.interrupts).toEqual([]);
     expect(f.steps.steps(historical.runId)[0]?.state).toBe("submitting");
     expect(f.admit().kind).toBe("deferred");
   } finally { w.pause(); await w.drain(); }

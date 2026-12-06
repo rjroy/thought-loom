@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { SearchConflictError, SearchStorageError } from "../domain/agentic-search";
+import { nativeWorkflowOwnedTables } from "./native-workflow-tools-schema";
 import { assertRestoreFenceSchema } from "./restore-fences-schema";
 
 /** Default local-only path. A binding/setup flight or possible dispatch requires the explicit retention controller. */
@@ -44,7 +45,8 @@ export function purgeSearchSessionContent(db: Database, sessionId: string): void
   db.run("DELETE FROM search_composer_contexts WHERE session_id=CAST(? AS TEXT)", [id]);
   db.run("DELETE FROM search_discoveries WHERE session_id=CAST(? AS TEXT)", [id]);
   db.run("DELETE FROM search_messages WHERE session_id=CAST(? AS TEXT)", [id]);
-  for (const table of ["run_issued_thoughts", "run_operation_receipts", "run_replies", "run_context", "agent_bindings", "run_steps"]) {
+  // Discoveries cascade to native origins first; those origins reference the accepted tool receipts.
+  for (const table of [...nativeWorkflowOwnedTables,"run_issued_thoughts","run_operation_receipts","run_replies","run_context","agent_bindings","run_steps"]) {
     db.run(`DELETE FROM ${table} WHERE run_id IN (${owned})`, [id]);
   }
   // The retained turn still proves each run's kind and tombstone; its FK cascade is deliberately last.

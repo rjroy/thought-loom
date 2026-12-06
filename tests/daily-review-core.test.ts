@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { initialWorkerPrompt } from "../src/agent/worker-prompts";
+import { initialWorkerPrompt } from "./fixtures/legacy-worker-prompts";
 import { RunForbiddenError } from "../src/domain/run";
 import { parseEnvelope, ProtocolValidationError, type ProtocolEnvelope } from "../src/domain/run-protocol";
 import { resolveWeavePurpose } from "../src/domain/weave-scheduling";

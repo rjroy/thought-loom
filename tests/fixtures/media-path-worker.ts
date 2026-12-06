@@ -18,6 +18,8 @@ import { SqliteTitleRepository } from "../../src/storage/title";
 import { ScriptedClient } from "../agentic-search-capability-fixture";
 import { bounded, fileChunks, fileSourceId, mediaFileFixture, type MediaFileFixture } from "./media-files";
 import { independentPng } from "./media-rasters";
+import type { NativeWorkflowTestScript } from "./evolve-native-client";
+import { nativeWorkflowWorker } from "./native-workflow-worker";
 
 export const pathRequest = (capability: string, arguments_: object) =>
   ({version:1,kind:"request",request:{capability,arguments:arguments_}});
@@ -87,6 +89,8 @@ async function setup(base: MediaFileFixture, clarification: string | null) {
     expect(Array.from(await readFile(path))).toEqual(Array.from(bytes));
     return path;
   };
+  // Separate connection-discovery migration still consumes this historical fixture API.
+  // Current media execution tests use nativeWorker; do not add new assistant-envelope callers.
   const worker = (script: (index: number, input: string) => object) => {
     const client = new ScriptedClient(script);
     const instance = new RunWorker({db:base.db,...sources,mediaPath,
@@ -94,6 +98,11 @@ async function setup(base: MediaFileFixture, clarification: string | null) {
       native:bindings => new OpenCodeAdapter(client,bindings,bindings.assertActive.bind(bindings),sources.logger)});
     workers.push(instance);
     return {instance,client};
+  };
+  const nativeWorker = (script: NativeWorkflowTestScript) => {
+    const fixture = nativeWorkflowWorker(base.db,sources,base.dir,script,{mediaPath});
+    workers.push(fixture.instance);
+    return fixture;
   };
   const run = (runId: string): RunRecord => {
     const value = runs.get(runId);
@@ -111,7 +120,7 @@ async function setup(base: MediaFileFixture, clarification: string | null) {
     await until(instance,runId,() => ["completed","failed","interrupted"].includes(run(runId).status));
   };
   return {db:base.db,store:base.store,directory:base.directory,source,bytes,path,subjectId,sources,runs,steps,ops,
-    capabilities,rejection,titles,admissions,exports,imports,requestedSources,worker,run,until,finish,
+    capabilities,rejection,titles,admissions,exports,imports,requestedSources,worker,nativeWorker,run,until,finish,
     holdPath() {
       if (held) throw new Error("A fixture path resolution is already held");
       const gate = {entered:Promise.withResolvers<void>(),release:Promise.withResolvers<void>()};

@@ -39,9 +39,16 @@ interface ReceiptRow {
   readonly operation: string;
   readonly result: string;
   readonly thoughtId: string | null;
-  readonly format: "legacy" | "step";
+  readonly format: "legacy" | "step" | "native";
 }
 const stepColumns = "run_id AS runId,position,prompt_id AS promptId,input,state,envelope_json AS envelopeJson,result_json AS resultJson";
+export function requireFullThoughtReads(db: Database, runId: string, ids: readonly string[]): void {
+  const witness = db.query(`SELECT 1 FROM run_context
+    WHERE run_id=? AND kind='thought' AND ref_id=CAST(? AS TEXT) AND full_read=1`);
+  for (const id of ids) {
+    if (!witness.get(runId,new TextEncoder().encode(id))) throw new RunForbiddenError("A full read is required before using a thought as evidence");
+  }
+}
 function decodeStep(row: StepRow): RunStep {
   return { runId: row.runId, position: row.position, promptId: row.promptId, input: row.input, state: row.state,
     envelope: row.envelopeJson === null ? null : parseEnvelope(row.envelopeJson), result: row.resultJson === null ? null : JSON.parse(row.resultJson) };
@@ -210,7 +217,7 @@ export class SqliteRunAggregate {
     }
     for (const receipt of this.db.query<{format:string;operation:string},[string]>(
       "SELECT format,operation_json AS operation FROM run_operation_receipts WHERE run_id=?").all(run.id)) {
-      if (receipt.format !== "step") throw new RunForbiddenError("Restricted weave cannot replay legacy operations");
+      if (receipt.format !== "step" && receipt.format !== "native") throw new RunForbiddenError("Restricted weave cannot replay legacy operations");
       const operation = parseStepOperation(JSON.parse(receipt.operation));
       assertWeaveCapability(purpose,operation.type);
       stepOperationScope(run,intent,operation,purpose);

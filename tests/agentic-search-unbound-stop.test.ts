@@ -8,7 +8,7 @@ import { ExecutionOwnerLease } from "../src/storage/execution-owner";
 import { SqliteRunRepository } from "../src/storage/run";
 import { SqliteRunOperations } from "../src/storage/run-operations";
 import { SqliteRunWorkerState } from "../src/storage/run-worker";
-import { initialWorkerPrompt } from "../src/agent/worker-prompts";
+import { initialWorkerPrompt } from "./fixtures/legacy-worker-prompts";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
 import { ScriptedClient, config, knowledge, logger, now, setup } from "./agentic-search-capability-fixture";
 

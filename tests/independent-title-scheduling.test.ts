@@ -1,16 +1,16 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { rename } from "node:fs/promises";
+import { dirname } from "node:path";
 import { startDaemon, type RunningDaemon } from "../src/daemon/runtime";
-import { RunForbiddenError } from "../src/domain/run";
-import { initialWorkerPrompt } from "../src/agent/worker-prompts";
+import { initialWorkerPrompt } from "./fixtures/legacy-worker-prompts";
 import { SqliteRunWorkerState } from "../src/storage/run-worker";
 import { SqliteScheduledTitles } from "../src/storage/title-scheduling";
 import { SqliteReinterpretations } from "../src/storage/reinterpretation";
-import { ScriptedClient, config as agent } from "./agentic-search-capability-fixture";
-import { dailyReviewFixture } from "./fixtures/daily-review";
-import { mediaPathFixture, pathBinding } from "./fixtures/media-path-worker";
-import type { CapabilityRequest } from "../src/domain/capability";
+import { dailyReviewFixture, type DailyReviewFixture } from "./fixtures/daily-review";
+import { mediaPathFixture } from "./fixtures/media-path-worker";
+import { EvolveNativeClient, type NativeWorkflowTestScript } from "./fixtures/evolve-native-client";
+import { nativeCompletion, nativeTool, nativeWorkflowWorker, ownedWorkflowService, ownedWorkflowToken } from "./fixtures/native-workflow-worker";
 
 const credentials = {user:"owned-title-user-012345678901234567890",ai:"owned-title-agent-01234567890123456789"};
 const now = "2031-01-01T12:00:00.000Z";
@@ -21,19 +21,42 @@ function scheduled(db: Database): ScheduledRun[] {
     session_id AS sessionId,prompt_id AS promptId,weave_schedule_kind AS scheduleKind FROM runs WHERE kind='weave' ORDER BY rowid`).all();
 }
 
-async function daemonFixture(path: string, mediaDirectory: string, client: ScriptedClient,
-  action: (pulse: () => void) => Promise<void>, unavailable = false, time = now): Promise<void> {
+async function daemonFixture(path: string, mediaDirectory: string, script: NativeWorkflowTestScript,
+  action: (pulse: () => void, client: EvolveNativeClient) => Promise<void>, unavailable = false, time = now): Promise<void> {
   let callback: (() => void) | undefined, daemon: RunningDaemon | undefined;
+  const client = new EvolveNativeClient((endpoint,body) => {
+    if (!daemon) throw new Error("Owned title daemon not running");
+    return fetch(new URL(`/internal/opencode/v1${endpoint}`,daemon.url),{
+      method:"POST",headers:{authorization:`Bearer ${ownedWorkflowToken}`,"content-type":"application/json"},
+      body:JSON.stringify(body),signal:AbortSignal.timeout(2000),
+    });
+  },script);
+  const agent = {service:{url:ownedWorkflowService},directory:dirname(path),model:{providerID:"fixture",id:"model"},
+    effort:{quick:null,standard:null,thorough:null},
+    exportTools:{callbackToken:ownedWorkflowToken}};
   try {
     daemon = await startDaemon({dbPath:path,mediaDir:mediaDirectory,port:0,credentials,agent},() => {},{
       now:() => time,logSink:() => {},resolveAgentService:async () => {
         if (unavailable) throw new Error("Owned service unavailable");
-        return {url:"http://127.0.0.1:44991"};
+        return {url:ownedWorkflowService};
       },
       createPublicClient:() => client,startTimer:poll => { callback = poll; return () => {}; },
     });
-    await action(() => callback?.());
+    await action(() => {
+      const error = client.scriptErrors[0];
+      if (error !== undefined) throw error;
+      callback?.();
+    },client);
   } finally { await daemon?.stop(); }
+}
+const unavailable: NativeWorkflowTestScript = async () => { throw new Error("Unavailable native service must not submit"); };
+async function runNative(f: DailyReviewFixture, id: string, script: NativeWorkflowTestScript) {
+  const {instance,client} = nativeWorkflowWorker(f.db,f.sources,f.dir,script);
+  try {
+    for (let i=0;i<30 && !["completed","failed"].includes(f.run(id).status);i++) await instance.tick(id);
+    expect(client.scriptErrors).toEqual([]); expect(client.prompts).toHaveLength(1);
+    expect(f.steps.steps(id)).toHaveLength(1);
+  } finally { instance.pause(); await instance.drain(); }
 }
 
 async function waitFor(predicate: () => boolean, pulse: () => void): Promise<boolean> {
@@ -50,10 +73,9 @@ test("title admissions are independently bounded, skip unavailable subjects, and
   f.steps.prepare(claim,{promptId:busy.promptId,input:"Owned potentially dispatched prompt"});
   f.steps.setStepState(claim,busy.promptId,"submitting");
   f.runs.stop(busy.id); f.steps.settleCancellation(busy.id); // Settled flag without terminal proof is not safe.
-  const unavailable = new ScriptedClient(() => { throw new Error("Unexpected prompt"); });
   // Hold native execution outside the fixture: admission must be durable even when the service is unavailable.
   let before: ScheduledRun[] = [];
-  await daemonFixture(f.path,f.media,unavailable,async pulse => {
+  await daemonFixture(f.path,f.media,unavailable,async (pulse,client) => {
     expect(await waitFor(() => scheduled(f.db).filter(run => run.scheduleKind === "title-only").length === 20 &&
       scheduled(f.db).some(run => run.scheduleKind === "connection-review"),pulse)).toBe(true);
     before = scheduled(f.db);
@@ -63,69 +85,61 @@ test("title admissions are independently bounded, skip unavailable subjects, and
     expect(titles.some(run => ["already-titled","rejected","busy"].includes(run.subjectId))).toBe(false);
     expect(reviews.some(run => ["rejected","busy"].includes(run.subjectId))).toBe(false);
     expect(new Set(titles.map(run => run.subjectId)).size).toBe(20);
-    expect(unavailable.prompts).toEqual([]);
+    expect(client.prompts).toEqual([]);
   },true);
-  await daemonFixture(f.path,f.media,unavailable,async pulse => {
+  await daemonFixture(f.path,f.media,unavailable,async (pulse,client) => {
     for (let i=0;i<20;i++) { pulse(); await Bun.sleep(5); }
     expect(scheduled(f.db)).toEqual(before);
-    expect(unavailable.prompts).toEqual([]);
+    expect(client.prompts).toEqual([]);
   },true);
 }));
 
-test("new scheduled connection review has no title authority", async () => dailyReviewFixture(f => {
+test("new scheduled connection review has no title authority", async () => dailyReviewFixture(async f => {
   f.seed("subject");
   const batch = f.admit();
   if (batch.kind !== "admitted") throw new Error("Expected an owned connection review");
   const runId = batch.runIds[0]; if (!runId) throw new Error("Expected one review");
-  const claim = f.runs.claim(runId);
-  const step = f.state.prepareInitial(claim,initialWorkerPrompt);
-  if (step.input === null) throw new Error("Expected prepared review input");
-  const prompt = JSON.parse(step.input) as {capabilities:{capability:string}[];instructions:string[]};
-  expect(prompt.capabilities.map(item => item.capability)).not.toContain("title-fill");
-  expect(prompt.instructions.join(" ")).not.toContain("titleCheck");
-  const title = {capability:"title-fill",arguments:{title:"Forbidden scheduled title"}} as const;
-  f.steps.completeStep(claim,step.promptId,{version:1,kind:"request",request:title});
-  expect(() => f.capabilities.dispatch(claim,step.promptId,title)).toThrow(RunForbiddenError);
+  await runNative(f,runId,async turn => {
+    expect(turn.tools).not.toContain("thoughtloom_title_fill");
+    expect(turn.input.text).not.toContain("titleCheck");
+    expect((await turn.call("thoughtloom_title_fill",{title:"Forbidden scheduled title"})).status).toBe(403);
+    await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"No changes"});
+  });
   expect(f.store.getThought("subject")?.title).toBeNull();
 }));
 
-test("a scheduled late fill preserves a concurrent user title and completes internally", async () => dailyReviewFixture(f => {
+test("a scheduled late fill preserves a concurrent user title and completes internally", async () => dailyReviewFixture(async f => {
   f.seed("subject");
   const batch = new SqliteScheduledTitles(f.db,f.sources).admitDueBatch(now,true);
   if (batch.kind !== "admitted" || !batch.runIds[0]) throw new Error("Expected scheduled title work");
-  const runId = batch.runIds[0], claim = f.runs.claim(runId), step = f.state.prepareInitial(claim,initialWorkerPrompt);
-  const request = {capability:"title-fill",arguments:{title:"Late generated title"}} as const;
-  f.steps.completeStep(claim,step.promptId,{version:1,kind:"request",request});
-  f.titles.setUser("user","subject","User title");
-  const result = f.capabilities.dispatch(claim,step.promptId,request);
-  expect(result).toEqual({type:"title-fill",status:"unchanged"});
-  const next = f.steps.advance(claim,step.promptId,result,{promptId:f.sources.id(),input:"Owned confirmed result"});
-  f.steps.completeStep(claim,next.promptId,{version:1,kind:"complete",reply:"Title exists"});
-  f.state.finish(claim,next.promptId);
+  const runId = batch.runIds[0];
+  await runNative(f,runId,async turn => {
+    f.titles.setUser("user","subject","User title");
+    expect(await nativeTool(turn,"thoughtloom_title_fill",{title:"Late generated title"})).toEqual({type:"title-fill",status:"unchanged"});
+    await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"Title exists"});
+  });
   expect(f.runs.get(runId)?.status).toBe("completed");
   expect(f.store.getThought("subject")).toMatchObject({title:"User title",titleAuthor:"user"});
   expect(f.runs.reply(runId)).toBeNull();
 }));
 
 test.each([
-  {capability:"search",arguments:{query:"other"}},
-  {capability:"readThought",arguments:{id:"other"}},
-  {capability:"interpretation",arguments:{text:"Forbidden output",sourceIds:[]}},
-  {capability:"connection",arguments:{fromId:"subject",toId:"other",category:"related",explanation:"Forbidden relation",sourceIds:[]}},
-] satisfies readonly CapabilityRequest[])("scheduled title worker refuses $capability even with normal native permissions", async request => dailyReviewFixture(f => {
+  {tool:"thoughtloom_search",args:{query:"other"}},
+  {tool:"thoughtloom_read_thought",args:{id:"other"}},
+  {tool:"thoughtloom_interpretation",args:{text:"Forbidden output",sourceIds:[]}},
+  {tool:"thoughtloom_connection",args:{fromId:"subject",toId:"other",category:"related",explanation:"Forbidden relation",sourceIds:[]}},
+] satisfies readonly {tool:string;args:object}[])("scheduled title worker refuses $tool even with normal native permissions", async request => dailyReviewFixture(async f => {
   f.seed("subject","2029-01-01T00:00:00.000Z"); f.seed("other");
   const batch = new SqliteScheduledTitles(f.db,f.sources).admitDueBatch(now,true);
   if (batch.kind !== "admitted" || !batch.runIds[0]) throw new Error("Expected scheduled title work");
-  const run = f.run(batch.runIds[0]), claim = f.runs.claim(run.id);
-  const step = f.state.prepareInitial(claim,context => initialWorkerPrompt(context,pathBinding(run,f.dir)));
-  if (!step.input) throw new Error("Expected scheduled title input");
-  const prompt = JSON.parse(step.input) as {capabilities:{capability:string}[]};
-  expect(prompt.capabilities.map(item => item.capability)).toEqual(["title-fill"]);
-  expect(step.input).toContain("operator-configured native tools");
-  f.steps.completeStep(claim,step.promptId,{version:1,kind:"request",request});
-  expect(() => f.capabilities.dispatch(claim,step.promptId,request)).toThrow(RunForbiddenError);
+  const run = f.run(batch.runIds[0]);
+  await runNative(f,run.id,async turn => {
+    expect(turn.tools).toEqual(["thoughtloom_complete_weave","thoughtloom_title_fill"]);
+    expect((await turn.call(request.tool,request.args)).status).toBe(403);
+    return "failed";
+  });
   expect(f.steps.steps(run.id)[0]?.result).toBeNull();
-  expect(f.ops.stepReceipt(run.id,step.promptId)).toBeNull();
+  expect(f.db.query("SELECT 1 FROM native_workflow_tool_receipts WHERE run_id=?").all(run.id)).toEqual([]);
   expect(f.db.query("SELECT id FROM connections").all()).toEqual([]);
   expect(f.store.getThought("subject")?.title).toBeNull();
 }));
@@ -173,14 +187,12 @@ test("a retired interpretation and unrelated title admission do not block its re
   expect(f.run(old.id).status).toBe("failed");
 }));
 
-test("a no-change scheduled connection review completes without a title check or public reply", async () => dailyReviewFixture(f => {
+test("a no-change scheduled connection review completes without a title check or public reply", async () => dailyReviewFixture(async f => {
   f.seed("subject");
   const batch = f.admit();
   if (batch.kind !== "admitted" || !batch.runIds[0]) throw new Error("Expected an owned review");
-  const runId = batch.runIds[0], claim = f.runs.claim(runId);
-  const step = f.state.prepareInitial(claim,initialWorkerPrompt);
-  f.steps.completeStep(claim,step.promptId,{version:1,kind:"complete",reply:"No useful connection"});
-  f.state.finish(claim,step.promptId);
+  const runId = batch.runIds[0];
+  await runNative(f,runId,turn => nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"No useful connection"}));
   expect(f.runs.get(runId)?.status).toBe("completed");
   expect(f.reviews.lastReviewedAt("subject")).toBe("2031-01-01T12:00:00.000Z");
   expect(f.store.getThought("subject")?.title).toBeNull();
@@ -191,13 +203,12 @@ test("title scheduling handles retained media without opening its original", asy
   f.rejection.rejectThought("user",f.subjectId);
   const held = `${f.path}.title-test-held`;
   await rename(f.path,held);
-  const client = new ScriptedClient((_index,input) => {
-    const prompt = JSON.parse(input) as {kind:string;request?:{capability:string}};
-    if (prompt.kind === "job") return {version:1,kind:"request",request:{capability:"title-fill",arguments:{title:"Owned media label"}}};
-    return {version:1,kind:"complete",reply:"Title saved"};
-  });
   try {
-    await daemonFixture(f.db.filename,f.directory,client,async pulse => {
+    await daemonFixture(f.db.filename,f.directory,async turn => {
+      expect(turn.tools).toEqual(["thoughtloom_complete_weave","thoughtloom_title_fill"]);
+      expect(await nativeTool(turn,"thoughtloom_title_fill",{title:"Owned media label"})).toMatchObject({status:"filled"});
+      await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"Title saved"});
+    },async (pulse,client) => {
       const filled = await waitFor(() => f.store.getThought(f.source.id)?.title === "Owned media label",pulse);
       expect(filled).toBe(true);
       const titleRun = scheduled(f.db).find(run => run.scheduleKind === "title-only");
@@ -206,8 +217,7 @@ test("title scheduling handles retained media without opening its original", asy
       expect(f.runs.reply(titleRun.id)).toBeNull();
       const initial = client.prompts.find(prompt => JSON.parse(prompt.text).kind === "job");
       if (!initial) throw new Error("Expected a scheduled media title prompt");
-      const prompt = JSON.parse(initial.text) as {capabilities:{capability:string}[];originals?:unknown;context:{thoughts:{id:string}[]}};
-      expect(prompt.capabilities.map(item => item.capability)).toEqual(["title-fill"]);
+      const prompt = JSON.parse(initial.text) as {originals?:unknown;context:{thoughts:{id:string}[]}};
       expect(prompt.originals).toBeUndefined();
       expect(prompt.context.thoughts.map(thought => thought.id)).toEqual([f.source.id]);
       expect(initial.text).not.toContain(f.path);
@@ -218,9 +228,8 @@ test("title scheduling handles retained media without opening its original", asy
 
 test("a settled untitled media attempt retries on a later day, not on the same day", async () => mediaPathFixture(async f => {
   f.rejection.rejectThought("user",f.subjectId);
-  const client = new ScriptedClient(() => { throw new Error("Unavailable native service must not submit"); });
   let first: ScheduledRun | undefined;
-  await daemonFixture(f.db.filename,f.directory,client,async pulse => {
+  await daemonFixture(f.db.filename,f.directory,unavailable,async pulse => {
     expect(await waitFor(() => scheduled(f.db).length > 0,pulse)).toBe(true);
     const jobs = scheduled(f.db);
     expect(jobs).toHaveLength(1);
@@ -232,11 +241,11 @@ test("a settled untitled media attempt retries on a later day, not on the same d
   },true);
   if (!first) throw new Error("Expected the first scheduled media title attempt");
   const original = first;
-  await daemonFixture(f.db.filename,f.directory,client,async pulse => {
+  await daemonFixture(f.db.filename,f.directory,unavailable,async pulse => {
     for (let i=0;i<20;i++) { pulse(); await Bun.sleep(5); }
     expect(scheduled(f.db)).toEqual([original]);
   },true);
-  await daemonFixture(f.db.filename,f.directory,client,async pulse => {
+  await daemonFixture(f.db.filename,f.directory,unavailable,async (pulse,client) => {
     expect(await waitFor(() => scheduled(f.db).length === 2,pulse)).toBe(true);
     const jobs = scheduled(f.db);
     expect(jobs).toHaveLength(2);

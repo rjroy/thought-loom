@@ -1,4 +1,4 @@
-import type { InboxItem, NativeInboxItem, NativeMessage, Observation, PersistedPrompt, ImportObservation, ImportTerminalEvidence, PublicClient } from "./opencode-adapter";
+import type { InboxItem, NativeInboxItem, NativeMessage, PersistedPrompt, ImportObservation, ImportTerminalEvidence, PublicClient } from "./opencode-adapter";
 import { createHash } from "node:crypto";
 import { AgentBindingError, allowsNativeTools, type AgentBinding } from "./binding";
 import { AgentUncertainError } from "./errors";
@@ -30,19 +30,6 @@ export function hasUntrackedInboxContext(item: InboxItem): boolean {
   return Boolean(item.unsafe);
 }
 
-/** Native has no assistant-to-user parent field; the last parent assistant and its idle close the owned turn. */
-function completedOutput(turn: readonly NativeMessage[]): string | null {
-  const boundaries = turn.filter(message => message.type === "assistant" || message.type === "idle");
-  const terminal = boundaries.at(-1), final = boundaries.at(-2);
-  if (terminal?.type !== "idle" || terminal.error || terminal.outcome !== "succeeded" ||
-      boundaries.filter(message => message.type === "idle").length !== 1 || final?.type !== "assistant" ||
-      final.error || final.unsafe || typeof final.time.completed !== "number" || !Number.isFinite(final.time.completed) ||
-      final.time.completed < final.time.created || final.time.completed > terminal.time.created ||
-      final.finish !== "stop" || final.hasTools) return null;
-  const output = final?.content.map(item => item.text).join("") ?? "";
-  return output.trim() ? output : null;
-}
-
 /** Authorize existing native context against a claim-fenced snapshot of all persisted run inputs. */
 export function authorizeSubmissionHistory(prompts: readonly PersistedPrompt[], messages: readonly NativeMessage[], binding?: AgentBinding): void {
   const nativeTools = binding !== undefined && allowsNativeTools(binding);
@@ -72,8 +59,8 @@ export function authorizeSubmissionHistory(prompts: readonly PersistedPrompt[], 
 type CorrelatedTurn = {readonly state:"pending"|"running"|"uncertain"|"quarantined"}
   | {readonly state:"idle";readonly current:PersistedPrompt;readonly turn:readonly NativeMessage[]};
 
-/** Shared identity/context/inbox gates; terminal interpretation belongs to each protocol. */
-function correlateTurn(sessionId: string, prompts: readonly PersistedPrompt[], messages: readonly NativeMessage[], inbox: readonly NativeInboxItem[], active: Readonly<Record<string,unknown>>, nativeTools = false): CorrelatedTurn {
+/** Restricted import identity/context/inbox gates. */
+function correlateTurn(sessionId: string, prompts: readonly PersistedPrompt[], messages: readonly NativeMessage[], inbox: readonly NativeInboxItem[], active: Readonly<Record<string,unknown>>): CorrelatedTurn {
   const current = prompts.at(-1);
   if (!current || new Set(prompts.map(item => item.promptId)).size !== prompts.length) return {state:"quarantined"};
   const known = new Map(prompts.map((item,index) => [item.promptId,{...item,index}]));
@@ -83,7 +70,7 @@ function correlateTurn(sessionId: string, prompts: readonly PersistedPrompt[], m
   for (const [index,message] of messages.entries()) {
     if (typeof message.id !== "string" || !message.id || !Number.isFinite(message.time.created)) return {state:"uncertain"};
     if (seen.has(message.id)) return {state:"uncertain"};
-    if (hasUntrackedNativeContext(message,nativeTools)) return {state:"quarantined"};
+    if (hasUntrackedNativeContext(message)) return {state:"quarantined"};
     seen.add(message.id);
     if (message.type !== "user") {
       continue;
@@ -107,15 +94,6 @@ function correlateTurn(sessionId: string, prompts: readonly PersistedPrompt[], m
   if (Object.hasOwn(active,sessionId)) return {state:currentIndex >= 0 ? "running" : "uncertain"};
   if (currentIndex < 0 || userCount !== prompts.length) return {state:"uncertain"};
   return {state:"idle",current,turn:messages.slice(currentIndex+1)};
-}
-
-/** Deny-bound sessions reject tool evidence separately from output correlation. */
-export function correlateHistory(sessionId: string, prompts: readonly PersistedPrompt[], messages: readonly NativeMessage[], inbox: readonly NativeInboxItem[], active: Readonly<Record<string,unknown>>, binding?: AgentBinding): Observation {
-  const nativeTools = binding !== undefined && allowsNativeTools(binding);
-  const correlated=correlateTurn(sessionId,prompts,messages,inbox,active,nativeTools);
-  if (correlated.state!=="idle") return correlated;
-  const output = completedOutput(correlated.turn);
-  return output === null ? {state:"uncertain"} : {state:"completed",output};
 }
 
 /** Cancellation needs terminal execution facts for every dispatched input, not a successful protocol reply. */

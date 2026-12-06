@@ -1,6 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { parseAgentConfig } from "../src/daemon/agent-config";
-import { ConfigError, parseConfig } from "../src/daemon/config";
+import { ConfigError, parseConfig, validateConfig } from "../src/daemon/config";
 import { AgentUnavailableError, requireAgentConfig, resolveAgentService } from "../src/agent/opencode-adapter";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -23,6 +23,77 @@ describe("optional agent configuration", () => {
     const env = { ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(configured) };
     expect(parseAgentConfig(env)).toEqual(configured);
     expect(parseConfig(env).agent).toEqual(configured);
+  });
+  test("export tools opt in with a dedicated callback token and leave legacy configuration unchanged", () => {
+    const callbackToken = "fixture-export-callback-secret";
+    const info = spyOn(console, "info").mockImplementation(() => {});
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const error = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const legacy = parseAgentConfig({ THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(configured) });
+      expect(legacy).toEqual(configured);
+      expect(Object.hasOwn(legacy ?? {}, "exportTools")).toBe(false);
+      const optedIn = { ...configured, exportTools: { callbackToken } };
+      const env = { ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(optedIn) };
+      expect(parseAgentConfig(env)).toEqual(optedIn);
+      expect(parseConfig(env).agent).toEqual(optedIn);
+      expect(JSON.stringify([info.mock.calls, warn.mock.calls, error.mock.calls])).not.toContain(callbackToken);
+    } finally {
+      info.mockRestore(); warn.mockRestore(); error.mockRestore();
+    }
+  });
+  test("daemon config accepts a dedicated export callback credential through both validation paths", () => {
+    const agent = { ...configured, exportTools: { callbackToken: "fixture-dedicated-callback" } };
+    const direct = { port: 0, dbPath: base.THOUGHTLOOM_DB_PATH,
+      credentials: { user: base.THOUGHTLOOM_USER_TOKEN, ai: base.THOUGHTLOOM_AI_TOKEN }, agent };
+    expect(parseConfig({ ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(agent) }).agent).toEqual(agent);
+    expect(validateConfig(direct).agent).toEqual(agent);
+  });
+  test("validates a paired routing override and normalizes only the Export location", () => {
+    const callbackToken = "fixture-export-callback-secret";
+    const model = {providerID:"fixture-guarded-provider",id:"fixture-export-model"};
+    const exportTools = {callbackToken,directory:"/owned/isolated/../guarded",model};
+    const env = (value: object) => ({...base,THOUGHTLOOM_AGENT_CONFIG:JSON.stringify({...configured,exportTools:value})});
+    expect(parseConfig(env(exportTools)).agent).toEqual({...configured,exportTools:{...exportTools,directory:"/owned/guarded"}});
+    for (const routing of [{callbackToken,model},{callbackToken,directory:"/owned/guarded"},
+      {...exportTools,directory:"/owned/path/../workspace/"},{...exportTools,directory:"relative"},
+      {...exportTools,model:{...model,providerID:configured.model.providerID}},{...exportTools,model:{...model,token:"unallowed"}}]) {
+      expect(() => parseConfig(env(routing))).toThrow(ConfigError);
+    }
+  });
+  test("real daemon transport cannot enable Export on its shared location or provider", async () => {
+    const config = parseConfig({...base,THOUGHTLOOM_AGENT_CONFIG:JSON.stringify({
+      ...configured,exportTools:{callbackToken:"fixture-export-callback-secret"},
+    })});
+    await expect(startDaemon(config,() => {})).rejects.toThrow("Native Export requires isolated exportTools.directory and exportTools.model");
+  });
+  test.each([
+    ["environment", "user", base.THOUGHTLOOM_USER_TOKEN],
+    ["environment", "ai", base.THOUGHTLOOM_AI_TOKEN],
+    ["direct", "user", base.THOUGHTLOOM_USER_TOKEN],
+    ["direct", "ai", base.THOUGHTLOOM_AI_TOKEN],
+  ])("daemon config rejects %s export callback credential matching the %s credential", (path, _actor, callbackToken) => {
+    const agent = { ...configured, exportTools: { callbackToken } };
+    const env = { ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(agent) };
+    const direct = { port: 0, dbPath: base.THOUGHTLOOM_DB_PATH,
+      credentials: { user: base.THOUGHTLOOM_USER_TOKEN, ai: base.THOUGHTLOOM_AI_TOKEN }, agent };
+    let failure: unknown;
+    try { if (path === "environment") parseConfig(env); else validateConfig(direct); } catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(ConfigError);
+    for (const secret of [base.THOUGHTLOOM_USER_TOKEN, base.THOUGHTLOOM_AI_TOKEN, configured.service.token]) {
+      expect(String(failure)).not.toContain(secret);
+    }
+  });
+  test.each([
+    null, {}, { callbackToken: "" }, { callbackToken: "   " }, { callbackToken: 1 },
+    { callbackToken: "fixture-export-callback-secret\ninjected" },
+    { callbackToken: "fixture-export-callback-secret", unexpected: true },
+  ])("malformed export tool configuration is rejected without exposing the callback token", exportTools => {
+    const env = { ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify({ ...configured, exportTools }) };
+    let failure: unknown;
+    try { parseConfig(env); } catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(ConfigError);
+    expect(String(failure)).not.toContain("fixture-export-callback-secret");
   });
   test.each([
     "{",

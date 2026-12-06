@@ -34,7 +34,7 @@ Open the web address supplied by whoever runs your Thoughtloom installation. If 
 4. Choose **Save**. Wait for confirmation before closing the page.
 5. Choose **Open idea** to read the saved thought, or **Capture another thought** to start a new one.
 
-Saving records your thought immediately when confirmed. It does not wait for AI. With agents configured, background processing called *weaving* can add interpretations and connections later. Without agents, that work stays queued; your thought is still saved.
+Saving records your thought immediately when confirmed. It does not wait for AI. With the guarded OpenCode integration configured, background processing called *weaving* can add interpretations and connections later. Without it, that work stays queued; your thought is still saved.
 
 An installation can optionally screen newly saved text locally for possible connections, including captures, Markdown, Evolve contributions/developments and AI interpretations. Original image/PDF descriptors are not screened; their saved text interpretations are. The Weaver still decides whether a connection is warranted and can search for others. Connection-only work does not create interpretations or another Full reply. If screening is unavailable, discovery falls back to search; the screening results are not shown as evidence. See [connection screening configuration](server-startup.md#optional-connection-screening).
 
@@ -42,7 +42,7 @@ Local screening skips two thoughts already joined by an active connection, in ei
 
 An ordinary daemon restart retains completed screening progress and resumes only unfinished, still-unconnected pair checks. Known screening failure stays on search fallback for that run. A connection added during a local call cannot undo the call, but prevents nomination if present when the initial prompt is saved. Already-saved prompts are not rewritten. Restoring a backup does not restart historical AI work.
 
-With agents configured, capture and Evolve work require a title before they can finish successfully. Separate background scheduling selects eligible untitled thoughts, including media sources, independently of connection review. A current title is never replaced by a late AI fill. Work can fail or remain queued, so this does not promise when a title will appear. Quiet daily review revisits a bounded selection of eligible text thoughts for useful connections. No review screen or daily action is required, and finding no connection is valid. The initial cap can make a full rotation take longer than 30 days; see [daily review operation](server-startup.md#agent-configuration).
+When AI work runs, capture weaving and Classic Evolve require a title before they can finish successfully. Separate background scheduling selects eligible untitled thoughts, including media sources, independently of connection review. A current title is never replaced by a late AI fill. Work can fail or remain queued, so this does not promise when a title will appear. Quiet daily review revisits a bounded selection of eligible text thoughts for useful connections. No review screen or daily action is required, and finding no connection is valid. The initial cap can make a full rotation take longer than 30 days; see [daily review operation](server-startup.md#agent-configuration).
 
 **Keep a copy of important unsaved text.** Capture has no guaranteed autosave, offline queue or draft recovery after a full refresh. If you see **Not sure it saved**, keep that page open and follow the [recovery guidance](#recover-when-something-goes-wrong) rather than saving again immediately.
 
@@ -65,7 +65,7 @@ If you want to correct or expand saved wording, capture a new thought or develop
 
 Capture, ordinary keyword search, Browse, manual connections and Simple export work without a configured agent. Markdown import can use structural grouping without AI. Image/PDF import can retain the original while interpretation waits.
 
-Classic Evolve, AI replies in Save ideas only, new conversational-search turns and Agentic reports require server-side agent configuration. Without it, Save ideas only can record messages without starting a run, and you can manually keep eligible passages. Settings does not select or enable a model. Ask the person running your installation if these features are unavailable.
+Weaving, Classic Evolve, AI replies in Save ideas only, new conversational-search turns and new Agentic reports need the same guarded OpenCode integration. It has not been rolled out to production. Without it, you can still read saved conversations and reports. Save ideas only can record messages without starting AI work, and you can manually keep eligible passages. Settings does not select a model or enable the integration.
 
 AI output needs your judgment. A connection is a suggestion, not proof; an interpretation may miss context. URL access also depends on the installation's tools and source permissions. Thoughtloom does not archive fetched web pages, so a saved source link is not a preserved copy of that page.
 
@@ -252,6 +252,8 @@ Simple previews are not saved in export history. A full reload returns to setup 
 4. When **Report ready** appears, review it and choose **Download Markdown** to save `thoughtloom-report.md`.
 
 Reopening the saved report reads the same export; it does not start another investigation. Closing the browser does not stop admitted work. A completed run alone does not mean the report has been successfully read, and failed or interrupted work does not promise a partial report.
+
+Without the guarded integration, no new report is queued. Simple Export and previously published reports still work. Unfinished Agentic reports from the old integration do not resume automatically.
 
 Use **Stop** before deleting live work. Cancellation still pending can keep **Delete** unavailable. Deletion removes the local export and report, not library thoughts, downloaded copies, backups or external provider history. A report restored from backup may require **Confirm local discard** before deletion; this is local cleanup, not cancellation of old remote work.
 

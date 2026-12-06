@@ -1,5 +1,5 @@
 import type { Actor } from "./rejection";
-import type { Claim, RunRecord } from "./run";
+import type { RunRecord } from "./run";
 import type { Thought } from "./thought";
 import { nonEmpty, oneOf, record, ValidationError } from "./validation";
 import { protocolJson } from "./run-protocol";
@@ -59,7 +59,6 @@ export function renderExportReport(markdown: string, sources: readonly ExportSou
 export interface AgenticExports {
   admit(actor: Actor, input: { readonly request: string; readonly effort?: ExportEffort }): RunRecord;
   intent(runId: string): ExportIntent | null;
-  finalize(claim: Claim, promptId: string): ExportReport;
   report(actor: Actor, runId: string): ExportReport | null;
   list(actor: Actor, request?: unknown): ExportHistoryPage;
   get(actor: Actor, runId: string): ExportHistoryItem | null;

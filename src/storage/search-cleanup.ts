@@ -1,16 +1,17 @@
 import type { Database } from "bun:sqlite";
-import { normalizeBinding } from "../agent/binding";
+import { normalizeBinding, workflowBindingToolNames } from "../agent/binding";
 import type { SearchAdmissionFact, SearchCleanupIdentity, SearchCleanupObservation } from "../agent/search-cleanup-contract";
 import { RunFenceError } from "../domain/run";
 import { protocolJson } from "../domain/run-protocol";
 import { createLogger, type Logger } from "../logging";
 import { ExecutionOwnerLease } from "./execution-owner";
-import { parseSearchCleanupManifest, searchCleanupFocus, SearchCleanupJournalError } from "./search-cleanup-manifest";
+import { encodeSearchCleanupManifest, parseSearchCleanupManifest, searchCleanupFocus, SearchCleanupJournalError } from "./search-cleanup-manifest";
 import { parseSearchCleanupEvidence, mergeCleanupFacts, type SearchCleanupEvidence } from "./search-cleanup-evidence";
 import { readSearchCleanupSnapshot } from "./search-cleanup-snapshot";
 import { immediate } from "./transaction";
 import { assertRunNotRestoreFenced } from "./restore-fences";
 import { assertRunLocallyTracked } from "./local-work-stop-fence";
+import { nativeWorkflowOccurrencesMatch, nativeWorkflowReceiptIdentities } from "./native-workflow-tools";
 
 interface CleanupRow {
   readonly run_id: string; readonly session_id: string; readonly binding_json: string; readonly last_prompt_id: string;
@@ -38,6 +39,11 @@ export class SqliteSearchCleanup {
     if (manifest.runId !== row.run_id || manifest.searchSessionId !== row.session_id || manifest.nativeSessionId !== binding.sessionId ||
       row.last_prompt_id !== focus.promptId || row.submit_owner !== focus.submitOwnerId ||
       (row.prompt_sha256 === null ? null : Buffer.from(row.prompt_sha256).toString("hex")) !== focus.inputSha256) throw new SearchCleanupJournalError();
+    if ((manifest.version === 2) !== (binding.workflowAgent !== undefined)) throw new SearchCleanupJournalError();
+    if (manifest.version === 2) {
+      const toolNames = new Set(workflowBindingToolNames(binding.permissions));
+      if (manifest.receiptIdentities.some(item => !toolNames.has(item.tool))) throw new SearchCleanupJournalError();
+    }
     return {row,identity:Object.freeze({runId:row.run_id,sessionId:row.session_id,binding,bindingJson:row.binding_json,
       manifest,manifestJson:row.prompt_manifest_json})};
   }
@@ -66,10 +72,27 @@ export class SqliteSearchCleanup {
         row = this.row(runId);
       }
       if (!row || row.state !== "pending") return null;
-      return this.decode(row)?.identity ?? null;
+      const saved = this.decode(row);
+      return saved ? this.refreshReceipts(saved).identity : null;
     });
   }
-  /** Seal before input erasure. Existing Stop/rejection/legacy records remain byte-identical, never replaced or backfilled. */
+  /** A late callback can only append a no-effect receipt while the fenced run is retained. */
+  private refreshReceipts(saved: CleanupRecord): CleanupRecord {
+    const {identity,row} = saved;
+    if (identity.manifest.version === 1 || this.isPurged(identity.runId)) return saved;
+    const fresh = nativeWorkflowReceiptIdentities(this.db,identity.runId), prior = identity.manifest.receiptIdentities;
+    if (protocolJson(prior) === protocolJson(fresh)) return saved;
+    if (row.state === "settled" || protocolJson(prior) !== protocolJson(fresh.slice(0,prior.length)) || fresh.length <= prior.length) {
+      throw new SearchCleanupJournalError();
+    }
+    const manifestJson = encodeSearchCleanupManifest({...identity.manifest,receiptIdentities:fresh});
+    this.db.run("UPDATE search_native_cleanup SET prompt_manifest_json=? WHERE run_id=?",[manifestJson,identity.runId]);
+    const updated = this.row(identity.runId);
+    const decoded = updated && this.decode(updated);
+    if (!decoded) throw new SearchCleanupJournalError();
+    return decoded;
+  }
+  /** Seal before input erasure. Only native receipt identities can append to an existing seal. */
   sealInTransaction(runId: string): void {
     assertRunLocallyTracked(this.db,runId);
     if (!this.db.inTransaction) throw new SearchCleanupJournalError();
@@ -79,10 +102,14 @@ export class SqliteSearchCleanup {
     if (prior) {
       if (prior.session_id !== snapshot.sessionId || protocolJson(normalizeBinding(JSON.parse(prior.binding_json))) !== snapshot.bindingJson) throw new SearchCleanupJournalError();
       const saved = this.decode(prior);
+      const fresh = parseSearchCleanupManifest(snapshot.promptManifestJson);
       if (saved) {
-        const fresh = parseSearchCleanupManifest(snapshot.promptManifestJson), old = saved.identity.manifest;
-        if (old.fencedGeneration > fresh.fencedGeneration || old.setupOwnerId !== fresh.setupOwnerId ||
+        const old = saved.identity.manifest;
+        if (old.version !== fresh.version || old.fencedGeneration > fresh.fencedGeneration || old.setupOwnerId !== fresh.setupOwnerId ||
           protocolJson(old.steps) !== protocolJson(fresh.steps)) throw new SearchCleanupJournalError();
+        this.refreshReceipts(saved);
+      } else if (fresh.version === 2) {
+        throw new SearchCleanupJournalError();
       }
       return;
     }
@@ -102,7 +129,11 @@ export class SqliteSearchCleanup {
       (!this.retained(identity.runId,identity.manifest.fencedGeneration) && !this.isPurged(identity.runId))) throw new RunFenceError();
     const saved = this.decode(row);
     if (!saved || protocolJson(saved.identity.manifest) !== protocolJson(identity.manifest) ||
-      protocolJson(saved.identity.binding) !== protocolJson(identity.binding)) throw new RunFenceError();
+       protocolJson(saved.identity.binding) !== protocolJson(identity.binding)) throw new RunFenceError();
+    if (identity.manifest.version === 2 && !this.isPurged(identity.runId) &&
+      protocolJson(identity.manifest.receiptIdentities) !== protocolJson(nativeWorkflowReceiptIdentities(this.db,identity.runId))) {
+      throw new RunFenceError("Search cleanup receipt identities changed");
+    }
     return saved;
   }
   private qualified(identity: SearchCleanupIdentity): boolean {
@@ -129,7 +160,7 @@ export class SqliteSearchCleanup {
     return immediate(this.db,() => {
       const {row} = this.current(identity);
       if (!this.qualified(identity) || !this.owner) return false;
-      const old = parseSearchCleanupEvidence(identity,row.evidence_json);
+      const old = this.pendingEvidence(identity,row.evidence_json);
       const evidence = this.evidence(identity,{...old,drainOwnerId:this.owner.id});
       if (identity.manifest.steps.every(step => step.authorization === "never-authorized")) {
         this.settle(identity,evidence,"never-submitted");
@@ -149,6 +180,11 @@ export class SqliteSearchCleanup {
   private evidence(identity: SearchCleanupIdentity, evidence: SearchCleanupEvidence): SearchCleanupEvidence {
     return parseSearchCleanupEvidence(identity,protocolJson(evidence));
   }
+  private pendingEvidence(identity: SearchCleanupIdentity, json: string | null): SearchCleanupEvidence {
+    const evidence = parseSearchCleanupEvidence(identity,json);
+    // Old pending v2 rows could retain unverified idle certificates. Preserve only their nonterminal facts.
+    return identity.manifest.version === 2 ? {...evidence,prompts:[]} : evidence;
+  }
   private settle(identity: SearchCleanupIdentity, evidence: SearchCleanupEvidence, admission: "never-submitted" | "terminal"): void {
     assertRunNotRestoreFenced(this.db,identity.runId);
     this.db.run("UPDATE search_native_cleanup SET drain_state='drained',admission_state=?,state='settled',evidence_json=? WHERE run_id=?",
@@ -167,11 +203,19 @@ export class SqliteSearchCleanup {
         this.db.run("UPDATE search_native_cleanup SET state='ownership-conflict' WHERE run_id=?",[identity.runId]);
         this.logger.warning("[search cleanup] native ownership conflict",{runId:identity.runId}); return;
       }
-      const old = parseSearchCleanupEvidence(identity,row.evidence_json);
-      const current = this.evidence(identity,{...old,admissions:observation.admissions,prompts:observation.prompts,
+      const old = this.pendingEvidence(identity,row.evidence_json);
+      const native = identity.manifest.version === 2 ? identity.manifest : null;
+      if (native && observation.state === "terminal") {
+        const occurrences = observation.prompts[0]?.nativeOccurrences;
+        if (!occurrences || !nativeWorkflowOccurrencesMatch(native.receiptIdentities,occurrences,true)) throw new SearchCleanupJournalError();
+      }
+      // A v2 idle is not durable until native receipts and the terminal observation agree in this transaction.
+      const prompts = native && observation.state === "pending" ? [] :
+        observation.prompts.map(({nativeOccurrences: _nativeOccurrences,...prompt}) => prompt);
+      const current = this.evidence(identity,{...old,admissions:observation.admissions,prompts,
         inboxEmpty:observation.inboxEmpty,inactive:observation.inactive});
       const evidence = this.evidence(identity,{...current,admissions:mergeCleanupFacts(old.admissions,current.admissions),
-        prompts:mergeCleanupFacts(old.prompts,current.prompts)});
+        prompts:native ? current.prompts : mergeCleanupFacts(old.prompts,current.prompts)});
       if (observation.state === "terminal") {
         const authorized = identity.manifest.steps.filter(step => step.authorization === "authorized-uncertain");
         if (current.inboxEmpty !== true || current.inactive !== true || current.prompts.length !== authorized.length ||
@@ -197,7 +241,7 @@ export class SqliteSearchCleanup {
       if (!saved) return;
       const {identity} = saved, step = identity.manifest.steps.find(step => step.promptId === fact.promptId);
       if (!step || step.submitOwnerId !== this.owner?.id) return;
-      const old = parseSearchCleanupEvidence(identity,row.evidence_json);
+      const old = this.pendingEvidence(identity,row.evidence_json);
       const evidence = this.evidence(identity,{...old,admissions:mergeCleanupFacts(old.admissions,[fact])});
       const admission = evidence.admissions.some(item => item.promptId === row.last_prompt_id) ? "admitted" : row.admission_state;
       this.db.run("UPDATE search_native_cleanup SET admission_state=?,evidence_json=? WHERE run_id=?",[admission,protocolJson(evidence),fact.runId]);

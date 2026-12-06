@@ -1,5 +1,20 @@
 import type { Database } from "bun:sqlite";
 
+export const searchDiscoveryTable = (legacyPromptUnique: boolean): string => `CREATE TABLE IF NOT EXISTS search_discoveries (
+  id TEXT PRIMARY KEY NOT NULL,
+  session_id TEXT NOT NULL,
+  thought_id TEXT NOT NULL REFERENCES thoughts(id),
+  position INTEGER NOT NULL CHECK (position >= 0),
+  why TEXT NOT NULL CHECK (length(why)>0),
+  evidence_json TEXT NOT NULL CHECK (json_valid(evidence_json)),
+  added_run_id TEXT NOT NULL,
+  added_prompt_id TEXT NOT NULL REFERENCES run_steps(prompt_id),
+  added_at TEXT NOT NULL,
+  removed_at TEXT,
+  FOREIGN KEY(session_id,added_run_id) REFERENCES search_turns(session_id,run_id) ON DELETE CASCADE,
+  ${legacyPromptUnique ? "UNIQUE(added_prompt_id)," : ""} UNIQUE(session_id,position), UNIQUE(session_id,id)
+);`;
+
 /** Separate session/control persistence. No search content enters the library or its FTS tables. */
 export function createSearchSchema(db: Database): void {
   db.exec(`
@@ -45,20 +60,7 @@ export function createSearchSchema(db: Database): void {
       UNIQUE(session_id,position), UNIQUE(run_id,role), UNIQUE(session_id,id),
       CHECK ((role='user' AND disposition IS NULL) OR (role='assistant' AND disposition IS NOT NULL))
     );
-    CREATE TABLE IF NOT EXISTS search_discoveries (
-      id TEXT PRIMARY KEY NOT NULL,
-      session_id TEXT NOT NULL,
-      thought_id TEXT NOT NULL REFERENCES thoughts(id),
-      position INTEGER NOT NULL CHECK (position >= 0),
-      why TEXT NOT NULL CHECK (length(why)>0),
-      evidence_json TEXT NOT NULL CHECK (json_valid(evidence_json)),
-      added_run_id TEXT NOT NULL,
-      added_prompt_id TEXT NOT NULL REFERENCES run_steps(prompt_id),
-      added_at TEXT NOT NULL,
-      removed_at TEXT,
-      FOREIGN KEY(session_id,added_run_id) REFERENCES search_turns(session_id,run_id) ON DELETE CASCADE,
-      UNIQUE(added_prompt_id), UNIQUE(session_id,position), UNIQUE(session_id,id)
-    );
+    ${searchDiscoveryTable(true)}
     CREATE UNIQUE INDEX IF NOT EXISTS search_discoveries_one_unremoved
       ON search_discoveries(session_id,thought_id) WHERE removed_at IS NULL;
     CREATE INDEX IF NOT EXISTS search_discoveries_visible
@@ -197,19 +199,7 @@ function contentGuards(): string {
     BEGIN SELECT RAISE(ABORT,'search message purge requires its tombstone and removed dependencies'); END;
     ${immutableFields("search_discoveries", "id,session_id,thought_id,position,why,evidence_json,added_run_id,added_prompt_id,added_at")}
     ${noReplace("search_discoveries", "id=NEW.id OR added_prompt_id=NEW.added_prompt_id OR (session_id=NEW.session_id AND position=NEW.position)")}
-    CREATE TRIGGER IF NOT EXISTS search_discoveries_owner BEFORE INSERT ON search_discoveries
-    WHEN NEW.removed_at IS NOT NULL OR NOT ${liveRun("NEW.added_run_id")}
-      OR NOT EXISTS (SELECT 1 FROM run_steps p WHERE p.run_id=NEW.added_run_id AND p.prompt_id=NEW.added_prompt_id
-        AND p.state IN ('completed','processed') AND json_extract(p.envelope_json,'$.kind')='request'
-        AND json_extract(p.envelope_json,'$.request.capability')='addDiscovery'
-        AND json_extract(p.envelope_json,'$.request.arguments.thoughtId')=NEW.thought_id
-        AND json_extract(p.envelope_json,'$.request.arguments.why')=NEW.why
-        AND json(json_extract(p.envelope_json,'$.request.arguments.evidenceThoughtIds'))=json(NEW.evidence_json)
-        AND json_extract(p.result_json,'$.type')='discovery-add'
-        AND json_extract(p.result_json,'$.outcome')='added'
-        AND json_extract(p.result_json,'$.entryId')=NEW.id)
-      OR NEW.position!=COALESCE((SELECT MAX(position)+1 FROM search_discoveries WHERE session_id=NEW.session_id),0)
-    BEGIN SELECT RAISE(ABORT,'search discovery requires its completed owning add receipt'); END;
+    ${searchDiscoveryOwnerGuard()}
     CREATE TRIGGER IF NOT EXISTS search_discoveries_removal_durable BEFORE UPDATE OF removed_at ON search_discoveries
     WHEN OLD.removed_at IS NOT NULL OR NEW.removed_at IS NULL OR NOT ${liveRun("OLD.added_run_id")}
     BEGIN SELECT RAISE(ABORT,'search discovery removal is write-once'); END;
@@ -227,6 +217,71 @@ function contentGuards(): string {
       AND NOT EXISTS (SELECT 1 FROM search_discoveries d WHERE d.id=OLD.discovery_id AND d.session_id=OLD.session_id AND ${purgeRun("d.added_run_id")})
     BEGIN SELECT RAISE(ABORT,'search dependency purge requires its retained tombstoned owner'); END;
   `;
+}
+
+function searchDiscoveryOwnerGuard(native: string = "0"): string {
+  return `CREATE TRIGGER IF NOT EXISTS search_discoveries_owner BEFORE INSERT ON search_discoveries
+    WHEN NEW.removed_at IS NOT NULL OR NOT ${liveRun("NEW.added_run_id")}
+      OR NOT ((${native}) OR EXISTS (SELECT 1 FROM run_steps p WHERE p.run_id=NEW.added_run_id AND p.prompt_id=NEW.added_prompt_id
+        AND p.state IN ('completed','processed') AND json_extract(p.envelope_json,'$.kind')='request'
+        AND json_extract(p.envelope_json,'$.request.capability')='addDiscovery'
+        AND json_extract(p.envelope_json,'$.request.arguments.thoughtId')=NEW.thought_id
+        AND json_extract(p.envelope_json,'$.request.arguments.why')=NEW.why
+        AND json(json_extract(p.envelope_json,'$.request.arguments.evidenceThoughtIds'))=json(NEW.evidence_json)
+        AND json_extract(p.result_json,'$.type')='discovery-add'
+        AND json_extract(p.result_json,'$.outcome')='added'
+        AND json_extract(p.result_json,'$.entryId')=NEW.id))
+      OR NEW.position!=COALESCE((SELECT MAX(position)+1 FROM search_discoveries WHERE session_id=NEW.session_id),0)
+    BEGIN SELECT RAISE(ABORT,'search discovery requires its owning add receipt'); END;`;
+}
+
+export function createSearchNativeDiscoverySchema(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS search_discovery_native_origins (
+      discovery_id TEXT PRIMARY KEY NOT NULL REFERENCES search_discoveries(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+      run_id TEXT NOT NULL,
+      prompt_id TEXT NOT NULL,
+      operation_id TEXT NOT NULL UNIQUE REFERENCES native_workflow_tool_receipts(operation_id) DEFERRABLE INITIALLY DEFERRED
+    );
+    ${noReplace("search_discovery_native_origins", "discovery_id=NEW.discovery_id OR operation_id=NEW.operation_id")}
+    CREATE TRIGGER IF NOT EXISTS search_discovery_native_origins_immutable BEFORE UPDATE ON search_discovery_native_origins
+    BEGIN SELECT RAISE(ABORT,'search discovery origin immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS search_discovery_native_origins_purge BEFORE DELETE ON search_discovery_native_origins
+    WHEN EXISTS (SELECT 1 FROM search_discoveries WHERE id=OLD.discovery_id)
+    BEGIN SELECT RAISE(ABORT,'search discovery origin requires discovery purge'); END;
+    CREATE TRIGGER IF NOT EXISTS search_discovery_native_origins_owner BEFORE INSERT ON search_discovery_native_origins
+    WHEN EXISTS (SELECT 1 FROM search_discoveries WHERE id=NEW.discovery_id)
+      OR EXISTS (SELECT 1 FROM native_workflow_tool_receipts WHERE operation_id=NEW.operation_id)
+      OR NOT EXISTS (SELECT 1 FROM runs r JOIN run_steps p ON p.run_id=r.id AND p.prompt_id=r.prompt_id
+        JOIN search_turns t ON t.run_id=r.id JOIN search_sessions s ON s.id=t.session_id
+        JOIN native_workflow_tool_runs n ON n.run_id=r.id AND n.agent='thoughtloom-search' AND n.protected=1 AND n.operator_tools=0
+        WHERE r.id=NEW.run_id AND r.kind='search' AND r.prompt_id=NEW.prompt_id AND r.status IN ('submitting','running','uncertain')
+          AND r.cancellation_state='none' AND t.open_slot=1 AND s.deleted_at IS NULL
+          AND p.position=0 AND p.state IN ('submitting','uncertain') AND p.submit_owner IS NOT NULL
+          AND p.envelope_json IS NULL AND p.result_json IS NULL)
+    BEGIN SELECT RAISE(ABORT,'search discovery origin requires a new authorized native occurrence'); END;
+    DROP TRIGGER IF EXISTS search_discoveries_no_replace;
+    ${noReplace("search_discoveries", "id=NEW.id OR (session_id=NEW.session_id AND position=NEW.position)")}
+    DROP TRIGGER IF EXISTS search_discoveries_owner;
+    ${searchDiscoveryOwnerGuard(`EXISTS (SELECT 1 FROM search_discovery_native_origins o
+      WHERE o.discovery_id=NEW.id AND o.run_id=NEW.added_run_id AND o.prompt_id=NEW.added_prompt_id)`)}
+    CREATE TRIGGER IF NOT EXISTS search_discovery_native_receipt_owner AFTER INSERT ON native_workflow_tool_receipts
+    WHEN (EXISTS (SELECT 1 FROM search_discovery_native_origins o WHERE o.operation_id=NEW.operation_id)
+      OR CASE WHEN NEW.tool='thoughtloom_add_discovery' AND NEW.disposition='accepted' AND json_valid(NEW.content)
+        THEN json_extract(NEW.content,'$.outcome')='added' ELSE 0 END)
+      AND NOT EXISTS (
+        SELECT 1 FROM search_discovery_native_origins o JOIN search_discoveries d ON d.id=o.discovery_id
+        JOIN runs r ON r.id=o.run_id AND r.prompt_id=o.prompt_id AND r.kind='search'
+        WHERE o.operation_id=NEW.operation_id AND o.run_id=NEW.run_id AND o.run_id=d.added_run_id AND o.prompt_id=d.added_prompt_id
+          AND NEW.tool='thoughtloom_add_discovery' AND NEW.disposition='accepted'
+          AND json_extract(NEW.arguments_json,'$.thoughtId')=d.thought_id
+          AND json_extract(NEW.arguments_json,'$.why')=d.why
+          AND json(json_extract(NEW.arguments_json,'$.evidenceThoughtIds'))=json(d.evidence_json)
+          AND json_extract(NEW.content,'$.type')='discovery-add'
+          AND json_extract(NEW.content,'$.outcome')='added'
+          AND json_extract(NEW.content,'$.entryId')=d.id)
+    BEGIN SELECT RAISE(ABORT,'native search discovery receipt differs from owning occurrence'); END;
+  `);
 }
 
 function composerGuards(): string {

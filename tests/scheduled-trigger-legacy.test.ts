@@ -3,7 +3,7 @@ import type { RunRecord } from "../src/domain/run";
 import { insertRun } from "../src/storage/run-record";
 import { migrate } from "../src/storage/sqlite";
 import { SqliteScheduledTitles } from "../src/storage/title-scheduling";
-import { initialWorkerPrompt } from "../src/agent/worker-prompts";
+import { initialWorkerPrompt } from "./fixtures/legacy-worker-prompts";
 import { dailyReviewFixture } from "./fixtures/daily-review";
 
 test.each(["scheduled-title:2031-01-01","connection-review:2031-01-01","scheduled-title:not-a-date","connection-review:not-a-date"] as const)(

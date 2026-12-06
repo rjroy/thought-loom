@@ -13,11 +13,30 @@ tags: [thoughtloom, restart, architecture, workflow]
 - **Daemon:** Hono.
 - **Runtime and tooling:** Bun.
 - **Storage:** SQLite through Bun's built-in `bun:sqlite`, selected for the Phase 1 foundation. Each non-root thought has one evolution parent; weaver-discovered connections are stored in a separate linking table, not as additional evolution parents.
-- **Agent runtime:** OpenCode, for weaving, evolution, and Agentic export.
+- **Agent runtime:** OpenCode, for Weaver, both Evolve modes, Agentic Search and Export, and optional Markdown segmentation.
 
 ## OpenCode integration and compatibility
 
 Use the maintained `@opencode/client` from the daemon to attach to the configured operator-managed OpenCode service. Keep service credentials and the client server-side. The application does not own the shared service's startup, shutdown, or upgrades.
+
+Weaver, Classic Evolve, Save ideas only, Agentic Search and Agentic Export execute
+only through the guarded native-tool transport. Their named agents share one
+guarded directory, private provider route, callback credential and
+`thoughtloom_export.protect_session` RPC. `exportTools` is the historical name of
+the shared configuration member. It is distinct from ordinary OpenCode settings
+used by optional Markdown segmentation. Without it, fresh Classic Evolve, Search
+turns and Export are refused before admission; weaving can queue and Save ideas
+only records messages without an agent run. Previously prepared or dispatched
+legacy inputs are never converted or replayed; a never-prepared, unbound,
+unclaimed queued Search, Weaver or Evolve admission can acquire native ownership.
+Legacy Export is never converted.
+
+All five foreground workflow profiles passed synthetic runs against real
+OpenCode with controlled data and a deterministic provider. Integrated
+move/restart isolation has not been fully verified; there has been no live
+activation. A guard in one location cannot protect history moved to a location
+without it. This is not evidence of shared-service or private-content safety.
+See the [guarded integration contract](../../docs/server-startup.md#guarded-native-workflow-integration).
 
 OpenCode **2.2.2** is an allowed integration baseline; targeting a newer release is also allowed. Do not reject a service merely because its version is newer than the development baseline. Avoid exact-version equality checks or discovery constraints that silently enforce that restriction. Validate the API capabilities actually needed, and report a concrete incompatibility if one exists; accepting newer versions is not a claim that every future API will be compatible.
 
@@ -25,21 +44,21 @@ Reuse the prior [2.2.2 integration validation](../work/research/opencode-2.2.2-v
 
 ### Agent tool-access policy
 
-Weaver and Evolve may use the operator-configured OpenCode native tools and MCPs, including shell and filesystem access, with fully permissive unattended execution. Thoughtloom does not maintain a per-tool allowlist. This trusts the operator environment and its configured tools, including future additions, with relevant thought context and any external side effects.
+Weaver and both Evolve modes may also use operator-configured native tools and MCPs, including shell and filesystem access, subject to the guarded plugin's request, role and tool checks and the service's own permissions. Thoughtloom application tools are explicitly scoped per role and, for Weaver, per purpose. An operator tool cannot gain application authority by using a reserved name. This still trusts operator tools with relevant context and any external side effects.
 
-Agentic Search, Agentic Export and import segmentation remain restricted to their application capabilities, without native or MCP tool access. Imported thoughts should enter the Weaver process after persistence; that handoff is separate from segmentation and does not broaden segmentation permissions.
+Agentic Search and Agentic Export allow only their named Thoughtloom tools, not other native or MCP tools. Markdown segmentation is separate: it has no library tools and denies native tools, returning a bounded segmentation selection or using structural grouping. After persistence imported thoughts can enter Weaver; that does not broaden segmentation permissions.
 
 Thoughtloom's application capabilities must retain scoped reads, rejection filtering and authorized writes. Permissive native access is not a sandbox: a tool that can reach underlying files or databases can bypass those application boundaries. Stop cannot undo external effects, and session permissions do not sandbox service-level plugins or override operator hard policies.
 
-Existing sessions retain their saved permission bindings rather than gaining access implicitly on restart. A future discussion will explore System One/Jev-like decision models for tighter contextual permissions; that is not part of the initial permissive policy.
+Existing sessions retain their saved permission bindings rather than gaining access implicitly on restart.
 
 ### Native result attribution
 
-The saved endpoint and session identify the native conversation; its owner, run and protocol metadata must agree with the run. The saved binding remains immutable creation intent, not a requirement that mutable native model, directory, title, view time or unrelated metadata remain identical. Deny-bound execution still verifies its saved native permission rules. Search cleanup retains its separately sealed, stricter cancellation authority.
+The saved endpoint and session identify the native conversation; its owner, run and protocol metadata must agree with the run. Managed dispatch verifies the saved role, guarded location, model and tool policy before sending private content. Unrelated metadata changes are not authority to substitute a new binding. Search cleanup retains its separately sealed cancellation authority.
 
-The daemon reads the complete paginated parent-session history and compares actual user inputs, in order and byte-for-byte, with the persisted prompt journal. OpenCode supplies no assistant-to-input parent identifier: the daemon correlates the final parent assistant and successful idle boundary after the current owned input, with no active or inbox work, rather than inventing one. Only that final assistant's text becomes an application envelope. Native tool, child, intermediate and compaction text is not an application result. Opaque auxiliary history and unfamiliar assistant parts alone are not input conflicts. Missing decisive evidence remains uncertain and observation-only, without resend. A different actual user input is a conflict, not an application request; cancellation must not claim or intentionally interrupt unrelated foreign work. This is not mixed-conversation support or an atomic barrier against external writers.
+The daemon compares actual user input in complete paginated parent-session history against the single persisted managed prompt. The broker checks native tool occurrences against request leases and durable receipts. A role-specific completion tool stages its output; only successful owned native settlement can publish it. Ordinary assistant prose, including JSON, cannot substitute for a tool receipt. Earlier confirmed effects can survive a later failure. Missing decisive evidence remains uncertain and observation-only, without resend. A different actual user input is a conflict, not an application request; cancellation must not claim or intentionally interrupt unrelated foreign work. This is not mixed-conversation support or an atomic barrier against external writers.
 
-Ordinary cancellation requires a terminal boundary for every potentially dispatched journal step and an empty inbox/inactive session; an empty snapshot or interrupt acknowledgement is not proof. A queued non-user native item remains pending work, not an owned prompt to cancel or a reason to interrupt. Stop and rejection still fence late publication. Restricted Search, Export and import retain their deny policy and reject actual forbidden-tool or standalone shell execution evidence, as well as conflicting inputs. Previously interrupted runs are not automatically revived.
+Cancellation requires terminal evidence for potentially dispatched work and an empty inbox/inactive session; an empty snapshot or interrupt acknowledgement is not proof. Managed cleanup also checks native occurrences against retained receipts, with separate Search cleanup ownership. A queued non-user native item remains pending work, not an owned prompt to cancel or a reason to interrupt. Stop and rejection still fence late publication. Forbidden tool evidence or conflicting input cannot establish settlement. Previously interrupted runs are not automatically revived.
 
 As an explicit exception to waiting for remote proof, a user may acknowledge remote uncertainty and retire one failed or interrupted interpretation-capable weave. This permanently fences its local execution and publication and removes only that run as an admission and dispatch blocker. The earlier native work may still run or have external effects, including overlapping a replacement. Retirement is not native settlement or cancellation; existing lawful cleanup remains best effort. Other active or unsettled runs still block, and queued automatic work may proceed under normal serialization. There is no automatic retirement.
 
@@ -63,7 +82,7 @@ approval gate still apply.
 
 ## Creation-owned connection discovery
 
-Creation-owned connection discovery uses ordinary durable weave journals and the existing supervisor, not another queue. A connection-only purpose is encoded with its immutable subject/creation-origin trigger and has application-scoped reads plus warranted connections involving that subject, but no thought/title writes or public reply publication. Creation, receipts/issued membership and discovery admission commit together. Ordinary interpretation work remains a distinct dispatch/admission/retirement class. Evolve Stop fences pending discovery for its saved contributions/developments using persisted origins; it does not undo saved connections or establish remote cancellation. Weaver's operator-managed native tool policy remains unchanged and is not a sandbox.
+Creation-owned connection discovery uses ordinary durable weave journals and the existing supervisor, not another queue. A connection-only purpose is encoded with its immutable subject/creation-origin trigger and has application-scoped reads plus warranted connections involving that subject, but no thought/title writes or public reply publication. Creation, receipts/issued membership and discovery admission commit together. Ordinary interpretation work remains a distinct dispatch/admission/retirement class. Evolve Stop fences pending discovery for its saved contributions/developments using persisted origins; it does not undo saved connections or establish remote cancellation. Weaver's guarded tool policy is not a sandbox.
 
 Direct contribution/development API creation has no originating run. Its thought and direct-thought discovery identity commit together in the knowledge writer; direct and run-origin triggers have separate validity contracts and retain their exact bytes in backups. Direct owners cannot impersonate a run-created source or be swept into an unrelated Evolve Stop cascade. This uses the existing immutable run journal, not another queue or schema version.
 
@@ -79,7 +98,7 @@ The immutable nullable scheduled-purpose marker distinguishes new scheduled runs
 
 Ordinary Weaver completion and Evolve contribution completion require a current subject title at the fenced publication boundary; media title regeneration and scheduled title work use the same rule. Existing or concurrent user titles satisfy it and are never overwritten. Missing-title completion fails rather than publishing success.
 
-Previously prepared native inputs and bindings are never rewritten or replayed to obtain a title. When a recovered final outcome lacks its required title, retain the outcome as an interrupted reply and mark the run failed; confirmed effects remain. A media interpretation failure still retains its source-access limitation reply even without a title. Subjectless generic legacy weave admissions are not title-generation work.
+Previously prepared native inputs and bindings are never rewritten or replayed to obtain a title. Missing-title completion is not a successful outcome; confirmed effects can remain. Subjectless generic legacy weave admissions are not title-generation work.
 
 ## Client and daemon boundary
 

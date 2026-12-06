@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ConfiguredRunWorker } from "../src/agent/configured-worker";
 import type { PublicClient } from "../src/agent/opencode-adapter";
+import { exportToolPermissions } from "../src/domain/export-tools";
 import { SqliteAgentInstructions } from "../src/storage/agent-instructions";
 import { SqliteAgenticExports } from "../src/storage/agentic-export";
 import { SqliteRunOperations } from "../src/storage/run-operations";
@@ -14,10 +15,20 @@ import { ScriptedClient, config, logger, now } from "./agentic-search-capability
 
 type Entry = Awaited<ReturnType<PublicClient["instructionList"]>>[number];
 class InstructionClient extends ScriptedClient {
+  readonly protectedSessions = new Set<string>();
   readonly entries = new Map<string,Map<string,Entry["value"]>>();
   readonly writes: {sessionID:string;key:string;value:Entry["value"]}[] = [];
   readonly atPrompt: {sessionID:string;values:Entry["value"][]}[] = [];
   failWrites = false;
+  override async sessionCreate(input: Parameters<PublicClient["sessionCreate"]>[0]) {
+    const session = {...await super.sessionCreate(input),...(input.agent === undefined ? {} : {agent:input.agent})};
+    this.sessions.set(input.id,session);
+    return session;
+  }
+  async protectExportSession({sessionID}: {sessionID:string}): Promise<void> {
+    expect(this.entries.get(sessionID)?.size ?? 0).toBe(0); // No private guidance before protection.
+    this.protectedSessions.add(sessionID);
+  }
   override async instructionList(input: Parameters<PublicClient["instructionList"]>[0]): ReturnType<PublicClient["instructionList"]> {
     return [...(this.entries.get(input.sessionID) ?? new Map<string,Entry["value"]>()).entries()].map(([key,value]) => ({key,value}));
   }
@@ -50,7 +61,9 @@ async function fixture(action: (f: {
     const id = () => `fixture${String(++sequence).padStart(24,"0")}`;
     const sources = {id,now,logger,sessionId:() => `ses_${id()}`,promptId:() => `msg_${id()}`};
     const store = new SqliteStore(db), settings = new SqliteAgentInstructions(db,logger), client = new InstructionClient(output);
-    const create = () => new ConfiguredRunWorker({db,...sources,config,resolve:async () => ({url:"http://127.0.0.1:44991"}),client:() => client});
+    const create = () => new ConfiguredRunWorker({db,...sources,config:{...config,
+      exportTools:{callbackToken:"owned-export-token",directory:join(dir,"guarded"),model:{providerID:"owned-export-provider",id:"owned-export-model"}}},
+      resolve:async () => ({url:"http://127.0.0.1:44991"}),client:() => client});
     worker = create();
     const initial = worker;
     await action({db,store,settings,client,worker:initial,sources,restart:async () => {
@@ -87,12 +100,17 @@ test("each run kind receives only its own saved guidance before its first native
     const observed = f.client.atPrompt.find(item => f.client.sessions.get(item.sessionID)?.metadata.runId === run.id);
     expect(observed?.values).toEqual([guidance]);
     const sessionId = observed?.sessionID;
-    expect(sessionId && f.client.sessions.get(sessionId)?.permissions).toEqual([{action:"*",resource:"*",effect:permission}]);
+    expect(sessionId && f.client.sessions.get(sessionId)?.permissions).toEqual(run.kind === "export" ?
+      exportToolPermissions : [{action:"*",resource:"*",effect:permission}]);
+    if (run.kind === "export") {
+      expect(sessionId && f.client.protectedSessions.has(sessionId)).toBe(true);
+      expect(f.client.prompts.find(prompt => prompt.sessionID === sessionId)?.text).toContain("owned export");
+    }
   }
 }, (_index,input) => {
+  if (input.includes("thoughtloom_submit_report")) return {};
   const value = JSON.parse(input) as {context?:{job?:{kind?:string}}};
-  return value.context?.job?.kind === "export" ? {version:1,kind:"report",markdown:"No findings",sourceThoughtIds:[]} :
-    value.context?.job?.kind === "search" ? {version:1,kind:"search-reply",reply:"No findings",disposition:"done",sourceThoughtIds:[]} : done();
+  return value.context?.job?.kind === "search" ? {version:1,kind:"search-reply",reply:"No findings",disposition:"done",sourceThoughtIds:[]} : done();
 }));
 
 test("queued work captures the latest settings at preparation and retains them across restart and capability subturns", async () => fixture(async f => {

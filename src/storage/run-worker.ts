@@ -21,6 +21,11 @@ import { assertImportRunNotRestoreFenced } from "./import-authority";
 import { SqliteAgentInstructions } from "./agent-instructions";
 import type { WeavePurpose } from "../domain/weave-scheduling";
 import { assertRunLocallyTracked } from "./local-work-stop-fence";
+import { exportReceiptsMatch } from "./export-tools";
+import type { ExportNativeOccurrence } from "../domain/export-tools";
+import type { NativeWorkflowOccurrence } from "../domain/native-workflow-tools";
+import { readNativeWorkflowPolicy, sealNativeWorkflowInitialThoughts } from "./native-workflow-tools-schema";
+import { nativeWorkflowReceiptsMatch } from "./native-workflow-tools";
 
 /** Orchestration transactions on the existing aggregate, never a second job journal or native-call boundary. */
 export class SqliteRunWorkerState extends SqliteRunScreeningState {
@@ -59,6 +64,9 @@ export class SqliteRunWorkerState extends SqliteRunScreeningState {
       for (const response of context.responses) this.trackResponse(run.id,response);
       this.db.run("UPDATE run_steps SET input=CAST(? AS TEXT),guidance=CAST(? AS TEXT) WHERE run_id=? AND prompt_id=?",
         [new TextEncoder().encode(input),new TextEncoder().encode(guidance),run.id,step.promptId]);
+      if (readNativeWorkflowPolicy(this.db,run.id)) {
+        sealNativeWorkflowInitialThoughts(this.db,claim,step.promptId,[...new Set([...context.thoughts,...(nominations ?? [])].map(thought => thought.id))]);
+      }
       return { step: { ...step, input }, clock };
     });
     prepared.clock?.committed();
@@ -137,7 +145,7 @@ export class SqliteRunWorkerState extends SqliteRunScreeningState {
     }
     this.guarded("finish worker reply",claim,run => {
       if (run.promptId !== promptId) throw new RunFenceError();
-      if (run.kind === "export") { new SqliteAgenticExports(this.db,this.sources).finalize(claim,promptId); return; }
+      if (run.kind === "export") throw new RunForbiddenError("Export reports require native tool settlement");
       const step = this.currentStep(run.id);
       if (run.kind === "weave" && this.weavePurpose(run) === "daily-review") {
         new SqliteRunOperations(this.db,this.sources).completeWeave(claim,promptId); return;
@@ -178,13 +186,21 @@ export class SqliteRunWorkerState extends SqliteRunScreeningState {
     });
   }
   /** Positive native-terminal proof settles only its unchanged journal/binding, never a protocol reply. */
-  settleOrdinaryCancellation(journal: OrdinaryCancellationJournal, expectedBinding: AgentBinding): void {
+  settleOrdinaryCancellation(journal: OrdinaryCancellationJournal, expectedBinding: AgentBinding, occurrences?: readonly ExportNativeOccurrence[],
+    workflowOccurrences?: readonly NativeWorkflowOccurrence[]): void {
     const changed = this.transaction("settle ordinary worker cancellation",journal.runId,() => {
       assertOrdinaryCancellationJournal(this.db,journal);
       const binding = readAgentBinding(this.db,journal.runId);
       if (!binding || !sameBinding(binding,expectedBinding)) throw new RunFenceError("Cancellation binding changed during reconciliation");
+      if (binding.exportAgent !== undefined && (occurrences === undefined || !exportReceiptsMatch(this.db,journal.runId,occurrences,true))) {
+        throw new RunFenceError("Native Export cancellation evidence changed");
+      }
+      if (binding.workflowAgent !== undefined && (workflowOccurrences === undefined ||
+          !nativeWorkflowReceiptsMatch(this.db,journal.runId,workflowOccurrences,true))) {
+        throw new RunFenceError("Native workflow cancellation evidence changed");
+      }
       let verifiedSteps = 0;
-      if (["weave","evolve"].includes(this.require(journal.runId).kind)) {
+      if (binding.exportAgent !== undefined || ["weave","evolve"].includes(this.require(journal.runId).kind)) {
         for (const step of journal.steps) {
           if (step.state !== "submitting" && step.state !== "uncertain") continue;
           // The turn ended, including interruption/failure. The paired state is required by the SQL CHECK;

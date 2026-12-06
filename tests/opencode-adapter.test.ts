@@ -10,12 +10,15 @@ import { createLogger, type LogRecord } from "../src/logging";
 import { searchHistoryFacts } from "../src/agent/search-cleanup-history";
 import type { SearchCleanupIdentity } from "../src/agent/search-cleanup-contract";
 import { RunFenceError, RunService, type Claim, type NativeDispatcher } from "../src/domain/run";
+import { exportToolAgent, exportToolPermissions, exportToolProtocol } from "../src/domain/export-tools";
+import { nativeWorkflowPermissions, nativeWorkflowProtocol, type NativeWorkflowOccurrence } from "../src/domain/native-workflow-tools";
 import { SqliteAgentBindings } from "../src/storage/agent-binding";
 import { SqliteRunRepository } from "../src/storage/run";
 import { SqliteRunProtocolRepository } from "../src/storage/run-protocol";
 import { migrate } from "../src/storage/sqlite";
 
 const binding: AgentBinding = { sessionId: "ses_fixture_111111111111111111111111", serviceUrl: "http://127.0.0.1:44999", location: { directory: "/owned/workspace" }, model: { providerID: "fixture-provider", id: "fixture-model", variant: "fixture-variant" }, permissions: [{ action: "*", resource: "*", effect: "deny" }], protocolVersion: 1 };
+const workflowBinding: AgentBinding = {...binding,workflowAgent:"thoughtloom-weaver",permissions:nativeWorkflowPermissions(["thoughtloom_complete_weave"],true)};
 const claim: Claim = { runId: "run-fixture", generation: 1 };
 const prompt = { promptId: "msg_fixture_222222222222222222222222", input: "fixture proposal request" };
 const other = { promptId: "msg_fixture_333333333333333333333333", input: "fixture followup" };
@@ -23,11 +26,18 @@ const completeText = '{"version":1,"kind":"complete","reply":"fixture reply"}';
 
 class MemoryBindings implements AgentBindings {
   private value: AgentBinding | null = null;
+  receiptsMatch = false;
+  receiptChecks: {runId:string;occurrences:readonly NativeWorkflowOccurrence[];terminal:boolean}[] = [];
   bind(_runId: string, value: AgentBinding): void {
     if (this.value && JSON.stringify(this.value) !== JSON.stringify(value)) throw new AgentBindingError();
     this.value = value;
   }
   get(_runId: string): AgentBinding | null { return this.value; }
+  acknowledgeWorkflowProtection(_claim: Claim): void {}
+  workflowReceiptsMatch(runId:string,occurrences:readonly NativeWorkflowOccurrence[],terminal:boolean): boolean {
+    this.receiptChecks.push({runId,occurrences,terminal});
+    return this.receiptsMatch;
+  }
 }
 
 // Test-owned authority models the persisted run kind, owning file and submission intent.
@@ -36,6 +46,9 @@ class ImportBindings extends MemoryBindings {
   authorized = true;
   submitted = true;
   ownedPrompts: readonly PersistedPrompt[] = [prompt];
+  assertImportPreparation(actual: Claim, prompts: readonly PersistedPrompt[]): void {
+    if (!this.authorized || actual.runId !== claim.runId || actual.generation !== claim.generation || JSON.stringify(prompts) !== JSON.stringify(this.ownedPrompts)) throw new RunFenceError("Import preparation authority missing");
+  }
   assertImportOwnership(actual: Claim, prompts: readonly PersistedPrompt[]): void {
     if (!this.authorized || !this.submitted || actual.runId !== claim.runId || actual.generation !== claim.generation || JSON.stringify(prompts) !== JSON.stringify(this.ownedPrompts)) throw new RunFenceError("Import ownership or submission intent missing");
   }
@@ -53,9 +66,11 @@ class FakeClient implements PublicClient {
   loseAck = false;
   activeState: Readonly<Record<string, unknown>> = {};
   async serverInfo() { this.calls.push({ method: "info", input: null }); return { version: "99.0.0-fixture" }; }
+  async protectExportSession(input: {readonly sessionID:string}) { this.calls.push({method:"protect",input}); }
   async sessionCreate(input: Parameters<PublicClient["sessionCreate"]>[0]): Promise<NativeSession> {
     this.calls.push({ method: "create", input });
-    this.session = { id: input.id, location: input.location, model: input.model, permissions: input.permissions, metadata: input.metadata };
+    this.session = { id: input.id, location: input.location, model: input.model, permissions: input.permissions, metadata: input.metadata,
+      ...(input.agent === undefined ? {} : {agent:input.agent}) };
     return this.session;
   }
   async sessionGet(input: { readonly sessionID: string }): Promise<NativeSession> {
@@ -83,14 +98,27 @@ class FakeClient implements PublicClient {
 const userMessage = (id: string, text: string, created: number): NativeMessage => ({ id, type: "user", time: { created }, text });
 const assistantMessage = (id: string, text: string, created: number): NativeMessage => ({ id, type: "assistant", time: { created, completed: created + 1 }, content: [{ type: "text", text }], finish: "stop" });
 const idle = (id: string, created: number): NativeMessage => ({ id, type: "idle", time: { created }, outcome: "succeeded" });
+function seedHistoricalSession(client: FakeClient, bindings: AgentBindings, actual: Claim, saved: AgentBinding): void {
+  bindings.bind(actual.runId,saved,actual);
+  client.session = {id:saved.sessionId,location:saved.location,model:saved.model,permissions:saved.permissions,
+    metadata:{owner:"thoughtloom",runId:actual.runId,protocolVersion:"1"}};
+}
+function historicalAdapter(client: FakeClient, logger?: ReturnType<typeof createLogger>): OpenCodeAdapter {
+  const bindings = new MemoryBindings();
+  seedHistoricalSession(client,bindings,claim,binding);
+  return new OpenCodeAdapter(client,bindings,() => {},logger);
+}
 
 describe("import-only native terminal observations", () => {
   async function fixture() {
     const client = new FakeClient();
     const bindings = new ImportBindings();
+    bindings.bind(claim.runId,binding);
+    client.session = {id:binding.sessionId,location:binding.location,model:binding.model,permissions:binding.permissions,
+      metadata:{owner:"thoughtloom",runId:claim.runId,protocolVersion:"1"}};
     let active = true;
     const adapter = new OpenCodeAdapter(client, bindings, () => { if (!active) throw new RunFenceError(); });
-    await adapter.ensureSession(claim, binding);
+    await adapter.ensureImportSession(claim, binding, prompt);
     const observe = adapter.observeImport.bind(adapter);
     return { client, bindings, adapter, observe, stop: () => { active = false; } };
   }
@@ -218,15 +246,16 @@ describe("import-only native terminal observations", () => {
     await expect(second.observe(claim, binding, [prompt])).rejects.toThrow(RunFenceError);
   });
 
-  test("ordinary observation retains uncertain behavior for failure, errors and empty output", async () => {
+  test("native workflow cannot settle terminal history without matching durable receipts", async () => {
     const client = new FakeClient();
     const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => {});
-    await adapter.ensureSession(claim, binding);
+    const nativeBinding: AgentBinding = {...binding,workflowAgent:"thoughtloom-weaver",permissions:nativeWorkflowPermissions([],false)};
+    await adapter.ensureSession(claim, nativeBinding);
     const message = assistantMessage("assistant", "x", 2);
     if (message.type !== "assistant") throw new Error("Expected assistant fixture");
     for (const data of [[user, unsuccessful("failed")], [user, { ...message, error: true }, idle("idle", 4)], [user, assistantMessage("assistant", "", 2), idle("idle", 4)]]) {
       setHistory(client, data);
-      expect(await adapter.observe(claim, binding, [prompt])).toEqual({ state: "uncertain" });
+      expect(await adapter.observe(claim, nativeBinding, [prompt])).toEqual({ state: "uncertain" });
     }
   });
 });
@@ -247,7 +276,7 @@ async function withPersistedSecondStep(action: (value: { client: FakeClient; ada
     const client = new FakeClient();
     const adapter = new OpenCodeAdapter(client, bindings, bindings.assertActive.bind(bindings));
     const actualBinding: AgentBinding = { ...binding, sessionId: run.sessionId, permissions: [{ action: "*", resource: "*", effect }] };
-    await adapter.ensureSession(actualClaim, actualBinding);
+    seedHistoricalSession(client,bindings,actualClaim,actualBinding);
     const steps = new SqliteRunProtocolRepository(db);
     const first = { promptId: run.promptId, input: "owned first exact input" };
     const next = { promptId: "owned-second-prompt", input: "sensitive next owned input" };
@@ -262,19 +291,22 @@ describe("public OpenCode adapter over typed facade", () => {
   test("creates and verifies explicit owned binding, accepts newer capable identity, schedules prompt normally", async () => {
     const client = new FakeClient();
     const bindings = new MemoryBindings();
-    const adapter = new OpenCodeAdapter(client, bindings, () => {});
+    const binding = workflowBinding;
+    const adapter = new OpenCodeAdapter(client, bindings, () => [prompt]);
     await adapter.ensureSession(claim, binding);
     expect(bindings.get(claim.runId)).toEqual(binding);
-    expect(client.calls.find(call => call.method === "create")?.input).toEqual({ id: binding.sessionId, location: binding.location, model: binding.model, permissions: binding.permissions, metadata: { owner: "thoughtloom", runId: claim.runId, protocolVersion: "1" } });
+    expect(client.calls.find(call => call.method === "create")?.input).toEqual({ id: binding.sessionId, location: binding.location, model: binding.model, permissions: binding.permissions,agent:binding.workflowAgent, metadata: { owner: "thoughtloom", runId: claim.runId, protocolVersion: "1",transport:nativeWorkflowProtocol } });
     await adapter.submit(claim, binding, prompt);
     expect(client.calls.find(call => call.method === "prompt")?.input).toEqual({ sessionID: binding.sessionId, id: prompt.promptId, text: prompt.input });
+    expect(client.calls.filter(call => call.method === "protect")).toHaveLength(1);
     expect(client.calls.some(call => call.method === "info")).toBe(true);
   });
 
   test("lost admission acknowledgement recovers the same queued prompt without duplicate submit", async () => {
     const client = new FakeClient();
     const bindings = new MemoryBindings();
-    const adapter = new OpenCodeAdapter(client, bindings, () => {});
+    const binding = workflowBinding;
+    const adapter = new OpenCodeAdapter(client, bindings, () => [prompt]);
     await adapter.ensureSession(claim, binding);
     client.loseAck = true;
     let failure: unknown;
@@ -288,21 +320,40 @@ describe("public OpenCode adapter over typed facade", () => {
     expect(client.calls.some(call => call.method === "history")).toBe(true);
   });
 
-  test("paginates canonical ordered history to correlate latest completed output without an assistant parent field", async () => {
+  test("paginates one native workflow turn and settles only matched terminal evidence", async () => {
     const client = new FakeClient();
     const bindings = new MemoryBindings();
+    const binding = workflowBinding;
     const adapter = new OpenCodeAdapter(client, bindings, () => {});
     await adapter.ensureSession(claim, binding);
-    client.pages.set("first", { data: [userMessage(prompt.promptId, prompt.input, 1), assistantMessage("assistant-first", "older output", 2), idle("idle-first", 4)], cursor: { next: "cursor-next" } });
-    client.pages.set("cursor-next", { data: [userMessage(other.promptId, other.input, 5), assistantMessage("assistant-second", completeText, 6), idle("idle-second", 8)], cursor: {} });
-    expect(await adapter.observe(claim, binding, [prompt, other])).toEqual({ state: "completed", output: completeText });
-    expect(client.calls.filter(call => call.method === "history").map(call => call.input)).toEqual([{ sessionID: binding.sessionId, order: "asc" }, { sessionID: binding.sessionId, cursor: "cursor-next" }]);
+    client.pages.set("first", { data: [userMessage(prompt.promptId, prompt.input, 1)], cursor: { next: "cursor-next" } });
+    client.pages.set("cursor-next", { data: [assistantMessage("assistant-second", completeText, 2), idle("idle-second", 4)], cursor: {} });
+    expect(await adapter.observe(claim, binding, [prompt])).toEqual({state:"uncertain"});
+    bindings.receiptsMatch = true;
+    expect(await adapter.observe(claim, binding, [prompt])).toEqual({state:"workflow-settled",outcome:"succeeded",publicationReady:true,occurrences:[]});
+    expect(client.calls.filter(call => call.method === "history").slice(0,2).map(call => call.input)).toEqual([{ sessionID: binding.sessionId, order: "asc",exportTools:true }, { sessionID: binding.sessionId, cursor: "cursor-next",exportTools:true }]);
     expect(client.calls.filter(call => call.method === "prompt")).toHaveLength(0);
+  });
+
+  test("native terminal observation preserves exact tool occurrences and requires durable matches", async () => {
+    const client = new FakeClient(), bindings = new MemoryBindings(), binding = workflowBinding;
+    const adapter = new OpenCodeAdapter(client,bindings,() => {});
+    await adapter.ensureSession(claim,binding);
+    const occurrences = [{messageId:"assistant-tool",toolCallId:"call-1",name:"thoughtloom_complete_weave",state:"completed"}] as const;
+    const tool: NativeMessage = {id:"assistant-tool",type:"assistant",time:{created:2,completed:3},content:[],finish:"tool-calls",hasTools:true,
+      toolCalls:[{id:"call-1",name:"thoughtloom_complete_weave",state:"completed"}]};
+    client.pages.set("first",{data:[userMessage(prompt.promptId,prompt.input,1),tool,assistantMessage("assistant-final","untrusted prose",4),idle("idle",6)],cursor:{}});
+    expect(await adapter.observe(claim,binding,[prompt])).toEqual({state:"uncertain"});
+    expect(bindings.receiptChecks.at(-1)).toEqual({runId:claim.runId,occurrences,terminal:true});
+    bindings.receiptsMatch = true;
+    expect(await adapter.observe(claim,binding,[prompt])).toEqual({state:"workflow-settled",outcome:"succeeded",publicationReady:true,occurrences});
+    expect(client.calls.filter(call => call.method === "prompt")).toEqual([]);
   });
 
   test("foreign user input and prompt identity collisions quarantine instead of selecting ambiguous output", async () => {
     const client = new FakeClient();
     const bindings = new MemoryBindings();
+    const binding = workflowBinding;
     const adapter = new OpenCodeAdapter(client, bindings, () => {});
     await adapter.ensureSession(claim, binding);
     for (const data of [
@@ -315,31 +366,35 @@ describe("public OpenCode adapter over typed facade", () => {
     expect(client.calls.filter(call => call.method === "prompt")).toHaveLength(0);
   });
 
-  test("submit accepts prior owned prompt history only when every persisted identity and input agrees", async () => {
+  test("historical multi-step sessions cannot submit a successor even when prior input agrees", async () => {
     await withPersistedSecondStep(async ({ client, adapter, claim, binding, first, next, runs }) => {
       client.pages.set("first", { data: [userMessage(first.promptId, first.input, 1), assistantMessage("assistant-first", "prior protocol", 2), idle("idle-first", 4)], cursor: {} });
-      await adapter.submit(claim, binding, next);
-      expect(client.calls.filter(call => call.method === "prompt").map(call => call.input)).toEqual([{ sessionID: binding.sessionId, id: next.promptId, text: next.input }]);
-      expect(runs.get(claim.runId)?.status).toBe("running");
+      await expect(adapter.submit(claim, binding, next)).rejects.toThrow(AgentBindingError);
+      expect(client.calls.filter(call => call.method === "prompt")).toEqual([]);
+      expect(runs.get(claim.runId)?.status).toBe("queued");
     });
   });
 
-  test("submit quarantines a foreign user or altered prior input before disclosing the next prompt", async () => {
+  test("historical cancellation cannot adopt foreign or altered prior input", async () => {
     for (const kind of ["foreign", "collision"] as const) {
-      await withPersistedSecondStep(async ({ client, adapter, claim, binding, first, next, runs }) => {
+      await withPersistedSecondStep(async ({ client, adapter, claim, binding, first, next, service, steps }) => {
         const user = kind === "foreign" ? userMessage("foreign-input", "foreign injected content", 1) : userMessage(first.promptId, "altered owned input", 1);
         client.pages.set("first", { data: [user, assistantMessage("assistant-first", "prior protocol", 2), idle("idle-first", 4)], cursor: {} });
-        await expect(adapter.submit(claim, binding, next)).rejects.toThrow(AgentBindingError);
+        steps.setStepState(claim,next.promptId,"submitting");
+        service.stop("user",claim.runId);
+        const result = await adapter.cancel(claim.runId,binding,next).then(value => value,(error:unknown) => error);
+        expect(result === "pending" || result instanceof AgentBindingError).toBe(true);
         expect(client.calls.filter(call => call.method === "prompt")).toEqual([]);
         expect(JSON.stringify(client.calls.filter(call => call.method === "prompt"))).not.toContain(next.input);
-        expect(runs.get(claim.runId)?.status).toBe("interrupted");
+        expect(client.calls.filter(call => call.method === "cancel" || call.method === "interrupt")).toEqual([]);
       });
     }
   });
 
   test("empty history and timeout remain uncertain rather than triggering a replacement prompt", async () => {
     const client = new FakeClient();
-    const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => {});
+    const bindings = new MemoryBindings(), binding = workflowBinding;
+    const adapter = new OpenCodeAdapter(client, bindings, () => {});
     await adapter.ensureSession(claim, binding);
     expect(await adapter.observe(claim, binding, [prompt])).toEqual({ state: "uncertain" });
     const history = client.history.bind(client);
@@ -347,12 +402,14 @@ describe("public OpenCode adapter over typed facade", () => {
     expect(await adapter.observe(claim, binding, [prompt])).toEqual({ state: "uncertain" });
     client.history = history;
     client.pages.set("first", { data: [userMessage(prompt.promptId, prompt.input, 1), assistantMessage("assistant", completeText, 2), idle("idle", 4)], cursor: {} });
-    expect(await adapter.observe(claim, binding, [prompt])).toEqual({ state: "completed", output: completeText });
+    bindings.receiptsMatch = true;
+    expect(await adapter.observe(claim, binding, [prompt])).toEqual({state:"workflow-settled",outcome:"succeeded",publicationReady:true,occurrences:[]});
     expect(client.calls.filter(call => call.method === "prompt")).toHaveLength(0);
   });
 
   test("repeated history cursors remain uncertain and do not resubmit", async () => {
     const client = new FakeClient();
+    const binding = workflowBinding;
     const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => {});
     await adapter.ensureSession(claim, binding);
     client.pages.set("first", { data: [userMessage(prompt.promptId, prompt.input, 1)], cursor: { next: "repeat" } });
@@ -365,6 +422,7 @@ describe("public OpenCode adapter over typed facade", () => {
   test("session identity mismatch refuses reuse before prompt", async () => {
     const client = new FakeClient();
     const bindings = new MemoryBindings();
+    const binding = workflowBinding;
     const adapter = new OpenCodeAdapter(client, bindings, () => {});
     await adapter.ensureSession(claim, binding);
     if (!client.session) throw new Error("Expected fixture session");
@@ -380,8 +438,9 @@ describe("public OpenCode adapter over typed facade", () => {
     expect(client.calls.filter(call => call.method === "prompt")).toHaveLength(0);
   });
 
-  test("session model, directory and extra metadata drift do not change owned result attribution", async () => {
+  test("managed session model and directory drift quarantines result attribution", async () => {
     const client = new FakeClient();
+    const binding = workflowBinding;
     const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => {});
     await adapter.ensureSession(claim, binding);
     const original = client.session;
@@ -389,19 +448,21 @@ describe("public OpenCode adapter over typed facade", () => {
     client.session = { ...original, model: { providerID: "changed", id: "changed" },
       location: { directory: "/viewed/elsewhere" }, metadata: { ...original.metadata, viewer: "fixture" } };
     client.pages.set("first", { data: [userMessage(prompt.promptId, prompt.input, 1), assistantMessage("assistant", completeText, 2), idle("idle", 4)], cursor: {} });
-    expect(await adapter.observe(claim, binding, [prompt])).toEqual({ state: "completed", output: completeText });
+    expect(await adapter.observe(claim, binding, [prompt])).toEqual({ state: "quarantined" });
     expect(client.calls.filter(call => call.method === "prompt")).toHaveLength(0);
   });
 
   test("cancelling a queued prompt without terminal evidence remains pending", async () => {
     const client = new FakeClient();
     const bindings = new MemoryBindings();
+    bindings.receiptsMatch = true;
+    const binding = workflowBinding;
     let active = true;
-    const adapter = new OpenCodeAdapter(client, bindings, () => { if (!active) throw new RunFenceError(); });
+    const adapter = new OpenCodeAdapter(client, bindings, () => { if (!active) throw new RunFenceError(); return [prompt]; });
     await adapter.ensureSession(claim, binding);
     await adapter.submit(claim, binding, prompt);
     active = false;
-    expect(await adapter.cancel(claim.runId, binding, prompt)).toBe("pending");
+    expect(await adapter.cancelWorkflow(claim.runId, binding, prompt)).toBe("pending");
     expect(client.calls.filter(call => call.method === "cancel").map(call => call.input)).toEqual([{ sessionID: binding.sessionId, inboxID: prompt.promptId }]);
     expect(client.calls.some(call => call.method === "interrupt")).toBe(true);
     await expect(adapter.submit(claim, binding, other)).rejects.toThrow(RunFenceError);
@@ -410,8 +471,7 @@ describe("public OpenCode adapter over typed facade", () => {
 
   test("already settled cancellation does not call an unavailable interrupt", async () => {
     const client = new FakeClient();
-    const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => {});
-    await adapter.ensureSession(claim, binding);
+    const adapter = historicalAdapter(client);
     client.pages.set("first", { data: [userMessage(prompt.promptId, prompt.input, 1), assistantMessage("assistant", completeText, 2), idle("idle", 4)], cursor: {} });
     client.interrupt = async input => { client.calls.push({ method: "interrupt", input }); throw new Error("fixture interrupt unavailable"); };
     expect(await adapter.cancel(claim.runId, binding, prompt)).toBe("settled");
@@ -421,8 +481,7 @@ describe("public OpenCode adapter over typed facade", () => {
   test("cancellation diagnostics classify observations and native failures without private details", async () => {
     const client = new FakeClient();
     const records: LogRecord[] = [];
-    const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => {}, createLogger("verbose", record => records.push(record)));
-    await adapter.ensureSession(claim, binding);
+    const adapter = historicalAdapter(client,createLogger("verbose", record => records.push(record)));
     expect(await adapter.cancel(claim.runId, binding, prompt)).toBe("pending");
     client.pages.set("first", { data: [userMessage(prompt.promptId, prompt.input, 1)], cursor: {} });
     expect(await adapter.cancel(claim.runId, binding, prompt)).toBe("pending");
@@ -447,12 +506,13 @@ describe("public OpenCode adapter over typed facade", () => {
   ]) test(`completed ${variant.finish} assistant proves cancellation but is not publishable`, async () => {
     const client = new FakeClient();
     const allowed: AgentBinding = { ...binding, permissions: [{ action: "*", resource: "*", effect: "allow" }] };
-    const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => {});
-    await adapter.ensureSession(claim, allowed);
+    const bindings = new MemoryBindings();
+    seedHistoricalSession(client,bindings,claim,allowed);
+    const adapter = new OpenCodeAdapter(client,bindings,() => {});
     const assistant: NativeMessage = { id: "assistant", type: "assistant", time: { created: 2, completed: 3 },
       content: [{ type: "text", text: completeText }], finish: variant.finish, ...(variant.tools ? { hasTools: true as const } : {}) };
     client.pages.set("first", { data: [userMessage(prompt.promptId, prompt.input, 1), assistant, idle("idle", 4)], cursor: {} });
-    expect(await adapter.observe(claim, allowed, [prompt])).toEqual({ state: "uncertain" });
+    await expect(adapter.observe(claim, allowed, [prompt])).rejects.toThrow(AgentBindingError);
     expect(await adapter.cancel(claim.runId, allowed, prompt)).toBe("settled");
     expect(client.calls.filter(call => call.method === "prompt")).toHaveLength(0);
   });
@@ -491,8 +551,7 @@ describe("public OpenCode adapter over typed facade", () => {
 
   for (const outcome of ["failed", "interrupted"] as const) test(`ordinary cancellation settles a correlated ${outcome} turn without assistant prose`, async () => {
     const client = new FakeClient();
-    const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => {});
-    await adapter.ensureSession(claim, binding);
+    const adapter = historicalAdapter(client);
     client.pages.set("first", { data: [userMessage(prompt.promptId, prompt.input, 1),
       { id: `idle-${outcome}`, type: "idle", time: { created: 2 }, outcome }], cursor: {} });
     expect(await adapter.cancel(claim.runId, binding, prompt)).toBe("settled");
@@ -501,8 +560,10 @@ describe("public OpenCode adapter over typed facade", () => {
 
   test("empty snapshots after a timed-out submission do not settle before delayed admission", async () => {
     const client = new FakeClient();
+    const binding = workflowBinding, bindings = new MemoryBindings();
+    bindings.receiptsMatch = true;
     let active = true;
-    const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => { if (!active) throw new RunFenceError(); });
+    const adapter = new OpenCodeAdapter(client, bindings, () => { if (!active) throw new RunFenceError(); return [prompt]; });
     await adapter.ensureSession(claim, binding);
     let delayed: InboxItem | undefined;
     client.prompt = async input => {
@@ -512,18 +573,17 @@ describe("public OpenCode adapter over typed facade", () => {
     await expect(adapter.submit(claim, binding, prompt)).rejects.toThrow(AgentUncertainError);
     active = false;
     expect(client.queued).toEqual([]);
-    expect(await adapter.cancel(claim.runId, binding, prompt)).toBe("pending");
+    expect(await adapter.cancelWorkflow(claim.runId, binding, prompt)).toBe("pending");
     if (!delayed) throw new Error("Expected delayed fixture admission");
     client.queued.push(delayed);
-    expect(await adapter.cancel(claim.runId, binding, prompt)).toBe("pending");
+    expect(await adapter.cancelWorkflow(claim.runId, binding, prompt)).toBe("pending");
     expect(client.queued).toEqual([]); // SDK cancellation can remove the only visible admission evidence.
-    expect(await adapter.cancel(claim.runId, binding, prompt)).toBe("pending");
+    expect(await adapter.cancelWorkflow(claim.runId, binding, prompt)).toBe("pending");
   });
 
   test("cancellation does not infer terminal proof from mismatched or incomplete native history", async () => {
     const client = new FakeClient();
-    const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => {});
-    await adapter.ensureSession(claim, binding);
+    const adapter = historicalAdapter(client);
     for (const messages of [
       [userMessage(prompt.promptId, "different input", 1), idle("idle", 2)],
       [userMessage(prompt.promptId, prompt.input, 1)],
@@ -542,16 +602,14 @@ describe("public OpenCode adapter over typed facade", () => {
 
   test("cancellation remains pending during native outage", async () => {
     const client = new FakeClient();
-    const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => {});
-    await adapter.ensureSession(claim, binding);
+    const adapter = historicalAdapter(client);
     client.history = async () => { throw new Error("fixture outage"); };
     expect(await adapter.cancel(claim.runId, binding, prompt)).toBe("pending");
   });
 
   test("cancellation refuses a foreign owner", async () => {
     const client = new FakeClient();
-    const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => {});
-    await adapter.ensureSession(claim, binding);
+    const adapter = historicalAdapter(client);
     const session = client.session;
     if (!session) throw new Error("Expected owned session");
     client.session = { ...session, metadata: { owner: "foreign" } };
@@ -560,8 +618,7 @@ describe("public OpenCode adapter over typed facade", () => {
 
   test("cancellation does not cancel or interrupt a foreign pending user input", async () => {
     const client = new FakeClient();
-    const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => {});
-    await adapter.ensureSession(claim, binding);
+    const adapter = historicalAdapter(client);
     client.queued = [{ id: "foreign", sessionID: binding.sessionId, type: "user", payload: { text: "external input" }, delivery: "queue", time: { created: 2 } }];
     client.activeState = { [binding.sessionId]: {} };
     const result = await adapter.cancel(claim.runId, binding, prompt).then(state => state, (error: unknown) => error);
@@ -572,8 +629,9 @@ describe("public OpenCode adapter over typed facade", () => {
 
   test("an acknowledgement arriving after the claim is fenced cannot mark submission successful", async () => {
     const client = new FakeClient();
+    const binding = workflowBinding;
     let active = true;
-    const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => { if (!active) throw new RunFenceError(); });
+    const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => { if (!active) throw new RunFenceError(); return [prompt]; });
     await adapter.ensureSession(claim, binding);
     let release: (() => void) | undefined;
     let notify: (() => void) | undefined;
@@ -633,10 +691,12 @@ test("maintained public client decodes owned HTTP fixture and recovers post-admi
     if (!authorized) return new Response("unauthorized", { status: 401 });
     if (path === "/api/info") return Response.json({ version: "99.0.0-fixture", pid: 123, urls: [], paths: { tmp: "/owned" } });
     if (path === "/api/session" && request.method === "POST") {
-      session = { id: binding.sessionId, location: binding.location, model: binding.model, permissions: binding.permissions, metadata: { owner: "thoughtloom", runId: claim.runId, protocolVersion: "1" } };
+      session = { id: binding.sessionId, location: binding.location, model: binding.model, permissions: workflowBinding.permissions,agent:workflowBinding.workflowAgent,
+        metadata: { owner: "thoughtloom", runId: claim.runId, protocolVersion: "1",transport:nativeWorkflowProtocol } };
       return Response.json({ data: { ...session, projectID: "fixture-project", cost: 0, tokens: {}, time: { created: 1, updated: 1 } } });
     }
     if (path === `/api/session/${binding.sessionId}` && request.method === "GET") return Response.json({ data: { ...session, projectID: "fixture-project", cost: 0, tokens: {}, time: { created: 1, updated: 1 } } });
+    if (path === "/api/rpc/thoughtloom_export/protect_session") return Response.json({output:{}});
     if (path === `/api/session/${binding.sessionId}/prompt` && request.method === "POST") {
       queued.push({ id: prompt.promptId, sessionID: binding.sessionId, time: { created: 2 }, type: "user", payload: { text: prompt.input }, delivery: "queue" });
       return new Response("fixture admitted then lost acknowledgement", { status: 503 });
@@ -647,9 +707,9 @@ test("maintained public client decodes owned HTTP fixture and recovers post-admi
     return new Response("unexpected fixture route", { status: 404 });
   } });
   try {
-    const actualBinding = { ...binding, serviceUrl: server.url.origin };
+    const actualBinding = { ...workflowBinding, serviceUrl: server.url.origin };
     const client = createPublicClient({ url: server.url.origin, token });
-    const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => {});
+    const adapter = new OpenCodeAdapter(client, new MemoryBindings(), () => [prompt]);
     await adapter.ensureSession(claim, actualBinding);
     await expect(adapter.submit(claim, actualBinding, prompt)).rejects.toThrow(AgentUncertainError);
     expect(await adapter.observe(claim, actualBinding, [prompt])).toEqual({ state: "pending" });
@@ -695,18 +755,33 @@ async function withHttpHistory(action: (fixture: {
   readonly requests: string[];
   readonly promptCalls: unknown[];
   readonly mutations: string[];
+  readonly sessionCreates: unknown[];
+  readonly protectionCalls: {query:string;body:unknown}[];
   setPages(pages: readonly (readonly unknown[])[]): void;
   setInbox(items: readonly SessionInboxCompaction[]): void;
-  owned(effect?: "allow" | "deny", witness?: readonly PersistedPrompt[]): { adapter: OpenCodeAdapter; binding: AgentBinding; phases: string[] };
+  setProtectionOutput(output: unknown): void;
+  owned(effect?: "allow" | "deny", witness?: readonly PersistedPrompt[], mode?: "workflow" | "legacy"): { adapter: OpenCodeAdapter; binding: AgentBinding; phases: string[]; setReceiptMatch(value:boolean):void };
 }) => Promise<void>): Promise<void> {
-  const requests: string[] = [], promptCalls: unknown[] = [], mutations: string[] = [];
+  const requests: string[] = [], promptCalls: unknown[] = [], mutations: string[] = [], sessionCreates: unknown[] = [];
+  const protectionCalls: {query:string;body:unknown}[] = [];
   let pages: readonly (readonly unknown[])[] = [[]];
   let inbox: readonly SessionInboxCompaction[] = [];
   let session: NativeSession | null = null;
+  let protectionOutput: unknown = {};
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const url = new URL(request.url);
     const path = url.pathname;
     if (path === "/api/info") return Response.json({ version: "99.0.0-fixture", pid: 123, urls: [], paths: { tmp: "/owned" } });
+    if (path === "/api/rpc/thoughtloom_export/protect_session" && request.method === "POST") {
+      protectionCalls.push({query:url.search,body:await request.json()});
+      return Response.json({output:protectionOutput});
+    }
+    if (path === "/api/session" && request.method === "POST") {
+      const input = await request.json() as Parameters<PublicClient["sessionCreate"]>[0];
+      sessionCreates.push(input);
+      session = input;
+      return Response.json({data:{...session,projectID:"fixture-project",cost:0,tokens:{},time:{created:1,updated:1}}});
+    }
     if (path === `/api/session/${binding.sessionId}`) return Response.json({ data: { ...session, projectID: "fixture-project", cost: 0, tokens: {}, time: { created: 1, updated: 1 } } });
     if (path === `/api/session/${binding.sessionId}/inbox`) return Response.json({ data: inbox });
     if (path.startsWith(`/api/session/${binding.sessionId}/inbox/`) && request.method === "DELETE") { mutations.push(path); return new Response(null, { status: 204 }); }
@@ -729,22 +804,26 @@ async function withHttpHistory(action: (fixture: {
   } });
   try {
     const client = createPublicClient({ url: server.url.origin });
-    await action({ client, requests, promptCalls, mutations, setPages(value) { pages = value; }, setInbox(value) { inbox = value; }, owned(effect = "deny", witness = [prompt]) {
-      const actual = normalizeBinding({ ...binding, serviceUrl: server.url.origin, permissions: [{ action: "*", resource: "*", effect }] });
+    await action({ client, requests, promptCalls, mutations, sessionCreates, protectionCalls, setProtectionOutput(value) { protectionOutput = value; },
+      setPages(value) { pages = value; }, setInbox(value) { inbox = value; }, owned(effect = "deny", witness = [prompt], mode = "workflow") {
+      const actual = normalizeBinding(mode === "legacy"
+        ? { ...binding, serviceUrl: server.url.origin, permissions: [{ action: "*", resource: "*", effect }] }
+        : { ...workflowBinding, serviceUrl: server.url.origin, permissions:nativeWorkflowPermissions(["thoughtloom_complete_weave"],effect === "allow") });
       session = { id: actual.sessionId, location: actual.location, model: actual.model, permissions: actual.permissions,
-        metadata: { owner: "thoughtloom", runId: claim.runId, protocolVersion: "1" } };
-      const bindings = new ImportBindings(); bindings.bind(claim.runId, actual);
+        ...(mode === "workflow" ? {agent:actual.workflowAgent} : {}),
+        metadata: { owner: "thoughtloom", runId: claim.runId, protocolVersion: "1",...(mode === "workflow" ? {transport:nativeWorkflowProtocol} : {}) } };
+      const bindings = new ImportBindings(); bindings.bind(claim.runId, actual); bindings.receiptsMatch = true;
       const phases: string[] = [];
-      return { binding: actual, phases, adapter: new OpenCodeAdapter(client, bindings, (_claim, _prompt, phase) => { if (phase) phases.push(phase); return phase === "history" ? witness : undefined; }) };
+      return { binding: actual, phases, setReceiptMatch(value:boolean) { bindings.receiptsMatch = value; }, adapter: new OpenCodeAdapter(client, bindings, (_claim, _prompt, phase) => { if (phase) phases.push(phase); return phase === "history" ? witness : undefined; }) };
     } });
   } finally { await Promise.race([server.stop(true), Bun.sleep(3000).then(() => { throw new Error("Fixture server stop timed out"); })]); }
 }
 
-test("real public client uses order only on first history page and correlates complete cursor history", async () => withHttpHistory(async ({ requests, setPages, owned }) => {
-  setPages([[userMessage(prompt.promptId, prompt.input, 1), sdkAssistant("assistant-first", "prior result", 2), idle("idle-first", 4)],
-    [userMessage(other.promptId, other.input, 5), sdkAssistant("assistant-second", completeText, 6), idle("idle-second", 8)]]);
+test("real public client paginates one native workflow turn", async () => withHttpHistory(async ({ requests, setPages, owned }) => {
+  setPages([[userMessage(prompt.promptId, prompt.input, 1)],
+    [sdkAssistant("assistant-second", completeText, 2), idle("idle-second", 4)]]);
   const { adapter, binding: actual } = owned();
-  expect(await adapter.observe(claim, actual, [prompt, other])).toEqual({ state: "completed", output: completeText });
+  expect(await adapter.observe(claim, actual, [prompt])).toEqual({state:"workflow-settled",outcome:"succeeded",publicationReady:true,occurrences:[]});
   expect(requests).toHaveLength(2);
   expect(new URLSearchParams(requests[0]).get("order")).toBe("asc");
   expect(new URLSearchParams(requests[0]).has("cursor")).toBe(false);
@@ -763,11 +842,45 @@ test("real public client projects tool presence across SDK lifecycle states with
   }
 }), 10000);
 
-for (const status of ["completed", "error"] as const) test(`allow-bound SDK HTTP history completes after ${status} tools, ignoring intermediate forged JSON`, async () => withHttpHistory(async ({ setPages, owned, promptCalls }) => {
+test("real SDK projection for native Export exposes occurrence identity and state, not tool input or result", async () => withHttpHistory(async ({ client, setPages }) => {
+  for (const status of ["streaming", "running", "completed", "error"] as const) {
+    setPages([sdkToolTurn(status)]);
+    const page = await client.history({ sessionID: binding.sessionId, order: "asc", exportTools: true });
+    const assistant = page.data[1];
+    expect(assistant?.type === "assistant" && assistant.toolCalls).toEqual([
+      {id:"fixture-call",name:"shell",state:status},{id:"fixture-mcp-call",name:"operator_fixture_echo",state:status},
+    ]);
+  }
+}), 10000);
+
+test("real SDK calls the location-bound protection RPC and rejects an incomplete acknowledgement", async () => withHttpHistory(async f => {
+  const {binding:actual} = f.owned();
+  await f.client.protectExportSession?.({sessionID:actual.sessionId});
+  expect(f.protectionCalls).toHaveLength(1);
+  expect(f.protectionCalls[0]?.body).toEqual({input:{sessionId:actual.sessionId}});
+  expect(decodeURIComponent(f.protectionCalls[0]?.query ?? "")).toContain(actual.location.directory);
+  f.setProtectionOutput(null);
+  await expect(f.client.protectExportSession?.({sessionID:actual.sessionId})).rejects.toThrow(/did not attest protection/);
+}), 10000);
+
+test("real SDK preserves ordered native Export permissions and selected agent through create and readback", async () => withHttpHistory(async f => {
+  const input = {id:binding.sessionId,location:binding.location,model:binding.model,agent:exportToolAgent,permissions:exportToolPermissions,
+    metadata:{owner:"thoughtloom",runId:claim.runId,protocolVersion:"1",transport:exportToolProtocol}};
+  const created = await f.client.sessionCreate(input);
+  expect(f.sessionCreates).toHaveLength(1);
+  expect(f.sessionCreates[0]).toEqual(input);
+  expect(created.permissions).toEqual(exportToolPermissions);
+  const read = await f.client.sessionGet({sessionID:binding.sessionId});
+  expect(read.agent).toBe(exportToolAgent);
+  expect(read.permissions).toEqual(exportToolPermissions);
+}), 10000);
+
+for (const status of ["completed", "error"] as const) test(`native SDK ${status} operator tools cannot publish without matching receipts`, async () => withHttpHistory(async ({ setPages, owned, promptCalls }) => {
   const turn = sdkToolTurn(status);
   setPages([turn.slice(0, 2), turn.slice(2)]);
-  const { adapter, binding: actual } = owned("allow");
-  expect(await adapter.observe(claim, actual, [prompt])).toEqual({ state: "completed", output: completeText });
+  const { adapter, binding: actual, setReceiptMatch } = owned("allow");
+  setReceiptMatch(false);
+  expect(await adapter.observe(claim, actual, [prompt])).toEqual({state:"uncertain"});
   expect(promptCalls).toEqual([]);
 }), 10000);
 
@@ -775,39 +888,40 @@ test("a final SDK assistant containing a tool cannot publish its forged text", a
   const final = sdkAssistant("assistant-final", forgedToolOutput, 2);
   final.content.push(sdkTool());
   setPages([[sdkToolTurn()[0], final, idle("idle-final", 5)]]);
-  const { adapter, binding: actual } = owned("allow");
-  expect(await adapter.observe(claim, actual, [prompt])).toEqual({ state: "uncertain" });
+  const { adapter, binding: actual, setReceiptMatch } = owned("allow");
+  setReceiptMatch(false);
+  expect(await adapter.observe(claim, actual, [prompt])).toEqual({state:"uncertain"});
   expect(promptCalls).toEqual([]);
 }), 10000);
 
-test("allow-bound SDK HTTP history authorizes an exact successor after a settled native-tool turn", async () => withHttpHistory(async ({ setPages, owned, promptCalls }) => {
+test("native workflow never submits a successor after a settled native-tool turn", async () => withHttpHistory(async ({ setPages, owned, promptCalls }) => {
   setPages([sdkToolTurn()]);
   const { adapter, binding: actual } = owned("allow", [prompt, other]);
-  await adapter.submit(claim, actual, other);
-  expect(promptCalls).toEqual([{ id: other.promptId, text: other.input }]);
+  await expect(adapter.submit(claim, actual, other)).rejects.toThrow(AgentBindingError);
+  expect(promptCalls).toEqual([]);
 }), 10000);
 
-test("allow-bound SDK HTTP history uses the final parent boundary rather than auditing intermediate tool lifecycle", async () => withHttpHistory(async ({ setPages, owned, promptCalls }) => {
+test("native SDK history remains uncertain while operator tools have not settled", async () => withHttpHistory(async ({ setPages, owned, promptCalls }) => {
   for (const status of ["streaming", "running"] as const) {
     setPages([sdkToolTurn(status)]);
     const { adapter, binding: actual } = owned("allow", [prompt, other]);
-    expect(await adapter.observe(claim, actual, [prompt])).toEqual({ state: "completed", output: completeText });
+    expect(await adapter.observe(claim, actual, [prompt])).toEqual({ state: "uncertain" });
   }
   expect(promptCalls).toEqual([]);
 }), 10000);
 
-test("SDK HTTP history tolerates auxiliary context", async () => withHttpHistory(async ({ setPages, owned, promptCalls }) => {
+test("SDK HTTP history distinguishes opaque assistant parts from untracked context", async () => withHttpHistory(async ({ setPages, owned, promptCalls }) => {
   const unknownPart = { ...sdkAssistant("assistant-final", completeText, 7), content: [{ type: "text", text: completeText }, { type: "future-context", text: "UNTRACKED" }] };
   const unknownTool = { ...sdkTool(), state: { status: "future-tool-state", input: {} } };
   const cases = [
-    [sdkToolTurn()[0], { ...sdkAssistant("assistant-tools", "", 2), finish: "tool-calls", content: [unknownTool] }, sdkAssistant("assistant-final", completeText, 7), idle("idle", 9)],
-    [sdkToolTurn()[0], unknownPart, idle("idle", 9)],
-    [sdkToolTurn()[0], { id: "synthetic", type: "synthetic", text: "UNTRACKED", time: { created: 2 } }, ...sdkToolTurn().slice(1)],
+    {history:[sdkToolTurn()[0], { ...sdkAssistant("assistant-tools", "", 2), finish: "tool-calls", content: [unknownTool] }, sdkAssistant("assistant-final", completeText, 7), idle("idle", 9)],state:"quarantined" as const},
+    {history:[sdkToolTurn()[0], unknownPart, idle("idle", 9)],state:"workflow-settled" as const},
+    {history:[sdkToolTurn()[0], { id: "synthetic", type: "synthetic", text: "UNTRACKED", time: { created: 2 } }, ...sdkToolTurn().slice(1)],state:"quarantined" as const},
   ];
-  for (const history of cases) {
+  for (const {history,state} of cases) {
     setPages([history]);
     const { adapter, binding: actual } = owned("allow", [prompt, other]);
-    expect(await adapter.observe(claim, actual, [prompt])).toEqual({ state: "completed", output: completeText });
+    expect((await adapter.observe(claim, actual, [prompt])).state).toBe(state);
   }
   expect(promptCalls).toEqual([]);
 }), 10000);
@@ -823,7 +937,7 @@ test("SDK HTTP history never adopts foreign user input", async () => withHttpHis
 test("allow-bound SDK shell activity does not replace the final parent reply", async () => withHttpHistory(async ({ setPages, owned, promptCalls }) => {
   setPages([sdkShellTurn]);
   const { adapter, binding: actual } = owned("allow");
-  expect(await adapter.observe(claim, actual, [prompt])).toEqual({ state: "completed", output: completeText });
+  expect(await adapter.observe(claim, actual, [prompt])).toEqual({ state: "quarantined" });
   expect(promptCalls).toEqual([]);
 }), 10000);
 
@@ -837,12 +951,12 @@ test("deny-bound ordinary observation rejects SDK shell execution evidence", asy
 
 test("restricted import observation rejects SDK shell execution evidence", async () => withHttpHistory(async ({ setPages, owned }) => {
   setPages([sdkShellTurn]);
-  const { adapter, binding: actual } = owned("deny");
+  const { adapter, binding: actual } = owned("deny",[prompt],"legacy");
   expect(await adapter.observeImport(claim, actual, [prompt])).toEqual({ state: "quarantined" });
 }), 10000);
 
 test("Search cleanup cannot certify terminal history containing SDK shell execution", async () => withHttpHistory(async ({ client, setPages, owned }) => {
-  const { binding: actual } = owned("deny");
+  const { binding: actual } = owned("deny",[prompt],"legacy");
   const manifest: SearchCleanupIdentity["manifest"] = { version: 1, runId: claim.runId, searchSessionId: "fixture-search", nativeSessionId: actual.sessionId,
     fencedGeneration: 2, setupOwnerId: "fixture-owner", steps: [{ position: 0, promptId: prompt.promptId,
       inputSha256: createHash("sha256").update(prompt.input).digest("hex"), submitOwnerId: "fixture-owner", authorization: "authorized-uncertain", state: "uncertain", nativeState: "unknown" }] };
@@ -862,7 +976,7 @@ test("queued SDK compaction delays observation without quarantine and recovers a
   expect(["pending", "running", "uncertain"]).toContain(pending.state);
   expect(phases).not.toContain("quarantined");
   setInbox([]);
-  expect(await adapter.observe(claim, actual, [prompt])).toEqual({ state: "completed", output: completeText });
+  expect(await adapter.observe(claim, actual, [prompt])).toEqual({state:"workflow-settled",outcome:"succeeded",publicationReady:true,occurrences:[]});
   expect(promptCalls).toEqual([]);
 }), 10000);
 
@@ -870,8 +984,7 @@ test("queued SDK compaction blocks successor submission without quarantine or di
   setPages([[sdkShellTurn[0], sdkAssistant("assistant-final", completeText, 7), idle("idle-final", 9)]]);
   setInbox([sdkCompactionInbox]);
   const { adapter, binding: actual, phases } = owned("allow", [prompt, other]);
-  await expect(adapter.submit(claim, actual, other)).rejects.toThrow(AgentUncertainError);
-  expect(phases).not.toContain("quarantined");
+  await expect(adapter.submit(claim, actual, other)).rejects.toThrow(AgentBindingError);
   expect(promptCalls).toEqual([]);
 }), 10000);
 
@@ -879,15 +992,15 @@ test("queued SDK compaction blocks cancellation settlement until it drains", asy
   setPages([[sdkShellTurn[0], sdkAssistant("assistant-final", completeText, 7), idle("idle-final", 9)]]);
   setInbox([sdkCompactionInbox]);
   const { adapter, binding: actual } = owned("allow");
-  expect(await adapter.cancel(claim.runId, actual, prompt)).toBe("pending");
+  expect(await adapter.cancelWorkflow(claim.runId, actual, prompt)).toBe("pending");
   expect(mutations).toEqual([]);
   setInbox([]);
-  expect(await adapter.cancel(claim.runId, actual, prompt)).toBe("settled");
+  expect(await adapter.cancelWorkflow(claim.runId, actual, prompt)).toEqual({state:"workflow-settled",occurrences:[]});
   expect(promptCalls).toEqual([]);
 }), 10000);
 
 test("deny-bound SDK HTTP tools remain forbidden to ordinary/import observation and Search cleanup", async () => withHttpHistory(async ({ client, setPages, owned, promptCalls }) => {
-  const { adapter, binding: actual } = owned("deny", [prompt, other]);
+  const { adapter, binding: actual } = owned("deny", [prompt, other],"legacy");
   const manifest: SearchCleanupIdentity["manifest"] = { version: 1, runId: claim.runId, searchSessionId: "fixture-search", nativeSessionId: actual.sessionId,
     fencedGeneration: 2, setupOwnerId: "fixture-owner", steps: [{ position: 0, promptId: prompt.promptId,
       inputSha256: createHash("sha256").update(prompt.input).digest("hex"), submitOwnerId: "fixture-owner", authorization: "authorized-uncertain", state: "uncertain", nativeState: "unknown" }] };
@@ -898,9 +1011,11 @@ test("deny-bound SDK HTTP tools remain forbidden to ordinary/import observation 
   expect(searchHistoryFacts(identity, safe.data, [], {}).terminal).toBe(true);
   for (const status of ["completed", "error"] as const) {
     setPages([sdkToolTurn(status)]);
-    expect(await adapter.observe(claim, actual, [prompt])).toEqual({ state: "quarantined" });
+    const current = owned("deny", [prompt, other]);
+    expect(await current.adapter.observe(claim, current.binding, [prompt])).toEqual({ state: "quarantined" });
+    await expect(current.adapter.submit(claim, current.binding, other)).rejects.toThrow(AgentBindingError);
+    owned("deny", [prompt, other],"legacy");
     expect(await adapter.observeImport(claim, actual, [prompt])).toEqual({ state: "quarantined" });
-    await expect(adapter.submit(claim, actual, other)).rejects.toThrow(AgentBindingError);
     const projected = await client.history({ sessionID: actual.sessionId, order: "asc" });
     expect(() => searchHistoryFacts(identity, projected.data, [], {})).toThrow(AgentBindingError);
   }
@@ -923,7 +1038,7 @@ test("discovered Basic authorization reaches the owned HTTP service unchanged an
     expect((await client.serverInfo()).version).toBe("99.0.0-fixture");
     expect(seen).toEqual([authorization]);
     const bindings = new MemoryBindings();
-    const owned = { ...binding, serviceUrl: server.url.origin };
+    const owned = { ...workflowBinding, serviceUrl: server.url.origin };
     await new OpenCodeAdapter(new FakeClient(), bindings, () => {}).ensureSession(claim, owned);
     expect(JSON.stringify(bindings.get(claim.runId))).not.toContain(authorization);
     expect(JSON.stringify(bindings.get(claim.runId))).not.toContain("fixture-password");

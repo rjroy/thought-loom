@@ -198,7 +198,7 @@ const logical10Definitions:readonly Definition[]=[
     preserveRowid:true,unique:[unique(["session_id","request_key"]),unique(["session_id","open_slot"])],
     references:[reference(["session_id"],"evolve_sessions",["id"]),reference(["parent_id"],"thoughts",["id"])]}),
 ];
-const definitions:readonly Definition[]=[
+const logical11Definitions:readonly Definition[]=[
   ...logical10Definitions.map(table => table.name === "evolve_turns" ? {
     ...table,columns:{...table.columns,run_id:optionalText,reply:optionalText},
     unique:[unique(["session_id","request_key"]),unique(["run_id"]),unique(["session_id"],"open_slot=1 AND run_id IS NOT NULL")],
@@ -211,6 +211,33 @@ const definitions:readonly Definition[]=[
       reference(["source_turn_id"],"evolve_turns",["id"])]}),
   definition("evolve_turn_history",{turn_id:text,prior_turn_id:text},["turn_id","prior_turn_id"],{
     references:[reference(["turn_id"],"evolve_turns",["id"]),reference(["prior_turn_id"],"evolve_turns",["id"])]}),
+];
+const logical12Definitions:readonly Definition[]=[
+  ...logical11Definitions,
+  definition("export_tool_runs",{run_id:text,version:integer,agent:text,protected:integer},["run_id"],{
+    references:[reference(["run_id"],"export_intents",["run_id"])]}),
+  definition("export_tool_requests",{run_id:text,request_id:text,results_json:text,tools_enabled:integer},["run_id","request_id"],{
+    references:[reference(["run_id"],"export_tool_runs",["run_id"])]}),
+  definition("export_tool_receipts",{run_id:text,message_id:text,tool_call_id:text,request_id:text,tool:text,arguments_sha256:text,arguments_json:optionalText,
+    disposition:text,content:optionalText,content_sha256:optionalText,thought_id:optionalText,report_json:optionalText},
+    ["run_id","message_id","tool_call_id"],{unique:[unique(["run_id"],"report_json IS NOT NULL")],
+      references:[reference(["run_id","request_id"],"export_tool_requests",["run_id","request_id"]),reference(["thought_id"],"thoughts",["id"])]}),
+];
+const definitions: readonly Definition[] = [
+  ...logical12Definitions.map(table => table.name === "search_discoveries" ?
+    {...table,unique:table.unique.filter(key => key.columns.length !== 1 || key.columns[0] !== "added_prompt_id")} : table),
+  definition("native_workflow_tool_runs",{run_id:text,version:integer,agent:text,protected:integer,tools_json:text,operator_tools:integer,
+    permissions_json:text,initial_thought_ids_json:optionalText},["run_id"],{references:[reference(["run_id"],"runs",["id"])]}),
+  definition("native_workflow_tool_requests",{run_id:text,request_id:text,results_json:text,tools_enabled:integer},["run_id","request_id"],{
+    references:[reference(["run_id"],"native_workflow_tool_runs",["run_id"])]}),
+  definition("native_workflow_tool_receipts",{run_id:text,message_id:text,tool_call_id:text,request_id:text,ordinal:integer,operation_id:text,tool:text,
+    arguments_sha256:text,arguments_json:optionalText,disposition:text,content:optionalText,content_sha256:optionalText,evidence_json:optionalText,
+    publication_json:optionalText},["run_id","message_id","tool_call_id"],{
+    unique:[unique(["operation_id"]),unique(["run_id","ordinal"]),unique(["run_id"],"publication_json IS NOT NULL")],
+    references:[reference(["run_id","request_id"],"native_workflow_tool_requests",["run_id","request_id"])]}),
+  definition("search_discovery_native_origins",{discovery_id:text,run_id:text,prompt_id:text,operation_id:text},["discovery_id"],{
+    unique:[unique(["operation_id"])],references:[reference(["discovery_id"],"search_discoveries",["id"],"CASCADE"),
+      reference(["operation_id"],"native_workflow_tool_receipts",["operation_id"])]}),
 ];
 
 const spellingRevision = definition("search_revision", { id: integerKey, revision: integer }, ["id"]);
@@ -341,9 +368,9 @@ function tableShapes(items: readonly Definition[]): readonly TableShape[] {
 }
 const backupSchemas = ["thoughtloom-logical-1","thoughtloom-logical-2","thoughtloom-logical-3","thoughtloom-logical-4",
   "thoughtloom-logical-5","thoughtloom-logical-6","thoughtloom-logical-7","thoughtloom-logical-8","thoughtloom-logical-9",
-  "thoughtloom-logical-10","thoughtloom-logical-11"] as const;
+  "thoughtloom-logical-10","thoughtloom-logical-11","thoughtloom-logical-12","thoughtloom-logical-13"] as const;
 export type BackupAppSchema = typeof backupSchemas[number];
-export const currentBackupSchema = "thoughtloom-logical-11";
+export const currentBackupSchema = "thoughtloom-logical-13";
 export function isBackupAppSchema(value: unknown): value is BackupAppSchema {
   return backupSchemas.some(schema => schema === value);
 }
@@ -358,8 +385,10 @@ const logical7TableShapes = tableShapes(logical7Definitions);
 const logical8TableShapes = tableShapes(logical8Definitions);
 const logical9TableShapes = tableShapes(logical9Definitions);
 const logical10TableShapes = tableShapes(logical10Definitions);
+const logical11TableShapes = tableShapes(logical11Definitions);
+const logical12TableShapes = tableShapes(logical12Definitions);
 export function shapesForSchema(schema: BackupAppSchema): readonly TableShape[] {
-  return schema === "thoughtloom-logical-1" ? legacyTableShapes : schema === "thoughtloom-logical-2" ? guidanceTableShapes : schema === "thoughtloom-logical-3" ? dispositionTableShapes : schema === "thoughtloom-logical-4" ? retirementTableShapes : schema === "thoughtloom-logical-5" ? screeningTableShapes : schema === "thoughtloom-logical-6" ? dailyReviewTableShapes : schema === "thoughtloom-logical-7" ? logical7TableShapes : schema === "thoughtloom-logical-8" ? logical8TableShapes : schema === "thoughtloom-logical-9" ? logical9TableShapes : schema === "thoughtloom-logical-10" ? logical10TableShapes : backupTableShapes;
+  return schema === "thoughtloom-logical-1" ? legacyTableShapes : schema === "thoughtloom-logical-2" ? guidanceTableShapes : schema === "thoughtloom-logical-3" ? dispositionTableShapes : schema === "thoughtloom-logical-4" ? retirementTableShapes : schema === "thoughtloom-logical-5" ? screeningTableShapes : schema === "thoughtloom-logical-6" ? dailyReviewTableShapes : schema === "thoughtloom-logical-7" ? logical7TableShapes : schema === "thoughtloom-logical-8" ? logical8TableShapes : schema === "thoughtloom-logical-9" ? logical9TableShapes : schema === "thoughtloom-logical-10" ? logical10TableShapes : schema === "thoughtloom-logical-11" ? logical11TableShapes : schema === "thoughtloom-logical-12" ? logical12TableShapes : backupTableShapes;
 }
 
 /** Effective cell types from the same compiled inventory, not another payload-supplied schema. */
@@ -388,6 +417,8 @@ const logical7TableDefinitions = tableDefinitions(logical7Definitions,logical7Ta
 const logical8TableDefinitions = tableDefinitions(logical8Definitions,logical8TableShapes);
 const logical9TableDefinitions = tableDefinitions(logical9Definitions,logical9TableShapes);
 const logical10TableDefinitions = tableDefinitions(logical10Definitions,logical10TableShapes);
+const logical11TableDefinitions = tableDefinitions(logical11Definitions,logical11TableShapes);
+const logical12TableDefinitions = tableDefinitions(logical12Definitions,logical12TableShapes);
 export function definitionsForSchema(schema: BackupAppSchema): readonly BackupTableDefinition[] {
-  return schema === "thoughtloom-logical-1" ? legacyTableDefinitions : schema === "thoughtloom-logical-2" ? guidanceTableDefinitions : schema === "thoughtloom-logical-3" ? dispositionTableDefinitions : schema === "thoughtloom-logical-4" ? retirementTableDefinitions : schema === "thoughtloom-logical-5" ? screeningTableDefinitions : schema === "thoughtloom-logical-6" ? dailyReviewTableDefinitions : schema === "thoughtloom-logical-7" ? logical7TableDefinitions : schema === "thoughtloom-logical-8" ? logical8TableDefinitions : schema === "thoughtloom-logical-9" ? logical9TableDefinitions : schema === "thoughtloom-logical-10" ? logical10TableDefinitions : backupTableDefinitions;
+  return schema === "thoughtloom-logical-1" ? legacyTableDefinitions : schema === "thoughtloom-logical-2" ? guidanceTableDefinitions : schema === "thoughtloom-logical-3" ? dispositionTableDefinitions : schema === "thoughtloom-logical-4" ? retirementTableDefinitions : schema === "thoughtloom-logical-5" ? screeningTableDefinitions : schema === "thoughtloom-logical-6" ? dailyReviewTableDefinitions : schema === "thoughtloom-logical-7" ? logical7TableDefinitions : schema === "thoughtloom-logical-8" ? logical8TableDefinitions : schema === "thoughtloom-logical-9" ? logical9TableDefinitions : schema === "thoughtloom-logical-10" ? logical10TableDefinitions : schema === "thoughtloom-logical-11" ? logical11TableDefinitions : schema === "thoughtloom-logical-12" ? logical12TableDefinitions : backupTableDefinitions;
 }

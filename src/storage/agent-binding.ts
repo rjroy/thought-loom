@@ -16,6 +16,11 @@ import { assertOrdinaryCancellationJournal, ordinaryCancellationJournal } from "
 import { weaveDispatchAllowed } from "./weave-work";
 import { assertRunNotRestoreFenced } from "./restore-fences";
 import { assertRunLocallyTracked } from "./local-work-stop-fence";
+import { exportAgentForRun, exportReceiptsMatch } from "./export-tools";
+import type { ExportNativeOccurrence } from "../domain/export-tools";
+import type { NativeWorkflowOccurrence } from "../domain/native-workflow-tools";
+import { readNativeWorkflowPolicy } from "./native-workflow-tools-schema";
+import { nativeWorkflowReceiptsMatch } from "./native-workflow-tools";
 
 // Isolated workers without a deployed lease remain explicitly unqualified. Never backfill this into the registry.
 const processSubmitOwner = randomUUID();
@@ -37,6 +42,14 @@ export class SqliteAgentBindings extends SqliteRunAggregate implements AgentBind
       if (!run) throw new AgentBindingError("Run does not exist for agent binding");
       requireExecutionRun(run);
       assertBindingPermissions(run.kind,binding);
+      if (binding.exportAgent !== exportAgentForRun(this.db,runId) || (binding.exportAgent !== undefined && binding.sessionId !== run.sessionId)) {
+        throw new AgentBindingError("Binding must match the admitted Export transport and native identity");
+      }
+      const workflow = readNativeWorkflowPolicy(this.db,runId);
+      if (binding.workflowAgent !== workflow?.agent ||
+          (workflow !== null && (binding.sessionId !== run.sessionId || protocolJson(binding.permissions) !== workflow.permissionsJson))) {
+        throw new AgentBindingError("Binding must match the admitted native workflow policy and identity");
+      }
       if (run.kind === "search") this.executionOwner?.assertRegistered(this.db);
       if (run.kind === "search" && binding.sessionId !== run.sessionId) throw new AgentBindingError("Search binding must use its allocated native identity");
       if (run.kind === "evolve" && run.inputThoughtId === null && binding.sessionId !== run.sessionId) {
@@ -182,6 +195,19 @@ export class SqliteAgentBindings extends SqliteRunAggregate implements AgentBind
       return row.guidance;
     });
   }
+  acknowledgeExportProtection(claim: Claim): void {
+    this.guarded("record native Export protection",claim,run => {
+      const step = this.currentStep(run.id), binding = this.get(run.id);
+      if (!binding?.exportAgent || run.status !== "queued" || step.state !== "prepared" || step.input === null) throw new RunFenceError();
+      this.db.run("UPDATE export_tool_runs SET protected=1 WHERE run_id=? AND protected=0",[run.id]);
+    });
+  }
+  exportReceiptsMatch(runId: string, occurrences: readonly ExportNativeOccurrence[], terminal: boolean): boolean {
+    return exportReceiptsMatch(this.db,runId,occurrences,terminal);
+  }
+  workflowReceiptsMatch(runId: string, occurrences: readonly NativeWorkflowOccurrence[], terminal: boolean): boolean {
+    return nativeWorkflowReceiptsMatch(this.db,runId,occurrences,terminal);
+  }
   /** Adapter callback: short transaction checks ownership/context and supplies immutable ordered inputs when requested. */
   assertActive(claim: Claim, prompt?: PersistedPrompt, phase?: NativePhase): readonly PersistedPrompt[] | void {
     return this.guardedExecution("authorize native call",claim,run => {
@@ -205,6 +231,9 @@ export class SqliteAgentBindings extends SqliteRunAggregate implements AgentBind
         }));
       } else if (phase === "submit") {
         if (run.status !== "queued" || this.currentStep(run.id).state !== "prepared") throw new AgentUncertainError("Native attempt is already recorded; observe it instead of resubmitting");
+        if (exportAgentForRun(this.db,run.id) !== undefined && !this.db.query("SELECT 1 FROM export_tool_runs WHERE run_id=? AND protected=1").get(run.id)) {
+          throw new RunFenceError("Native Export requires durable protection acknowledgment");
+        }
         if (run.kind === "weave" && !weaveDispatchAllowed(this.db,run.id)) throw new RunFenceError("Subject weave dispatch is postponed");
         if (run.kind === "search") {
           if (!this.get(run.id)) throw new RunFenceError("Search submission requires its bound owner");

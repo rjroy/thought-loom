@@ -42,6 +42,7 @@ import { runBackupAttempt } from "../backup/run";
 import { SqliteAgentInstructions } from "../storage/agent-instructions";
 import { ExportHistoryService } from "../domain/export-history";
 import { SqliteAgenticExports } from "../storage/agentic-export";
+import { SqliteExportTools } from "../storage/export-tools";
 import { SqliteDailyReviews } from "../storage/daily-review";
 import { SqliteScheduledTitles } from "../storage/title-scheduling";
 import { SqliteBackgroundWork } from "../storage/background-work";
@@ -126,6 +127,10 @@ export async function startDaemon(config: DaemonConfig, logger: (event: DaemonEv
   }
   try {
     const valid = validateConfig(config);
+    const exportTools = valid.agent?.exportTools;
+    if (exportTools && exportTools.directory === undefined && !dependencies.createPublicClient) {
+      throw new ConfigError("Native Export requires isolated exportTools.directory and exportTools.model");
+    }
     const diagnostics = createLogger(valid.logLevel, dependencies.logSink);
     failureLogger = diagnostics;
     diagnostics.info("[import] transport configured",{maxBytes:valid.importMaxBytes ?? 1048576});
@@ -187,7 +192,7 @@ export async function startDaemon(config: DaemonConfig, logger: (event: DaemonEv
     const titles = new TitleService(new SqliteTitleRepository(db, scheduling));
     const search = new SearchService(new SqliteSearchRepository(db,undefined,diagnostics));
     const simpleExport = new SimpleExportService(rejection);
-    const agents = new AgentService(new SqliteAgentRuns(db,scheduling),valid.agent != null);
+    const agents = new AgentService(new SqliteAgentRuns(db,scheduling),exportTools !== undefined,exportTools !== undefined);
     const startPolling=dependencies.startTimer ?? ((poll: () => void) => {
       // Technical polling cadence only, never a model turn/time/token budget.
       const timer=setInterval(poll,250);
@@ -220,10 +225,17 @@ export async function startDaemon(config: DaemonConfig, logger: (event: DaemonEv
         return (expected.type === "import-file" || expected.kind === "import" ? importDriver : runWorker).stopLocalTracking(plan.runId,commit);
       },
     };
-    const app = createApp({ rejection, creation, titles, search, searchSessions, evolveSessions:new SqliteEvolveSessions(db,scheduling,configuredWorker !== undefined),
-      notifyEvolveWork:() => supervisor?.notifyWork(), searchAgentsConfigured: valid.agent != null,
+    const app = createApp({ rejection, creation, titles, search, searchSessions, evolveSessions:new SqliteEvolveSessions(db,scheduling,exportTools !== undefined),
+      notifyEvolveWork:() => supervisor?.notifyWork(), searchAgentsConfigured: exportTools !== undefined,
       notifySearchAdmission: () => supervisor?.notifyWork(), searchClockReceipts: receipts, simpleExport, agents, diagnostics, credentials: valid.credentials, logger,
       exportHistory:new ExportHistoryService(new SqliteAgenticExports(db,scheduling)),
+      ...(configuredWorker && exportTools ? {exportToolCallbacks:{
+        token:exportTools.callbackToken, tools:new SqliteExportTools(db,diagnostics),workflows:configuredWorker.workflowToolBroker,
+        resolveMedia:(runId,sourceId) => configuredWorker.resolveNativeMedia(runId,sourceId),
+        service:() => configuredWorker.exportCallbackService(),
+        assertServing:() => { if (!acceptingRequests) throw new Error("Daemon stopping"); owner.assertHeld(); },
+        assertLive:runId => configuredWorker.assertExportCallbackLive(runId),
+      }} : {}),
       backgroundWork:new SqliteBackgroundWork(db,diagnostics,localStops),localStops,
       agentInstructions:new SqliteAgentInstructions(db,diagnostics),
       imports:{commands:new SqliteMarkdownImports(db,scheduling),inspection:new SqliteImportInspection(db,scheduling),maxBytes:valid.importMaxBytes ?? 1048576},

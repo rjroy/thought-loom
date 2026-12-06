@@ -14,6 +14,8 @@ const included = [
   "search_sessions", "search_turns", "search_messages", "search_discoveries", "search_content_dependencies", "search_composer_contexts",
   "search_composer_dependencies", "search_revisions", "search_native_cleanup", "restore_fences", "agent_instructions", "run_screening_passes", "run_screening_pairs", "daily_review_batches", "daily_review_items", "local_work_stops",
   "evolve_sessions", "evolve_turns", "evolve_saves", "evolve_turn_history",
+  "export_tool_receipts", "export_tool_requests", "export_tool_runs",
+  "native_workflow_tool_receipts", "native_workflow_tool_requests", "native_workflow_tool_runs", "search_discovery_native_origins",
 ].sort();
 const rowidTables = ["runs", "run_operation_receipts", "response_thoughts", "run_context", "markdown_import_files", "import_namespaces", "search_native_cleanup", "evolve_turns"].sort();
 
@@ -52,6 +54,34 @@ test("logical-10 retains its historical admission-only Evolve inventory", () => 
   expect(evolve).toEqual([
     { name: "evolve_sessions", columns: ["anchor_id","continuation_id","created_at","id"], primaryKey: ["id"], preserveRowid: false },
     { name: "evolve_turns", columns: ["admitted_at","id","open_slot","parent_id","request_key","session_id","status","text"], primaryKey: ["id"], preserveRowid: true },
+  ]);
+});
+
+test("logical-11 remains frozen and logical-12 adds exactly the Export tool inventory", () => {
+  const logical11 = shapesForSchema("thoughtloom-logical-11");
+  const logical12 = shapesForSchema("thoughtloom-logical-12");
+  const exportNames = ["export_tool_receipts", "export_tool_requests", "export_tool_runs"];
+  const nativeNames = ["native_workflow_tool_receipts", "native_workflow_tool_requests", "native_workflow_tool_runs", "search_discovery_native_origins"];
+  expect(logical11.map(table => table.name)).toEqual(included.filter(name => !exportNames.includes(name) && !nativeNames.includes(name)));
+  expect(logical12.filter(table => !exportNames.includes(table.name))).toEqual([...logical11]);
+  expect(logical12.filter(table => exportNames.includes(table.name))).toEqual([
+    { name: "export_tool_receipts", columns: ["arguments_json","arguments_sha256","content","content_sha256","disposition","message_id","report_json","request_id","run_id","thought_id","tool","tool_call_id"], primaryKey: ["run_id","message_id","tool_call_id"], preserveRowid: false },
+    { name: "export_tool_requests", columns: ["request_id","results_json","run_id","tools_enabled"], primaryKey: ["run_id","request_id"], preserveRowid: false },
+    { name: "export_tool_runs", columns: ["agent","protected","run_id","version"], primaryKey: ["run_id"], preserveRowid: false },
+  ]);
+  const logical13 = shapesForSchema("thoughtloom-logical-13");
+  expect(logical13.filter(table => !nativeNames.includes(table.name))).toEqual([...logical12]);
+  expect(logical13.filter(table => nativeNames.includes(table.name))).toEqual([
+    { name: "native_workflow_tool_receipts", columns: ["arguments_json","arguments_sha256","content","content_sha256","disposition","evidence_json","message_id","operation_id","ordinal","publication_json","request_id","run_id","tool","tool_call_id"], primaryKey: ["run_id","message_id","tool_call_id"], preserveRowid: false },
+    { name: "native_workflow_tool_requests", columns: ["request_id","results_json","run_id","tools_enabled"], primaryKey: ["run_id","request_id"], preserveRowid: false },
+    { name: "native_workflow_tool_runs", columns: ["agent","initial_thought_ids_json","operator_tools","permissions_json","protected","run_id","tools_json","version"], primaryKey: ["run_id"], preserveRowid: false },
+    { name: "search_discovery_native_origins", columns: ["discovery_id","operation_id","prompt_id","run_id"], primaryKey: ["discovery_id"], preserveRowid: false },
+  ]);
+  expect(logical11.filter(table => table.name.startsWith("evolve_"))).toEqual([
+    { name: "evolve_saves", columns: ["passage_start","position","prompt_id","request_key","selected_by","selection_index","source","source_turn_id","speaker","thought_id","turn_id"], primaryKey: ["thought_id"], preserveRowid: false },
+    { name: "evolve_sessions", columns: ["anchor_id","continuation_id","created_at","id"], primaryKey: ["id"], preserveRowid: false },
+    { name: "evolve_turn_history", columns: ["prior_turn_id","turn_id"], primaryKey: ["turn_id","prior_turn_id"], preserveRowid: false },
+    { name: "evolve_turns", columns: ["admitted_at","id","open_slot","parent_id","reply","request_key","run_id","session_id","status","text"], primaryKey: ["id"], preserveRowid: true },
   ]);
 });
 

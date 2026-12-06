@@ -24,7 +24,8 @@ function preSearch(db: Database): void {
         return target.query(sql);
       };
       if (property === "exec") return (sql: string) => {
-        if (search && (sql.startsWith("ALTER TABLE run_steps ADD COLUMN submit_owner") || sql.includes("CREATE TABLE IF NOT EXISTS search_sessions") || sql.startsWith("CREATE INDEX \""))) return;
+        if (search && (sql.startsWith("ALTER TABLE run_steps ADD COLUMN submit_owner") || sql.includes("CREATE TABLE IF NOT EXISTS search_sessions") ||
+          sql.includes("CREATE TABLE IF NOT EXISTS search_discovery_native_origins") || sql.startsWith("CREATE INDEX \""))) return;
         return target.exec(sql);
       };
       const value = Reflect.get(target, property, target);

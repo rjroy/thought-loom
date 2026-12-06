@@ -1,22 +1,18 @@
 import { createLogger, type Logger } from "../logging";
 import type { Database } from "bun:sqlite";
-import { isAbsolute } from "node:path";
 import { recordedSubjectCancellationSafe } from "../storage/run-cancellation";
 import { RunConflictError, RunFenceError, RunNotFoundError, type Claim, type RunKind, type RunRecord, type RunSources } from "../domain/run";
-import { parseEnvelope, ProtocolValidationError, type OrdinaryCancellationJournal, type RunStep } from "../domain/run-protocol";
+import type { OrdinaryCancellationJournal } from "../domain/run-protocol";
 import type { Thought } from "../domain/thought";
 import { SqliteAgentBindings } from "../storage/agent-binding";
-import { SqliteCapabilityDispatcher } from "../storage/capability";
 import { SqliteRunOperations } from "../storage/run-operations";
 import { SqliteRunProtocolRepository } from "../storage/run-protocol";
 import { SqliteRunRepository } from "../storage/run";
 import { SqliteRunWorkerState } from "../storage/run-worker";
 import { screeningPolicy } from "../domain/connection-screening";
-import { SqliteAgenticExports } from "../storage/agentic-export";
-import { AgentBindingError, allowsNativeTools, assertBindingPermissions, normalizeBinding } from "./binding";
-import type { AgentBinding, NativePhase, Observation, PersistedPrompt } from "./opencode-adapter";
-import { capabilityResultPrompt, initialWorkerPrompt, type MediaPath } from "./worker-prompts";
-import { SqliteSearchCapabilityDispatcher } from "../storage/search-capability";
+import { AgentBindingError, allowsNativeTools, assertBindingPermissions, managedToolAgent, normalizeBinding } from "./binding";
+import type { AgentBinding, ExportCancellation, NativePhase, Observation, PersistedPrompt, WorkflowCancellation } from "./opencode-adapter";
+import { initialNativeWorkflowPrompt, type MediaPath } from "./worker-prompts";
 import { SqliteSearchPromptClock } from "../storage/search-prompt-clock";
 import type { SearchClockDependencies } from "../domain/search-time";
 import type { ExecutionOwnerLease } from "../storage/execution-owner";
@@ -26,7 +22,14 @@ import { SqliteSearchRetention } from "../storage/search-retention";
 import { assertRunNotRestoreFenced, isRunRestoreFenced } from "../storage/restore-fences";
 import { assertRunLocallyTracked, isRunLocallyStopped } from "../storage/local-work-stop-fence";
 import { SqliteEvolveExecution } from "../storage/evolve-execution";
-import { initialIdeasPrompt, ideasResultPrompt } from "./evolve-prompts";
+import { initialIdeasPrompt } from "./evolve-prompts";
+import { exportAgentForRun, SqliteExportTools } from "../storage/export-tools";
+import { admitNativeWorkflowTools, readNativeWorkflowPolicy } from "../storage/native-workflow-tools-schema";
+import { SqliteNativeWorkflowTools } from "../storage/native-workflow-tools";
+import { SqliteSearchToolActions } from "../storage/search-tool-actions";
+import { SqliteWeaveEvolveToolActions } from "../storage/weave-evolve-tool-actions";
+import { immediate } from "../storage/transaction";
+import { safeSharedOriginalPath, type NativeWorkflowActions } from "../domain/native-workflow-tools";
 
 /** Native calls are outside SQLite transactions. Production supplies OpenCodeAdapter. */
 export interface WorkerNative {
@@ -35,6 +38,8 @@ export interface WorkerNative {
   submit(claim: Claim, binding: AgentBinding, prompt: PersistedPrompt, onAdmission?: (fact: SearchAdmissionFact) => void): Promise<void>;
   observe(claim: Claim, binding: AgentBinding, prompts: readonly PersistedPrompt[]): Promise<Observation>;
   cancel(runId: string, binding: AgentBinding, prompt: PersistedPrompt): Promise<"pending" | "settled">;
+  cancelExport?(runId: string, binding: AgentBinding, prompt: PersistedPrompt): Promise<ExportCancellation>;
+  cancelWorkflow?(runId: string, binding: AgentBinding, prompt: PersistedPrompt): Promise<WorkflowCancellation>;
   /** Cancellation-only sealed metadata; isolated ordinary fixtures need not implement this port. */
   cancelSearch?(identity: SearchCleanupIdentity, authorize: () => void): Promise<SearchCleanupObservation>;
 }
@@ -62,6 +67,8 @@ interface WorkerOwnershipDependencies extends RunSources {
   readonly mediaPath?: (sourceId: string) => Promise<string>;
   /** Optional local pair judge. External calls must occur outside guarded storage transactions. */
   readonly connectionScreening?: ConnectionScreeningPort;
+  /** No transport may claim a new workflow without its paired native tool integration. */
+  readonly workflowTools?: "available" | "unavailable";
 }
 export type WorkerDependencies = WorkerOwnershipDependencies & ({
   /** Bind the supplied bindings.assertActive to its receiver; it fences SQL claims/context and local pause around native calls. */
@@ -78,7 +85,8 @@ class WorkerPaused extends RunFenceError {}
 class WorkerRetired extends RunFenceError {}
 /** The real adapter binds this actual method, so pause also fences its intermediate asynchronous callbacks. */
 class WorkerBindings extends SqliteAgentBindings {
-  constructor(db: Database, private readonly localFence: (runId: string) => void, logger: Logger, executionOwner?: ExecutionOwnerLease) { super(db,logger,executionOwner); }
+  constructor(db: Database, private readonly localFence: (runId: string) => void, logger: Logger,
+    private readonly workflow: SqliteNativeWorkflowTools, executionOwner?: ExecutionOwnerLease) { super(db,logger,executionOwner); }
   override assertActive(claim: Claim, prompt?: PersistedPrompt, phase?: NativePhase): readonly PersistedPrompt[] | void {
     this.localFence(claim.runId);
     return super.assertActive(claim,prompt,phase);
@@ -86,6 +94,14 @@ class WorkerBindings extends SqliteAgentBindings {
   override initialGuidance(claim: Claim, prompt: PersistedPrompt): string | null {
     this.localFence(claim.runId);
     return super.initialGuidance(claim,prompt);
+  }
+  override acknowledgeExportProtection(claim: Claim): void {
+    this.localFence(claim.runId);
+    super.acknowledgeExportProtection(claim);
+  }
+  acknowledgeWorkflowProtection(claim: Claim): void {
+    this.localFence(claim.runId);
+    this.workflow.acknowledgeProtection(claim);
   }
   override bind(runId: string, binding: AgentBinding, claim?: Claim): void {
     this.localFence(runId);
@@ -119,11 +135,11 @@ export class RunWorker {
   private readonly runs: SqliteRunRepository;
   private readonly steps: SqliteRunProtocolRepository;
   private readonly operations: SqliteRunOperations;
-  private readonly capabilities: SqliteCapabilityDispatcher;
-  private readonly searchCapabilities: SqliteSearchCapabilityDispatcher;
   private readonly searchClock: SqliteSearchPromptClock;
   private readonly state: SqliteRunWorkerState;
-  private readonly exports: SqliteAgenticExports;
+  private readonly exportTools: SqliteExportTools;
+  readonly workflowToolBroker: SqliteNativeWorkflowTools;
+  private readonly workflowActions: NativeWorkflowActions;
   private readonly evolve: SqliteEvolveExecution;
   private readonly owners = new Map<string,Claim>();
   private readonly flights = new Map<string,RunFlight>();
@@ -131,6 +147,7 @@ export class RunWorker {
   private readonly cancellationRetries = new Map<string,CancellationRetry>();
   private readonly retirements = new Map<string,Promise<unknown>>();
   private readonly localStops = new Map<string,Promise<unknown>>();
+  private readonly nativeMediaReads = new Map<string,Set<Promise<string>>>();
   private readonly cleanup: SqliteSearchCleanup;
   private retention: SqliteSearchRetention | undefined;
   private readonly cleanupListeners = new Set<() => void>();
@@ -141,15 +158,18 @@ export class RunWorker {
   constructor(private readonly dependencies: WorkerDependencies) {
     const {db} = dependencies;
     this.logger = dependencies.logger ?? createLogger();
-    this.bindings = new WorkerBindings(db,runId => this.localFence(runId),this.logger,dependencies.executionOwner);
+    const search = new SqliteSearchToolActions(db,dependencies), writing = new SqliteWeaveEvolveToolActions(db,dependencies);
+    const role = (run: RunRecord) => run.kind === "search" ? search : writing;
+    this.workflowActions = {tools:run => role(run).tools(run),invoke:(context,tool,args) => role(context.run).invoke(context,tool,args),
+      settle:context => role(context.run).settle(context)};
+    this.workflowToolBroker = new SqliteNativeWorkflowTools(db,this.workflowActions,this.logger);
+    this.bindings = new WorkerBindings(db,runId => this.localFence(runId),this.logger,this.workflowToolBroker,dependencies.executionOwner);
     this.runs = new SqliteRunRepository(db,dependencies);
     this.searchClock = new SqliteSearchPromptClock(db,dependencies.now,dependencies.searchClock);
     this.steps = new SqliteRunProtocolRepository(db,this.logger,this.searchClock);
     this.operations = new SqliteRunOperations(db,dependencies);
-    this.capabilities = new SqliteCapabilityDispatcher(db,dependencies);
-    this.searchCapabilities = new SqliteSearchCapabilityDispatcher(db,dependencies);
     this.state = new SqliteRunWorkerState(db,dependencies,this.searchClock);
-    this.exports = new SqliteAgenticExports(db,dependencies);
+    this.exportTools = new SqliteExportTools(db,this.logger);
     this.evolve = new SqliteEvolveExecution(db,dependencies);
     this.cleanup = new SqliteSearchCleanup(db,dependencies.executionOwner,this.logger);
   }
@@ -189,6 +209,27 @@ export class RunWorker {
     assertRunNotRestoreFenced(this.dependencies.db,runId);
     assertRunLocallyTracked(this.dependencies.db,runId);
   }
+  assertExportCallbackLive(runId: string): void { this.localFence(runId); }
+  async resolveNativeMedia(runId: string, sourceId: string): Promise<string> {
+    this.localFence(runId);
+    const resolve = this.dependencies.mediaPath;
+    if (!resolve) throw new RunConflictError("Retained original storage is unavailable");
+    const reads = this.nativeMediaReads.get(runId) ?? new Set<Promise<string>>();
+    const entered = Promise.resolve().then(() => {
+      this.localFence(runId);
+      return resolve(sourceId);
+    });
+    reads.add(entered);
+    this.nativeMediaReads.set(runId,reads);
+    try {
+      const path = await entered;
+      this.localFence(runId);
+      return path;
+    } finally {
+      reads.delete(entered);
+      if (reads.size === 0) this.nativeMediaReads.delete(runId);
+    }
+  }
   private transport(): WorkerNative {
     const factory = this.dependencies.native;
     if (!factory) throw new RunFenceError("Native execution is unconfigured");
@@ -215,9 +256,21 @@ export class RunWorker {
       if (!run) { this.forget(runId); return; } // A locally deleted export/search owner cannot be reconstructed from a stale tick.
       if (run.kind !== "weave" && run.kind !== "evolve" && run.kind !== "export" && run.kind !== "search") return; // Import dispatch belongs to its separately authorized worker.
       if (terminal(run)) { this.forget(runId); return; }
+      // Legacy Export retains history and explicit Stop/cancellation only. Never claim, publish, or convert it.
+      if (run.kind === "export" && exportAgentForRun(this.dependencies.db,runId) === undefined) { this.forget(runId); return; }
       if (run.kind === "weave" && run.status === "queued" && !this.state.canDispatch(runId)) {
         this.logger.verbose("[worker] subject weave waiting",{runId});
         return;
+      }
+      if (run.kind !== "export") {
+        if (this.dependencies.workflowTools !== "available") return;
+        const db = this.dependencies.db;
+        if (!readNativeWorkflowPolicy(db,runId)) {
+          // No migration of any prepared/submitted legacy input. Seal only an untouched admission.
+          if (run.status !== "queued" || run.generation !== 0 || this.steps.steps(runId).some(step => step.input !== null) ||
+              this.bindings.get(runId) !== null) return;
+          immediate(db,() => admitNativeWorkflowTools(db,run.id,this.workflowActions.tools(run),run.kind !== "search"));
+        }
       }
       stage = "select-binding";
       let binding = this.bindings.get(runId);
@@ -227,12 +280,15 @@ export class RunWorker {
         binding = normalizeBinding(selected);
       }
       assertBindingPermissions(run.kind,binding);
+      if (managedToolAgent(binding) === undefined) return;
+      if (run.kind !== "export" && binding.workflowAgent !== readNativeWorkflowPolicy(this.dependencies.db,runId)?.agent) {
+        throw new AgentBindingError("Selected workflow profile differs from its admitted run");
+      }
       stage = "claim-run";
       if (!claim) { claim = this.runs.claim(runId); this.owners.set(runId,claim); }
       const owner = claim;
       stage = "load-step";
       this.active(owner);
-      if (run.kind === "export" && this.exports.intent(run.id) === null) throw new RunConflictError("Legacy export request is unavailable; cannot resume safely");
       const step = this.steps.steps(runId).at(-1);
       if (!step) throw new RunConflictError("Run has no current step");
       const ideasOnly = run.kind === "evolve" && run.inputThoughtId === null; // The active claim required an explicit owner.
@@ -252,8 +308,8 @@ export class RunWorker {
           ? context.thoughts.find(thought => thought.id === job.subjectId && thought.kind !== "media-original") : undefined;
         if (subject && this.state.ownsScreening(runId)) await this.screenConnections(owner,subject.id,this.dependencies.connectionScreening);
         this.active(owner);
-        const prepared = this.state.prepareInitial(owner,context => initialWorkerPrompt(context,binding,paths),
-          (context,nominations) => initialWorkerPrompt(context,binding,paths,nominations));
+        const prepared = this.state.prepareInitial(owner,context => initialNativeWorkflowPrompt(context,binding,paths),
+          (context,nominations) => initialNativeWorkflowPrompt(context,binding,paths,nominations));
         if (prepared.input === null) return; // A skipped pair became unconnected; continue screening next tick.
         stage = "bind-session";
         this.bindings.bind(runId,binding,owner);
@@ -263,16 +319,9 @@ export class RunWorker {
       if (!this.bindings.get(runId)) { this.bindings.bind(runId,binding,owner); return; }
       const prompt = {promptId:step.promptId,input:step.input};
       this.active(owner,prompt);
-      if (step.envelope !== null) {
-        stage = "process-envelope";
-        if (ideasOnly) {
-          const result = this.evolve.process(owner,step.promptId,receipt => ideasResultPrompt(receipt,binding));
-          this.logger.info("[evolve] agent result confirmed",{runId,promptId:step.promptId,...result});
-          if (result.completed) this.forget(runId);
-        } else await this.process(owner,step,run.kind,binding);
-        return;
-      }
-      if (!this.ensured.has(runId)) {
+      if (step.envelope !== null || step.result !== null) throw new RunConflictError("Native workflow cannot consume assistant envelopes");
+      // Entered native Export remains observation-only on restart, even if its native session is now missing.
+      if (!this.ensured.has(runId) && step.state === "prepared") {
         stage = "ensure-session";
         if ((await this.call(owner,prompt,"ensure session",() => this.transport().ensureSession(owner,binding))).ok) this.ensured.add(runId);
         return;
@@ -300,12 +349,29 @@ export class RunWorker {
       const observed = await this.call(owner,prompt,"observe",() => this.transport().observe(owner,binding,prompts));
       if (!observed.ok) return;
       const observation = observed.value;
-      this.bindings.assertActive(owner,prompt,observation.state);
-      if (observation.state === "completed") {
-        stage = "parse-envelope";
-        const envelope = parseEnvelope(observation.output);
-        stage = "complete-step";
-        this.steps.completeStep(owner,prompt.promptId,envelope);
+      if (binding.workflowAgent !== undefined) {
+        if (observation.state === "workflow-settled") {
+          stage = "settle-native-workflow";
+          const state = this.workflowToolBroker.settle(owner,binding.sessionId,binding.serviceUrl,prompt.promptId,{
+            outcome:observation.outcome,publicationReady:observation.publicationReady,occurrences:observation.occurrences,
+          });
+          if (state !== "uncertain") {
+            this.logger.info("[native workflow tools] settlement committed",{runId,promptId:prompt.promptId,kind:run.kind,state});
+            this.forget(runId);
+          }
+        }
+        return;
+      }
+      if (binding.exportAgent !== undefined) {
+        if (observation.state === "export-settled") {
+          stage = "settle-native-export";
+          const state = this.exportTools.settle(owner,binding.sessionId,binding.serviceUrl,prompt.promptId,observation.outcome,observation.occurrences);
+          if (state !== "uncertain") {
+            this.logger.info("[export tools] native Export settlement committed",{runId,promptId:prompt.promptId,state});
+            this.forget(runId);
+          }
+        }
+        return;
       }
     } catch (error) {
       if (this.paused) return;
@@ -317,8 +383,7 @@ export class RunWorker {
         return; // A newer worker owns an active run. This worker never reclaims it on a later poll.
       }
       if (!claim) throw error;
-      const category = error instanceof ProtocolValidationError ? "protocol-validation"
-        : error instanceof AgentBindingError ? "binding"
+      const category = error instanceof AgentBindingError ? "binding"
         : error instanceof RunConflictError ? "run-conflict" : "unexpected";
       this.logger.error("[worker] local processing failed",{runId,generation:claim.generation,stage,category});
       try { this.active(claim); this.operations.fail(claim); this.forget(runId); }
@@ -360,34 +425,6 @@ export class RunWorker {
     }
     this.logger.verbose("[worker] screening complete",{runId:claim.runId,generation:claim.generation});
   }
-  private async process(claim: Claim, step: RunStep, kind: RunKind, binding: AgentBinding): Promise<void> {
-    this.active(claim);
-    if (kind === "search") {
-      if (step.envelope?.kind === "search-reply") {
-        this.state.finish(claim,step.promptId);
-        this.logger.info("[worker] run completed", { runId: claim.runId, kind });
-        this.forget(claim.runId); return;
-      }
-      if (step.envelope?.kind !== "request") throw new RunConflictError("A strict search request or reply is required");
-      this.searchCapabilities.dispatch(claim,step.promptId);
-      if (step.result === null) return;
-      this.steps.advanceSearch(claim,step.promptId,() => this.dependencies.promptId?.() ?? `msg_${this.dependencies.id()}`);
-      return;
-    }
-    if (step.envelope?.kind === "complete" || step.envelope?.kind === "report" || step.envelope?.kind === "review-complete") {
-      this.state.finish(claim,step.promptId);
-      if (this.runs.get(claim.runId)?.status === "failed") this.logger.error("[worker] run completion requirements unmet",{runId:claim.runId,kind});
-      else this.logger.info("[worker] run completed", { runId: claim.runId, kind });
-      this.forget(claim.runId); return;
-    }
-    if (step.envelope?.kind !== "request") throw new RunConflictError("Completed step has no canonical envelope");
-    const result = this.capabilities.dispatch(claim,step.promptId,step.envelope.request);
-    if (step.result === null) return;
-    const paths = result.type === "thought" && result.thought !== null
-      ? await this.mediaPaths(claim,kind,binding,[result.thought]) : [];
-    this.active(claim);
-    this.steps.advance(claim,step.promptId,result,{promptId:this.dependencies.promptId?.() ?? this.dependencies.id(),input:capabilityResultPrompt(step.envelope.request,result,kind,binding,paths,this.state.purpose(claim.runId))});
-  }
   private async mediaPaths(claim: Claim, kind: RunKind, binding: AgentBinding, thoughts: readonly Thought[]): Promise<readonly MediaPath[]> {
     if (kind !== "weave" && kind !== "evolve") return [];
     const paths: MediaPath[] = [];
@@ -402,7 +439,7 @@ export class RunWorker {
       try {
         const path = await resolve(thought.mediaSource.id);
         this.active(claim);
-        if (typeof path !== "string" || !isAbsolute(path) || path.includes("\0") || path.startsWith("/proc/self/fd/")) {
+        if (!safeSharedOriginalPath(path)) {
           throw new RunConflictError("Retained original path is unavailable");
         }
         paths.push({thoughtId:thought.id,path});
@@ -464,14 +501,19 @@ export class RunWorker {
     try {
       const journal = this.bindings.cancellationJournal(run.id,{promptId:step.promptId,input:step.input});
       stage = "native";
-      const result = await this.transport().cancel(run.id,binding,{promptId:step.promptId,input:step.input});
+      const native = this.transport(), prompt = {promptId:step.promptId,input:step.input};
+      const result = binding.workflowAgent !== undefined ? await native.cancelWorkflow?.(run.id,binding,prompt) ?? "pending"
+        : binding.exportAgent !== undefined ? await native.cancelExport?.(run.id,binding,prompt) ?? "pending"
+          : await native.cancel(run.id,binding,prompt);
       this.localFence(run.id);
-      if (result === "settled") {
+      if (result !== "pending") {
         stage = "settlement";
-        this.state.settleOrdinaryCancellation(journal,binding);
+        this.state.settleOrdinaryCancellation(journal,binding,
+          result !== "settled" && result.state === "export-settled" ? result.occurrences : undefined,
+          result !== "settled" && result.state === "workflow-settled" ? result.occurrences : undefined);
         this.cancellationRetries.delete(run.id);
       } else this.deferCancellation(run,now,"native-pending");
-      this.logger.verbose("[worker] cancellation outcome",{runId:run.id,promptId:step.promptId,state:result});
+      this.logger.verbose("[worker] cancellation outcome",{runId:run.id,promptId:step.promptId,state:result === "pending" ? "pending" : "settled"});
     } catch (error) {
       if (this.paused) return;
       const category = error instanceof AgentBindingError ? "binding-conflict" : error instanceof RunFenceError ? "authority-fenced"
@@ -527,9 +569,11 @@ export class RunWorker {
   /** Gate synchronously, then join the captured execution AND cleanup tail; never await a newly-created lane or self. */
   stopLocalTracking<T>(runId:string,commit:()=>T):Promise<T> {
     const preceding=this.localStops.get(runId), flight=this.flights.get(runId);
+    const mediaReads = [...(this.nativeMediaReads.get(runId) ?? [])];
     const operation=Promise.resolve().then(async () => {
       if (preceding) await preceding.catch(() => {});
       if (flight) await flight.cleanupTail.catch(() => {});
+      if (mediaReads.length) await Promise.allSettled(mediaReads);
       if (this.paused) throw new WorkerPaused();
       this.dependencies.executionOwner?.assertHeld();
       const result=commit();
@@ -576,7 +620,9 @@ export class RunWorker {
   /** Join actual execution and serialized cleanup tails after admission is paused, including direct non-supervisor ticks. */
   async drain(): Promise<readonly PromiseSettledResult<void>[]> {
     if (!this.paused) throw new RunConflictError("Worker drain requires pause");
-    return Promise.allSettled([...this.flights.values()].map(flight => flight.cleanupTail));
+    const pathReads = [...this.nativeMediaReads.values()].flatMap(reads => [...reads]);
+    return Promise.allSettled([...this.flights.values()].map(flight => flight.cleanupTail)
+      .concat(pathReads.map(read => read.then(() => {},() => {})))); // Callback owns and reports path refusal.
   }
   /** Local shutdown only: never a user Stop. */
   pause(): void {

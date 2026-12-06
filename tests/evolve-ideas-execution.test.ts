@@ -6,45 +6,41 @@ import { captureBackup } from "../src/backup/capture";
 import { restoreBackup } from "../src/backup/restore-staging";
 import { startDaemon, type RunningDaemon } from "../src/daemon/runtime";
 import { createLogger } from "../src/logging";
-import { ScriptedClient } from "./agentic-search-capability-fixture";
+import { EvolveNativeClient, type NativeIdeasReply } from "./fixtures/evolve-native-client";
 
-// Proposed selective protocol: user passages are exact; AI may supply a
-// synthesis or select a finalized reply passage. parentSelection indexes an
-// earlier user selection in this result; otherwise use the turn parent.
-type Selection = { speaker: "user" | "ai"; text: string; parentSelection?: number; source?: "passage" | "synthesis"; sourceTurnId?: string };
-type Reply = { reply: string; selections: Selection[]; hold?: boolean } | { request: { capability: string; arguments: object } };
 type Turn = { id: string; parentId: string; text: string; status: string; reply: string | null; saves: Save[] };
 type Save = { thoughtId: string; speaker: "user" | "ai"; selectedBy: "user" | "ai"; text: string; parentId: string };
 type Workspace = { session: { id: string; continuationThoughtId: string }; turns: Turn[] };
 type Admission = { receipt: { turnId: string }; turn: Turn; run: { id: string } };
 const credentials = { user: "owned-user-012345678901234567890123456789", ai: "owned-agent-01234567890123456789012345678" };
+const callbackToken = "owned-ideas-callback-01234567890123456789";
 const logger = createLogger("error", () => {});
 
 async function fixture(action: (f: {
-  path: string; dir: string; client: ScriptedClient; replies: Reply[];
+  path: string; dir: string; client: EvolveNativeClient; replies: NativeIdeasReply[];
   request: (route: string, options?: { method?: string; body?: object; key?: string }) => Promise<Response>;
   pulseUntil: (predicate: () => Promise<boolean>) => Promise<void>;
   restart: (path?: string, mediaDir?: string) => Promise<void>;
 }) => Promise<void>) {
   const dir = await mkdtemp(join("/tmp/opencode", "evolve-selective-"));
   const path = join(dir, "owned.sqlite");
-  const replies: Reply[] = [];
-  const client = new ScriptedClient((_index, text) => {
-    const input = JSON.parse(text) as { kind?: string; context?: { job?: { kind?: string } } };
-    if (input.context?.job?.kind === "weave") return { version: 1, kind: "complete", reply: "No additional findings." };
-    const result = replies.shift();
-    if (!result) throw new Error("Unexpected selective execution");
-    if ("request" in result) return { version: 1, kind: "request", request: result.request };
-    if (result.hold) client.holdOutput = true;
-    return { version: 1, kind: "ideas-reply", reply: result.reply, selections: result.selections };
-  });
   let poll = () => {};
   let daemon: RunningDaemon | undefined;
+  let clock = Date.parse("2031-01-01T12:00:00.000Z");
+  const client = new EvolveNativeClient((endpoint,body) => {
+    if (!daemon) throw new Error("Owned callback daemon not running");
+    return fetch(new URL(`/internal/opencode/v1${endpoint}`,daemon.url), {
+      method:"POST",headers:{authorization:`Bearer ${callbackToken}`,"content-type":"application/json"},
+      body:JSON.stringify(body),signal:AbortSignal.timeout(4000),
+    });
+  });
   const start = (dbPath: string, mediaDir?: string) => startDaemon({
     dbPath, mediaDir, port: 0, credentials,
     agent: { service: { url: "http://127.0.0.1:44991" }, directory: dir,
-      model: { providerID: "fixture", id: "model" }, effort: { quick: null, standard: null, thorough: null } },
+      model: { providerID: "fixture", id: "model" }, effort: { quick: null, standard: null, thorough: null },
+      exportTools:{callbackToken,directory:join(dir,"guarded"),model:{providerID:"fixture-native",id:"model"}} },
   }, () => {}, {
+    now:() => new Date(clock).toISOString(),
     startTimer: callback => { poll = callback; return () => {}; },
     resolveAgentService: async () => ({ url: "http://127.0.0.1:44991" }),
     createPublicClient: () => client, logSink: () => {},
@@ -62,12 +58,18 @@ async function fixture(action: (f: {
       body: options.body ? JSON.stringify(options.body) : undefined });
   };
   const pulseUntil = async (predicate: () => Promise<boolean>) => {
-    for (let i = 0; i < 300; i++) { poll(); if (await predicate()) return; await Bun.sleep(10); }
-    throw new Error(`selective work did not settle; script errors: ${client.scriptErrors.map(String).join(", ")}`);
+    for (let i = 0; i < 300; i++) {
+      const error = client.scriptErrors[0];
+      if (error !== undefined) throw error;
+      clock += 1000; poll();
+      if (await predicate()) return;
+      await Bun.sleep(10);
+    }
+    throw new Error("Owned selective work did not settle");
   };
   try {
     await restart();
-    await action({ path, dir, client, replies, request, pulseUntil, restart });
+    await action({ path, dir, client, replies:client.replies, request, pulseUntil, restart });
   } finally {
     client.holdOutput = false;
     try { await daemon?.stop(); } finally { await rm(dir, { recursive: true, force: true }); }
@@ -78,14 +80,17 @@ async function json<T>(response: Response, status: number): Promise<T> {
   expect(response.status).toBe(status);
   return await response.json() as T;
 }
-async function setup(f: Parameters<Parameters<typeof fixture>[0]>[0]) {
-  const anchor = await json<{ id: string }>(await f.request("/thoughts", { method: "POST", body: { text: "Owned anchor", title: "Anchor" } }), 201);
-  // Drain ordinary creation work before observing the selective turn.
+type Fixture = Parameters<Parameters<typeof fixture>[0]>[0];
+async function drain(f: Fixture) {
   await f.pulseUntil(async () => {
     const db = new Database(f.path, { readonly: true });
-    try { return (db.query("SELECT count(*) AS n FROM runs WHERE status NOT IN ('completed','failed','interrupted')").get() as { n: number }).n === 0; }
+    try { return db.query("SELECT 1 FROM runs WHERE status NOT IN ('completed','failed','interrupted') OR cancellation_state='pending' LIMIT 1").get() === null; }
     finally { db.close(); }
   });
+}
+async function setup(f: Fixture) {
+  const anchor = await json<{ id: string }>(await f.request("/thoughts", { method: "POST", body: { text: "Owned anchor", title: "Anchor" } }), 201);
+  await drain(f);
   const created = await json<{ session: { id: string } }>(await f.request("/evolve-sessions", { method: "POST", body: { anchorThoughtId: anchor.id } }), 201);
   return { anchor: anchor.id, base: `/evolve-sessions/${created.session.id}` };
 }
@@ -112,6 +117,32 @@ function thoughts(path: string) {
   finally { db.close(); }
 }
 
+function nativeJournal(path: string, runId: string) {
+  using db = new Database(path,{readonly:true});
+  return {
+    run:db.query<{status:string;cleanup:string},[string]>("SELECT status,cancellation_state AS cleanup FROM runs WHERE id=?").get(runId),
+    steps:db.query(`SELECT state,native_state AS native,envelope_json AS envelope,result_json AS result
+      FROM run_steps WHERE run_id=? ORDER BY position`).all(runId),
+    receipts:db.query(`SELECT tool,disposition,publication_json IS NOT NULL AS staged
+      FROM native_workflow_tool_receipts WHERE run_id=? ORDER BY ordinal`).all(runId),
+  };
+}
+
+async function waitForStoppedCleanup(f: Fixture, runId: string) {
+  await f.pulseUntil(async () => nativeJournal(f.path,runId).run?.cleanup === "settled");
+  expect(nativeJournal(f.path,runId)).toMatchObject({
+    run:{status:"interrupted",cleanup:"settled"},
+    steps:[{state:"completed",native:"completed",envelope:null,result:null}],
+  });
+}
+
+async function expectRefusedReply(f: Fixture, runId: string) {
+  await f.pulseUntil(async () => nativeJournal(f.path,runId).run?.status === "failed");
+  expect(nativeJournal(f.path,runId).receipts).toEqual([
+    {tool:"thoughtloom_submit_ideas_reply",disposition:"refused-no-effect",staged:0},
+  ]);
+}
+
 test("configured selective send executes once and a zero-save reply survives restart without becoming knowledge", async () => fixture(async f => {
   const { anchor, base } = await setup(f);
   const before = thoughts(f.path);
@@ -119,6 +150,11 @@ test("configured selective send executes once and a zero-save reply survives res
   const { admission, body } = await send(f, base, "zero", anchor, "Please clarify the dialogueonlymarker.");
   const { turn, workspace } = await completed(f, base, admission.turn.id);
   expect(turn).toMatchObject({ text: body.text, reply: "Which direction should we explore?", saves: [] });
+  expect(nativeJournal(f.path,admission.run.id)).toEqual({
+    run:{status:"completed",cleanup:"none"},
+    steps:[{state:"completed",native:"completed",envelope:null,result:null}],
+    receipts:[{tool:"thoughtloom_submit_ideas_reply",disposition:"accepted",staged:1}],
+  });
   expect(workspace.session.continuationThoughtId).toBe(anchor);
   expect(thoughts(f.path)).toEqual(before);
   const search = await json<{ results: unknown[] }>(await f.request("/search?q=dialogueonlymarker"), 200);
@@ -349,10 +385,9 @@ test("prior passage selection cannot read from another session or from rejection
   f.replies.push({ reply: "Noted.", selections: [] });
   const foreign = await send(f, otherBase, "foreign", anchor, passage);
   await completed(f, otherBase, foreign.admission.turn.id);
-  f.replies.push({ reply: "I saved it.", selections: [{ speaker: "user", text: passage, sourceTurnId: foreign.admission.turn.id }] });
+  f.replies.push({ reply: "I saved it.", selections: [{ speaker: "user", text: passage, sourceTurnId: foreign.admission.turn.id }],refusal:"operation_conflict" });
   const forged = await send(f, base, "cross-session", anchor, "Remember a passage.");
-  await f.pulseUntil(async () => ["completed", "failed", "interrupted"].includes(
-    (await json<{ status: string }>(await f.request(`/runs/${forged.admission.run.id}`), 200)).status));
+  await expectRefusedReply(f,forged.admission.run.id);
   expect(thoughts(f.path).some(t => t.text === passage)).toBe(false);
 
   const ineligible = "This earlier passage depends on a rejected idea.";
@@ -363,10 +398,9 @@ test("prior passage selection cannot read from another session or from rejection
   const saved = previous.turn.saves[0];
   if (!saved) throw new Error("missing prior save");
   expect((await f.request(`/thoughts/${saved.thoughtId}/reject`, { method: "POST" })).status).toBe(204);
-  f.replies.push({ reply: "I saved it.", selections: [{ speaker: "user", text: ineligible, sourceTurnId: prior.admission.turn.id }] });
+  f.replies.push({ reply: "I saved it.", selections: [{ speaker: "user", text: ineligible, sourceTurnId: prior.admission.turn.id }],refusal:"operation_conflict" });
   const unsafe = await send(f, base, "rejected-prior", anchor, "Remember the earlier passage.");
-  await f.pulseUntil(async () => ["completed", "failed", "interrupted"].includes(
-    (await json<{ status: string }>(await f.request(`/runs/${unsafe.admission.run.id}`), 200)).status));
+  await expectRefusedReply(f,unsafe.admission.run.id);
   expect(thoughts(f.path).some(t => t.text === ineligible)).toBe(false);
 }));
 
@@ -404,6 +438,7 @@ test("a real completed transcript and its confirmed receipt survive backup and r
   f.replies.push({ reply: passage, selections: [{ speaker: "ai", text: passage }] });
   const { admission, body } = await send(f, base, "backup", anchor, "Explore this.");
   const { workspace } = await completed(f, base, admission.turn.id);
+  await drain(f);
   const output = join(f.dir, "backup-output"); await mkdir(output, { mode: 0o700 });
   const snapshot = await captureBackup({ databasePath: f.path, mediaDirectory: `${f.path}.media`, outputDirectory: output, logger });
   const restored = await restoreBackup({ snapshotDirectory: snapshot.snapshotDirectory, targetDirectory: join(f.dir, "restore"), restoredAt: "2032-01-01T00:00:00.000Z", logger });
@@ -419,15 +454,12 @@ test("a model cannot attribute invented or cross-speaker text to the user", asyn
   const { anchor, base } = await setup(f);
   const before = thoughts(f.path);
   const reply = "The model invented this assertion.";
-  f.replies.push({ reply, selections: [{ speaker: "user", text: reply }, { speaker: "user", text: "A fabricated user passage." }] });
+  f.replies.push({ reply, selections: [{ speaker: "user", text: reply }, { speaker: "user", text: "A fabricated user passage." }],refusal:"invalid_selection" });
   const { admission } = await send(f, base, "spoof", anchor, "What do you think?");
-  await f.pulseUntil(async () => {
-    const result = await json<{ status: string }>(await f.request(`/runs/${admission.run.id}`), 200);
-    return ["completed", "failed", "interrupted"].includes(result.status);
-  });
+  await expectRefusedReply(f,admission.run.id);
   expect(thoughts(f.path)).toEqual(before);
   const workspace = await json<Workspace>(await f.request(base), 200);
-  expect(workspace.turns.find(t => t.id === admission.turn.id)?.saves ?? []).toEqual([]);
+  expect(workspace.turns.find(t => t.id === admission.turn.id)).toMatchObject({reply:null,saves:[]});
 }));
 
 test("rejection excludes dependent dialogue from subsequent native context", async () => fixture(async f => {
@@ -460,14 +492,14 @@ test("Stop fences a held final reply and late output cannot publish a thought", 
   f.replies.push({ reply: "Late fenced idea.", selections: [{ speaker: "ai", text: "Late fenced idea." }] });
   f.client.holdOutput = true;
   const { admission } = await send(f, base, "stop", receipt.thoughtId, "Explore but stop.");
-  await f.pulseUntil(async () => f.client.prompts.some(p => f.client.sessions.get(p.sessionID)?.metadata.runId === admission.run.id));
+  await f.pulseUntil(async () => f.client.hasHeldOutput(admission.run.id));
+  const pending = await json<Workspace>(await f.request(base),200);
+  expect(pending.turns.find(t => t.id === admission.turn.id)).toMatchObject({reply:null,saves:[]});
   const stopped = await f.request(`/runs/${admission.run.id}/stop`, { method: "POST", body: {} });
   expect([200, 204]).toContain(stopped.status);
+  await f.pulseUntil(async () => [...f.client.interrupts].some(id => f.client.sessions.get(id)?.metadata.runId === admission.run.id));
   f.client.holdOutput = false;
-  await f.pulseUntil(async () => {
-    const run = await json<{ status: string }>(await f.request(`/runs/${admission.run.id}`), 200);
-    return ["interrupted", "failed"].includes(run.status);
-  });
+  await waitForStoppedCleanup(f,admission.run.id);
   expect(thoughts(f.path)).toEqual(before);
   const workspace = await json<Workspace>(await f.request(base), 200);
   const turn = workspace.turns.find(t => t.id === admission.turn.id);
@@ -487,13 +519,10 @@ test("rejection while native output is held fences publication that depends on t
   f.replies.push({ reply: "Forbidden late publication.", selections: [{ speaker: "ai", text: "Forbidden late publication." }] });
   f.client.holdOutput = true;
   const pending = await send(f, base, "held", dependency.thoughtId, "Build on that.");
-  await f.pulseUntil(async () => f.client.prompts.some(p => f.client.sessions.get(p.sessionID)?.metadata.runId === pending.admission.run.id));
+  await f.pulseUntil(async () => f.client.hasHeldOutput(pending.admission.run.id));
   expect((await f.request(`/thoughts/${dependency.thoughtId}/reject`, { method: "POST" })).status).toBe(204);
   f.client.holdOutput = false;
-  await f.pulseUntil(async () => {
-    const run = await json<{ status: string }>(await f.request(`/runs/${pending.admission.run.id}`), 200);
-    return ["interrupted", "failed"].includes(run.status);
-  });
+  await waitForStoppedCleanup(f,pending.admission.run.id);
   expect(thoughts(f.path).some(t => t.text === "Forbidden late publication.")).toBe(false);
   const workspace = await json<Workspace>(await f.request(base), 200);
   expect(workspace.turns.find(t => t.id === pending.admission.turn.id)?.status).not.toBe("completed");
@@ -502,26 +531,25 @@ test("rejection while native output is held fences publication that depends on t
 test("a save confirmed during a running turn survives Stop while its later reply remains interrupted", async () => fixture(async f => {
   const { anchor, base } = await setup(f);
   const passage = "A confirmed user insight before stopping.";
-  f.replies.push(
-    { request: { capability: "saveIdea", arguments: { speaker: "user", text: passage, parentId: anchor } } },
-    { reply: "An unconfirmed late reply.", selections: [], hold: true },
-  );
+  f.replies.push({earlySave:{speaker:"user",text:passage,parentId:anchor},reply:"An unconfirmed late reply.",selections:[]});
+  f.client.holdOutput = true;
   const pending = await send(f, base, "partial-save", anchor, passage);
   let receipt: Save | undefined;
   await f.pulseUntil(async () => {
     const workspace = await json<Workspace>(await f.request(base), 200);
     receipt = workspace.turns.find(t => t.id === pending.admission.turn.id)?.saves[0];
-    return !!receipt && f.client.holdOutput;
+    return !!receipt && f.client.hasHeldOutput(pending.admission.run.id);
   });
   if (!receipt) throw new Error("save was not confirmed before Stop");
   expect(receipt).toMatchObject({ speaker: "user", selectedBy: "ai", text: passage, parentId: anchor });
+  expect(nativeJournal(f.path,pending.admission.run.id).receipts).toEqual([
+    {tool:"thoughtloom_save_idea",disposition:"accepted",staged:0},
+    {tool:"thoughtloom_submit_ideas_reply",disposition:"accepted",staged:1},
+  ]);
   const stopped = await f.request(`/runs/${pending.admission.run.id}/stop`, { method: "POST", body: {} });
   expect([200, 204]).toContain(stopped.status);
   f.client.holdOutput = false;
-  await f.pulseUntil(async () => {
-    const run = await json<{ status: string }>(await f.request(`/runs/${pending.admission.run.id}`), 200);
-    return ["interrupted", "failed"].includes(run.status);
-  });
+  await waitForStoppedCleanup(f,pending.admission.run.id);
   const workspace = await json<Workspace>(await f.request(base), 200);
   const turn = workspace.turns.find(t => t.id === pending.admission.turn.id);
   expect(turn?.status).not.toBe("completed");
