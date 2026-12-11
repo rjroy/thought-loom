@@ -1,6 +1,6 @@
-import type { InitialSearchJob } from "../domain/search-run-context";
-import { protocolJson } from "../domain/run-protocol";
-import type { SearchCapabilityRequest } from "../domain/search-capability";
+import type { InitialSearchJob } from "../../src/domain/search-run-context";
+import { protocolJson } from "../../src/domain/run-protocol";
+import type { SearchCapabilityRequest } from "../../src/domain/search-capability";
 
 const string = {type:"string",minLength:1,pattern:"\\S"};
 const ids = {type:"array",items:string,uniqueItems:true};

@@ -12,7 +12,8 @@ import { parseSearchCleanupManifest } from "../src/storage/search-cleanup-manife
 import { SqliteSearchCleanup } from "../src/storage/search-cleanup";
 import { createHash } from "node:crypto";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
-import { ScriptedClient, candidateFromSuccessor, config, discovery, find, knowledge, logger, now, request, setup } from "./agentic-search-capability-fixture";
+import { knowledge, logger, now, setup } from "./agentic-search-capability-fixture";
+import { NativeSearchClient, nativeDiscovery, nativeReply, nativeSearchConfig, nativeSearchService, seedLegacySearchAdmission } from "./agentic-search-native-client";
 import { localStopLane } from "./fixtures/background-local-stop";
 
 async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
@@ -20,17 +21,18 @@ async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
   try { return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out`)), 4000); })]); }
   finally { if (timer) clearTimeout(timer); }
 }
-async function fixture(script: (index: number, input: string) => object,
-  action: (db: Database, store: SqliteStore, worker: ConfiguredRunWorker, client: ScriptedClient, id: () => string, lease: ExecutionOwnerLease) => Promise<void>): Promise<void> {
+async function fixture(script: ConstructorParameters<typeof NativeSearchClient>[0],
+  action: (db: Database, store: SqliteStore, worker: ConfiguredRunWorker, client: NativeSearchClient, id: () => string, lease: ExecutionOwnerLease) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join("/tmp/opencode", "owned-cleanup-runtime-")), path = join(dir, "owned.sqlite");
   const lease = await ExecutionOwnerLease.acquire(path,logger), db = new Database(path);
   let worker: ConfiguredRunWorker | undefined;
   try {
     migrate(db,logger); lease.register(db); lease.assertRegistered(db);
     let seq = 0; const id = () => `fixture${String(++seq).padStart(24,"0")}`;
-    const store = new SqliteStore(db), client = new ScriptedClient(script);
-    worker = new ConfiguredRunWorker({ db, config, id, now, logger, executionOwner: lease,
-      resolve: async () => ({ url: "http://127.0.0.1:44991" }), client: () => client });
+    const store = new SqliteStore(db), client = new NativeSearchClient(script);
+    worker = new ConfiguredRunWorker({ db, config:nativeSearchConfig, id, now, logger, executionOwner: lease,
+      resolve: async () => ({ url:nativeSearchService }), client: () => client });
+    client.connect(worker);
     await action(db,store,worker,client,id,lease);
   } finally {
     if (worker) { worker.pause(); await bounded(worker.drain(),"owned worker drain"); }
@@ -53,7 +55,7 @@ async function poll(worker: ConfiguredRunWorker, runId: string, done: () => bool
 }
 
 test("direct Search local-stop authority joins the registered cleanup tail before its synchronous commit", async () => {
-  await fixture(() => ({version:1,kind:"search-reply",reply:"PRIVATE late output",disposition:"done",sourceThoughtIds:[]}),
+  await fixture(nativeReply("PRIVATE late output"),
     async (db,store,worker,client,id) => {
       const {runId}=setup(db,store,id);
       await poll(worker,runId,() => client.prompts.length === 1);
@@ -88,14 +90,16 @@ test("direct Search local-stop authority joins the registered cleanup tail befor
 });
 
 test("Stop records cleanup, retains content, and empty native history cannot settle an uncertain admitted prompt", async () => {
-  await fixture(() => ({ version: 1, kind: "search-reply", reply: "PRIVATE-NATIVE-OUTPUT", disposition: "done", sourceThoughtIds: [] }), async (db,store,worker,client,id,lease) => {
+  await fixture(nativeReply("PRIVATE-NATIVE-OUTPUT"), async (db,store,worker,client,id,lease) => {
     const { runId,session,sessions } = setup(db,store,id), before = knowledge(db);
     client.dropNextAck = true;
     await poll(worker,runId,() => client.prompts.length === 1);
     expect(client.prompts).toHaveLength(1);
     const prompt = client.prompts[0]; if (!prompt) throw new Error("missing owned native prompt");
     expect(db.query("SELECT submit_owner FROM run_steps WHERE run_id=?").get(runId)).toEqual({ submit_owner: lease.id });
-    expect(client.sessions.get(prompt.sessionID)?.permissions).toEqual([{ action:"*",resource:"*",effect:"deny" }]);
+    const permissions = client.sessions.get(prompt.sessionID)?.permissions;
+    expect(permissions?.[0]).toEqual({action:"*",resource:"*",effect:"deny"});
+    expect(permissions?.slice(1).every(rule => rule.action.startsWith("thoughtloom_") && rule.effect === "allow")).toBe(true);
     const messages = db.query("SELECT rowid,* FROM search_messages WHERE run_id=?").all(runId);
     client.historyMode = "empty";
     expect(await client.inbox()).toEqual([]); expect(await client.active()).toEqual({});
@@ -133,7 +137,7 @@ test("Stop records cleanup, retains content, and empty native history cannot set
 });
 
 test("native binding drift remains an ownership conflict and never interrupts foreign work", async () => {
-  await fixture(() => ({ version:1,kind:"search-reply",reply:"FOREIGN-SECRET",disposition:"done",sourceThoughtIds:[] }), async (db,store,worker,client,id) => {
+  await fixture(nativeReply("FOREIGN-SECRET"), async (db,store,worker,client,id) => {
     const { runId } = setup(db,store,id), before = knowledge(db);
     client.holdOutput = true;
     await poll(worker,runId,() => client.prompts.length === 1);
@@ -153,26 +157,17 @@ test("native binding drift remains an ownership conflict and never interrupts fo
 });
 
 for (const fence of ["stop","rejection"] as const) test(`${fence} joins held native admission before cleanup without erasing confirmed discoveries`, async () => {
-  let candidate = "";
-  await fixture((index,input) => {
-    if (index === 0) return find();
-    if (index === 1) { candidate = candidateFromSuccessor(input); return request("readThought",{ id:candidate }); }
-    if (index === 2) return discovery(candidate);
-    if (index === 3) return { version:1,kind:"search-reply",reply:"LATE-PRIVATE-OUTPUT",disposition:"done",sourceThoughtIds:[] };
-    throw new Error("unexpected extra prompt");
-  }, async (db,store,worker,client,id,lease) => {
+  const reached = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
+  await fixture(nativeDiscovery("LATE-PRIVATE-OUTPUT",async () => { reached.resolve(); await gate.promise; }), async (db,store,worker,client,id,lease) => {
     const { runId,session } = setup(db,store,id,{ at:"2030-01-01T12:00:00Z",timeZone:"UTC" },["target"]);
-    let enter = () => {}, release = () => {};
-    const reached = new Promise<void>(resolve => { enter = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
-    client.beforePrompt = async () => { if (client.prompts.length === 3) { enter(); await gate; } };
     let flight: Promise<void> | undefined;
     try {
       for (let i = 0; i < 96; i++) {
         const tick = worker.tick(runId);
-        const held = await bounded(Promise.race([reached.then(() => true),tick.then(() => false)]),"held prompt entry");
+        const held = await bounded(Promise.race([reached.promise.then(() => true),tick.then(() => false)]),"held native model turn");
         if (held) { flight = tick; break; }
       }
-      expect(flight).toBeDefined(); expect(client.prompts).toHaveLength(3);
+      expect(flight).toBeDefined(); expect(client.prompts).toHaveLength(1);
       const discoveries = db.query("SELECT rowid,* FROM search_discoveries WHERE session_id=?").all(session.id);
       expect(discoveries).toHaveLength(1);
       const messages = db.query("SELECT rowid,* FROM search_messages WHERE run_id=?").all(runId);
@@ -182,8 +177,8 @@ for (const fence of ["stop","rejection"] as const) test(`${fence} joins held nat
       expect(fenced).toEqual(expect.objectContaining({ status:"interrupted",cancellation_state:"pending" }));
       expect(db.query("SELECT open_slot FROM search_turns WHERE run_id=?").get(runId)).toEqual({ open_slot:0 });
       const afterFence = knowledge(db), pendingPolls = [worker.tick(runId),worker.tick(runId)];
-      expect(client.prompts).toHaveLength(3);
-      client.historyMode = "empty"; release();
+      expect(client.prompts).toHaveLength(1);
+      client.historyMode = "empty"; gate.resolve();
       await bounded(Promise.all([...(flight ? [flight] : []),...pendingPolls]),"joined fenced flight");
       await poll(worker,runId,() => cleanup(db,runId) !== null);
       const row = cleanup(db,runId);
@@ -192,20 +187,23 @@ for (const fence of ["stop","rejection"] as const) test(`${fence} joins held nat
       const manifest = parseSearchCleanupManifest(row.prompt_manifest_json);
       expect(manifest.setupOwnerId).toBe(lease.id);
       expect(manifest.steps.map(step => step.promptId)).toEqual(client.prompts.map(prompt => prompt.id));
+      expect(manifest.version === 2 && manifest.receiptIdentities.map(item => item.tool)).toEqual([
+        "thoughtloom_find_thoughts","thoughtloom_read_thought","thoughtloom_add_discovery",
+      ]);
       expect(row.state).toBe("pending");
       for (let i = 0; i < 6; i++) await bounded(worker.tick(runId),"pending cleanup");
       expect(cleanup(db,runId)?.state).toBe("pending");
-      expect(client.prompts).toHaveLength(4);
+      expect(client.prompts).toHaveLength(1);
       expect(db.query("SELECT rowid,* FROM search_discoveries WHERE session_id=?").all(session.id)).toEqual(discoveries);
       expect(db.query("SELECT rowid,* FROM search_messages WHERE run_id=?").all(runId)).toEqual(messages);
       expect(knowledge(db)).toEqual(afterFence);
       expect(JSON.stringify(cleanup(db,runId))).not.toContain("LATE-PRIVATE-OUTPUT");
-    } finally { release(); if (flight) await bounded(flight,"held flight cleanup"); }
+    } finally { gate.resolve(); if (flight) await bounded(flight,"held flight cleanup"); }
   });
 });
 
 test("cleanup cancels the owned inbox and interrupts only owned active work, then requires terminal reobservation", async () => {
-  await fixture(() => ({ version:1,kind:"search-reply",reply:"PRIVATE-CANCEL-OUTPUT",disposition:"done",sourceThoughtIds:[] }), async (db,store,worker,client,id) => {
+  await fixture(() => {}, async (db,store,worker,client,id) => {
     const { runId } = setup(db,store,id), before = knowledge(db);
     await poll(worker,runId,() => client.prompts.length === 1);
     const prompt = client.prompts[0]; if (!prompt) throw new Error("missing owned prompt");
@@ -233,9 +231,9 @@ test("cleanup cancels the owned inbox and interrupts only owned active work, the
 });
 
 test("full paged native history needs every authorized terminal and an earlier admission cannot promote focus", async () => {
-  await fixture((index,input) => index === 0 ? find() : index === 1 ? request("readThought",{ id:candidateFromSuccessor(input) }) : { version:1,kind:"search-reply",reply:"DONE",disposition:"done",sourceThoughtIds:[] }, async (db,store,worker,client,id) => {
+  await fixture(nativeReply("unused"), async (db,store,worker,client,id,lease) => {
     const { runId } = setup(db,store,id), before = knowledge(db);
-    await poll(worker,runId,() => client.prompts.length === 2);
+    seedLegacySearchAdmission(db,runId,client,lease.id,lease.id,2);
     expect(client.prompts).toHaveLength(2);
     const second = client.prompts[1]; if (!second) throw new Error("missing second prompt");
     const full = client.messages.get(second.sessionID); if (!full || full.length !== 6) throw new Error("missing owned history");
@@ -243,6 +241,7 @@ test("full paged native history needs every authorized terminal and an earlier a
     let phase = 0, pages = 0;
     client.historyPage = async input => {
       pages++;
+      expect(input.exportTools).toBeUndefined();
       if (!input.cursor) return { data:full.slice(0,3),cursor:{ next:"owned-page-2" } };
       if (input.cursor !== "owned-page-2") throw new Error("unexpected cursor");
       return { data:phase === 0 ? [] : phase === 1 ? full.slice(3,4) : full.slice(3),cursor:{} };
@@ -263,7 +262,7 @@ test("full paged native history needs every authorized terminal and an earlier a
 });
 
 for (const fault of ["cursor-loop","foreign-page","foreign-inbox","model-drift","permissions-drift","endpoint-drift"] as const) test(`${fault} blocks cleanup without cancelling or interrupting foreign context`, async () => {
-  await fixture(() => ({ version:1,kind:"search-reply",reply:"PRIVATE-OUTPUT",disposition:"done",sourceThoughtIds:[] }), async (db,store,worker,client,id) => {
+  await fixture(nativeReply("PRIVATE-OUTPUT"), async (db,store,worker,client,id) => {
     const { runId } = setup(db,store,id), before = knowledge(db);
     await poll(worker,runId,() => client.prompts.length === 1);
     const prompt = client.prompts[0]; if (!prompt) throw new Error("missing prompt");
@@ -288,7 +287,7 @@ for (const fault of ["cursor-loop","foreign-page","foreign-inbox","model-drift",
 });
 
 test("direct worker drain retains its actual lease until a held cleanup read settles", async () => {
-  await fixture(() => ({ version:1,kind:"search-reply",reply:"DONE",disposition:"done",sourceThoughtIds:[] }), async (db,store,worker,client,id,lease) => {
+  await fixture(nativeReply("DONE"), async (db,store,worker,client,id,lease) => {
     const { runId } = setup(db,store,id);
     await poll(worker,runId,() => client.prompts.length === 1);
     stopService(db,id).stop("user",runId);
@@ -312,7 +311,7 @@ test("direct worker drain retains its actual lease until a held cleanup read set
 });
 
 test("a valid late ACK records metadata only against an already sealed trusted snapshot", async () => {
-  await fixture(() => ({ version:1,kind:"search-reply",reply:"PRIVATE-LATE-OUTPUT",disposition:"done",sourceThoughtIds:[] }), async (db,store,worker,client,id,lease) => {
+  await fixture(nativeReply("PRIVATE-LATE-OUTPUT"), async (db,store,worker,client,id,lease) => {
     const { runId } = setup(db,store,id), before = knowledge(db);
     let entered = () => {}, release = () => {};
     const reached = new Promise<void>(resolve => { entered = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
@@ -342,7 +341,7 @@ test("a valid late ACK records metadata only against an already sealed trusted s
 });
 
 test("qualified never-authorized setup settles locally without native cleanup operations", async () => {
-  await fixture(() => ({ version:1,kind:"search-reply",reply:"UNUSED",disposition:"done",sourceThoughtIds:[] }), async (db,store,worker,client,id,lease) => {
+  await fixture(nativeReply("UNUSED"), async (db,store,worker,client,id,lease) => {
     const { runId } = setup(db,store,id), before = knowledge(db);
     await poll(worker,runId,() => client.sessions.size === 1);
     expect(client.sessions.size).toBe(1); expect(client.prompts).toHaveLength(0);

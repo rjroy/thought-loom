@@ -22,7 +22,7 @@ bun --no-env-file test
 bun --no-env-file run typecheck
 ```
 
-Ordinary tests supply their own configuration and data rather than relying on your running daemon. They do not require a browser, model provider, or OpenCode service. Native acceptance is a separate explicit opt-in described below.
+Ordinary tests supply their own configuration and data rather than relying on your running daemon. They do not require a browser, model provider, or OpenCode service. For native-tool changes, start with the [OpenCode session tool checks](#opencode-session-tool-checks), not the historical native fixtures.
 
 ### Background work reads
 
@@ -266,6 +266,8 @@ bun --no-env-file test tests/backup-format.test.ts tests/backup-schema.test.ts t
 The format/schema suites use test-owned raw bytes/integers and migrated in-memory databases for canonical encoding and compiled inventory boundaries. The media migration suite additionally uses its independently frozen populated predecessor to check additive empty fence storage, immutability and preservation through repeat migration/reopen. Migration may preserve an unrelated custom table while backup inventory validation deliberately refuses it as unsupported. These commands describe the focused validation boundary, not a claim that this working-tree revision has passed. The encoder validates metadata shapes, not actual source/file membership or hashes; the separate entity guards do not create fences or implement a loader.
 
 Daemon source-copy allowlists must include `storage/restore-fences-schema.ts`, `storage/restore-fences.ts`, `storage/search-projections.ts`, `domain/export-history.ts`, `storage/export-lifecycle-sql.ts` and the actual backup runtime closure: scheduler/whole-attempt/capture/Git/workspace codecs now also import `backup/records.ts`, `backup/snapshot.ts` and `backup/decode.ts`. Include the fixed `capture-worker.ts` subprocess entry and its reader inputs for configured capture. The integration bootstrap includes these dependencies even when automatic backup is disabled; the standalone `restore-staging.ts` API is not a daemon runtime import. The separate browser foundation harness needs no backup inputs unless its own import closure changes. No private environment or ignored build output is a fixture.
+
+The shared-record integration copy also includes the Export tool runtime and backup dependencies: `domain/export-tools.ts`, `backup/export-tool-records.ts`, `daemon/export-tool-routes.ts`, `agent/export-tool-history.ts`, `storage/export-tools.ts` and `storage/export-tools-schema.ts`.
 
 The shared-record source copy also includes `domain/local-work-stop.ts` and
 `storage/local-work-stop.ts`, `storage/local-work-stop-schema.ts`,
@@ -815,7 +817,7 @@ This proves controlled shared-record continuity, not real provider behavior, cro
 | Supervisor | Eligible-run scans, overlapping-poll coalescing, independent progress, pause-before-drain shutdown and queued capture/title-clear jobs through unconfigured HTTP runtime. | `supervisor`, `supervisor-runtime` |
 | Logging | Level thresholds and configuration, independent daemon sinks, quiet Info polling versus Verbose diagnostics, visible capture events, privacy, warning/recovery episodes and unconditional readiness. | `logging`, `daemon` |
 | Configured daemon | Owned HTTP Weave/Evolve/status/Stop flow, unavailable service and role/credential boundaries; file-backed restart, cached-result recovery, held SDK shutdown and endpoint credential isolation. | `agent-runtime`, `runtime-recovery` |
-| Agentic export | Strict report envelopes, immutable request/effort, full-read citations and attribution, rejection/Stop fences, atomic artifact finalization and independent knowledge-write denial; runtime admission/download, read-only index snapshots, configured variants and bound restart. | `agentic-export`, `agent-runtime` |
+| Agentic export | Strict report envelopes, immutable request/effort, full-read citations and attribution, rejection/Stop fences, atomic artifact finalization and independent knowledge-write denial; runtime admission/download, read-only index snapshots, and legacy guarded variant mapping and bound restart. See also the [paired Export regression](#opencode-session-tool-checks). | `agentic-export`, `agent-runtime` |
 | Hono request API | Authentication, role restrictions, strict request bodies, response/status contracts, scoped relationship discovery, explicit rejection metadata for user inspection, and sanitized logging without a network listener. | `api` |
 | Web server boundary | Test-owned origin configuration, trusted Host and mutation Origin, server-side bearer transport, path restrictions, no-store requests, redirect denial, timeouts, and sanitized errors/logging. Owned redirect fixtures never contact the operator daemon. | `web-boundary` |
 | Web Capture command | Fixed-purpose payload forwarding, canonical receipts, known rejection versus uncertain admission, safe errors, optional title and immutable submitted snapshots. Browser interactions use the separate production runtime harness above. | `web-capture` |
@@ -886,7 +888,7 @@ Deterministic agent tests supply controlled model proposals and replies. They ch
 
 Run-kernel tests use a controlled `NativeDispatcher`, not the real OpenCode client. They establish domain/storage recovery and fencing, not native service compatibility. Claim generation is not an expiry-based lease or a model effort quota.
 
-Adapter tests also exercise the maintained public SDK against owned loopback HTTP fixtures. They do not discover the operator's service or read its registration credentials. Fake server identity versions test the absence of an exact-version gate, not compatibility with every future release. Native processes and real provider calls are not part of ordinary tests.
+Adapter tests also exercise the maintained public SDK against owned loopback HTTP fixtures. Injected discovery checks matching and mismatching pinned URLs and passes synthetic Basic headers through to the owned HTTP fixture; the configured worker test separately checks that mismatched resolution and retained endpoint or installation drift never construct a client. These tests do not discover the operator's service or read its registration credentials. Fake server identity versions test the absence of an exact-version gate, not compatibility with every future release. Native processes and real provider calls are not part of ordinary tests.
 
 The worker core has a manual polling seam for controlled tests. It reuses durable steps, bindings, capability results and canonical replies. A tick is an execution boundary, not a model effort quota. Local pause is distinct from user Stop: it fences callbacks without undoing saved work or initiating cancellation. `agent-runtime` exercises configured scheduling, Evolve/status/Stop HTTP routes, role restrictions and unavailable-service behavior through an owned daemon with injected service/client dependencies.
 
@@ -912,13 +914,43 @@ For role-based native tool permissions and history handling, run:
 bun --no-env-file test tests/opencode-adapter.test.ts tests/import-authority.test.ts tests/agent-runtime.test.ts tests/agentic-search-runtime.test.ts
 ```
 
-These controlled cases check Weaver/Evolve allow bindings, restricted-kind guards, saved deny policies, and SDK-shaped activity through the installed client and owned HTTP fixtures. A combined real-client, adapter, worker and migrated SQLite case checks one interpretation receipt and final reply despite auxiliary records. Tests separate final parent text from intermediate text, foreign user input, missing boundaries and restricted native-tool or standalone shell evidence. A queued compaction fixture checks observation, submission and cancellation remain pending without quarantine or mutation, then recover after drain. Ordinary cancellation still requires every dispatched step's terminal boundary. These fixtures do not execute shell, filesystem, MCP, delegation or provider work. The separate opt-in native fixture below does not currently force tool execution; do not treat its ordinary assistant replies as proof of that behavior.
+These controlled cases check Weaver/Evolve allow bindings, restricted-kind guards, saved deny policies, and SDK-shaped activity through the installed client and owned HTTP fixtures. A combined real-client, adapter, worker and migrated SQLite case checks one interpretation receipt and final reply despite auxiliary records. Tests separate final parent text from intermediate text, foreign user input, missing boundaries and restricted native-tool or standalone shell evidence. A queued compaction fixture checks observation, submission and cancellation remain pending without quarantine or mutation, then recover after drain. Ordinary cancellation still requires every dispatched step's terminal boundary. These fixtures do not execute shell, filesystem, MCP, delegation or provider work.
 
 Search tests exercise actual FTS5 and spellfix1 using test-owned records. Retained interrupted fallback replies remain searchable through their associated input without becoming completed developments. Efficiency checks observe graph-snapshot and vocabulary-rebuild boundaries rather than asserting machine-dependent timing. `search-contract` covers filter combinations and option counts, creation-date sorting, response metadata, modest query correction, and strict authenticated HTTP search. These checks do not establish browser behavior or final relevance tuning.
 
+## OpenCode session tool checks
+
+Use synthetic calls at Thoughtloom's own boundaries. Start with the normal build prerequisites [above](#run-the-checks), then run:
+
+```sh
+bun --no-env-file test tests/agentic-export-tools-runtime.test.ts --test-name-pattern '^(native pairing mounts session tool calls with a managed credential distinct from public roles|standalone paired reads allow only eligible content for ordinary unbound OpenCode sessions)$'
+bun --no-env-file test tests/agentic-export-tools-runtime.test.ts --test-name-pattern '^paired Export stages a same-session submission after a read and publishes only on settlement$'
+bun --no-env-file test tests/opencode-session-tool-routes.test.ts
+bun --no-env-file test integrations/opencode-export/session-plugin.test.ts
+```
+
+- **Daemon runtime:** The first filter uses owned HTTP and SQLite fixtures to check that the paired route is mounted, its credentials are separate from public roles, and opted-in standalone sessions can read eligible material but cannot read rejected material, act as managed sessions, or write.
+- **Paired Export:** The second filter uses an owned HTTP daemon and SQLite database with a fake at the decoded OpenCode transport boundary. It checks that creation and prompt submission omit model, variant and agent overrides; a same-session read supports staging; and the staged report is not downloadable until successful owned settlement. It checks the settled Markdown download and a logical-14 capture and restore of the report and session actions, with no legacy request leases or occurrence receipts in either database. This filter does not select the separate acknowledged-prompt inbox case.
+- **Route authorization:** The route suite uses controlled binding lookups and synthetic read/effect callbacks. Keep positive controls for scope and explicit named grants, and refusals for the wrong installation or session, out-of-scope or rejected reads, absent grants, pending or closed bindings, and lookup failure. The write callback verifies authorization, not durable application effects.
+- **Plugin contract:** Run this file on its own. It substitutes SDK registration and supplies an executor context directly to check the plugin forwards the host-provided session ID, not a model argument or request lineage. It checks the callback body and absence of provider/config transforms and HTTP interception; it does not start OpenCode or test how the host executes tools or delivers results.
+
+For [retained ownership and backup compatibility](database-schema.md#native_session_ownership), run the focused storage regressions:
+
+```sh
+bun --no-env-file test tests/agentic-export.test.ts --test-name-pattern '^a reserved native session remains owned after its completed export is deleted$'
+bun --no-env-file test tests/backup-schema.test.ts tests/restore-decode.test.ts
+bun --no-env-file test tests/restore-target.test.ts --test-name-pattern '^(logical-14 backup retains detached installation/session pairs through restore|legacy restore retains known sessions without granting installation authority)$'
+```
+
+These cases distinguish reservation before native creation from recognition after deletion, check the logical-14 inventory against frozen predecessors, and cover preservation of detached ownership and positive-only restoration of legacy identities. A backup miss does not prove standalone authority.
+
+These commands describe fixture coverage, not live OpenCode, browser, or production validation. They do not authorize installing the plugin or using private data.
+
 ## Opt-in native OpenCode acceptance
 
-The default suite never starts native OpenCode. Its pure `tests/opencode/isolation.test.ts` guard checks are separate from the explicitly invoked fixture:
+**Historical fixtures, not launch or rollout prerequisites.** These commands belong to the earlier guarded integration, not the session tool checks above. The default suite does not start native OpenCode. The pure `tests/opencode/isolation.test.ts` guard checks remain separate.
+
+The retained 2.2.5 `test:opencode` package command uses the following historical fixture selector:
 
 ```sh
 OPENCODE_NATIVE_TEST=1 \
@@ -930,11 +962,146 @@ The path is a placeholder for an existing verified direct executable, not an ins
 
 The fixture rejects wrappers and package runners, verifies installed binary/package metadata and matching artifacts, requires definite absence of `/etc/opencode`, and fails closed on unsafe prerequisites. Do not delete or rename personal/system configuration to force it to run. It constructs fresh fixture-only HOME/XDG/config/database/workspace paths under `/tmp/opencode`, disables project configuration discovery and unrelated integrations, and launches only its owned direct native process. It never starts or stops the operator's service. All provider traffic goes to its local fake provider; no paid model is used.
 
-Acceptance exercises the actual daemon, maintained SDK and native service: weaving/title-fill and no-findings completion, scoped Evolve read/development/final reply, Stop retaining confirmed work, and restart after a proxy drops an already-admitted prompt acknowledgement. It also checks public prefix/typo search, count-limited Simple export, Agentic export's library search/full-read/cited report download, and a forbidden export write attempt with unchanged knowledge. This does not exercise the new search-session foundation. Build spellfix with `bun run build:spellfix` first; the fixture does not install or build missing prerequisites automatically.
+The legacy fixture was designed to exercise guarded-era daemon/SDK compatibility: weaving/title-fill and no-findings completion, scoped Evolve, Stop retaining confirmed work, and restart after a dropped prompt acknowledgement. Its public checks cover prefix/typo search and count-limited Simple Export. Without a private Export plugin, it expects Agentic Export admission to be refused and knowledge to remain unchanged; it does not exercise a cited report, conversational Search, or the session tool route. The fixture requires an existing spellfix build and does not install prerequisites.
 
 The fixture records application/native/provider receipts and checks owned listeners, process group and observed descendants during cleanup. SIGINT/SIGTERM and normal completion share idempotent cleanup with bounded actions; failures are recorded without skipping later cleanup actions. Pure lifecycle tests exercise interruption using owned Bun subprocesses, not OpenCode. SIGKILL cannot be caught, and cleanup cannot guarantee absence of unknown detached descendants. Forced large history-page boundaries and universal model variants are not exercised by this fixture; separate controlled pagination and effort-mapping tests cover those contracts.
 
 This validates the owned setup, not personal-service configuration, arbitrary plugins, future releases or model quality. Restricted-role native deny rules are defense in depth, not a universal sandbox; Weaver/Evolve native execution is permissive. Omitting either explicit selector fails the dedicated command actionably rather than silently falling back to a shared service or installing packages.
+
+### Synthetic native plugin compatibility smoke
+
+**Historical 2.4.5 private-provider probe.** The probe and sealed acceptance below describe the guarded integration at cutover revision `da836bd`. Neither is intended to be reproducible against the current ordinary plugin: the probe builds its own legacy fixture plugin, and sealed acceptance requires the legacy package from that source revision. The archived probe invocation was:
+
+```sh
+OPENCODE_TEST_BINARY=/absolute/verified-install/node_modules/.mise/@opencode+cli@2.4.5/node_modules/@opencode/cli/bin/opencode.exe \
+bun --no-env-file scripts/opencode-plugin-compatibility.ts
+```
+
+The old probe used a verified 2.4.5 binary, fixture-only HOME/XDG paths and a loopback provider; it installed `@opencode/plugin@2.4.5` in the temporary fixture. Its assertions compared executor IDs and the next provider request, and required zero additional provider requests for a synthetic denied continuation. Any receipt under `/tmp/opencode` is evidence for that fixture only, not for the ordinary plugin or host behavior elsewhere.
+
+This probe did not use the sealed launcher below. Its provider and request-lineage assertions are superseded for session-level authorization; they are not required for authoring, validation, or rollout. The SDK version was a fixture pin, not a production version gate.
+
+### Synthetic native multi-workflow acceptance
+
+**Historical 2.4.5 sealed acceptance for the private-provider integration.**
+The [`opencode-acceptance-*` launcher and support scripts](../scripts/opencode-acceptance-isolation.ts)
+used `--preflight` with synthetic children and `--native-acceptance` with an
+owned fixture. The inner [`opencode-export-acceptance.ts`](../scripts/opencode-export-acceptance.ts)
+refuses direct invocation. It copies the integration package from its source
+tree and requires exactly `@opencode/plugin` 2.4.5, which the manifest at
+`da836bd` declares. The [current manifest](../integrations/opencode-export/package.json)
+declares 2.5.1 and does not satisfy that assertion. The commands below are
+retained only to interpret historical evidence, not as current validation or
+deployment steps.
+
+```sh
+OPENCODE_TEST_BINARY=/tmp/opencode/cli-2.4.5.AkUK9S/fixture/node_modules/@opencode/cli/bin/opencode.exe \
+  bun --no-env-file scripts/opencode-acceptance-isolation.ts --preflight
+```
+
+The historical native selector used the launcher’s pinned disposable pair:
+
+```sh
+OPENCODE_TEST_BINARY=/tmp/opencode/cli-2.4.5.AkUK9S/fixture/node_modules/@opencode/cli/bin/opencode.exe \
+  bun --no-env-file scripts/opencode-acceptance-isolation.ts --native-acceptance
+```
+
+Both modes require Linux x86-64, unprivileged namespaces, `bwrap`, the
+fixture’s fixed system executable/library layout, and a compiler for spellfix.
+They verify the existing direct `@opencode/cli` and matching Linux x64 platform
+package at 2.4.5, including the pinned executable digest. Preflight can select
+an equivalent verified pair under `/tmp/opencode`; native acceptance requires
+the exact path shown. These are fixture prerequisites, not installation commands
+or production version gates. If the owned artifact is unavailable, do not
+substitute an operator installation.
+
+Before entering the sealed namespace, the launcher runs the synthetic
+[containment probe](../scripts/opencode-containment-probe.ts) and
+[stages a disposable source snapshot](../scripts/opencode-acceptance-snapshot.ts).
+Dependency staging can reach the public registry: it uses frozen application
+and fixture SDK lockfiles, including `@opencode/plugin@2.4.5`, with disposable
+HOME/caches and install scripts disabled. Spellfix is built in the snapshot.
+Inside, the launcher verifies the exact mount inventory, read-only staged
+files and snapshot and executable digests. Writable fixture state lives in a
+private `/tmp` tmpfs verified against the host mount devices. Private network,
+PID and mount namespaces, loopback-only routing and host sentinel checks keep
+the fixture separate from the operator service, configuration and credentials.
+
+Preflight validates both launch configurations and paths, checks the relocated
+plugin/SDK, worker paths and spellfix, and uses Bun stand-ins to check the
+initial and plugin-free restart namespaces. It exercises the cancellation
+fence: if cleanup starts while preparation is in progress, spawn must be
+refused. Its retained `PREFLIGHT_PASS` receipt, when successful, explicitly
+says `nativeExecutableStarted: false`; it is not evidence of OpenCode startup,
+tool execution or workflow acceptance. The standalone containment and
+copied-layout scripts are narrower diagnostics, not extra steps required by
+either launcher mode.
+
+The historical native mode uses the same per-start validation and cancellation fence
+for two fresh processes: an initial guarded start and a plugin-free restart.
+Both starts use fresh HOME/config roots and must pass namespace and responsive
+server PID checks. The initial start permits only the deterministic loopback
+`thoughtloom-export-provider` and `fixture-model`; project configuration is
+disabled. The restart reopens only fixture-owned native state and uses a
+deny-all provider policy. The suite checks the real daemon, native service and
+plugin with synthetic data: scoped Export, Search, Weaver, Evolve and Ideas
+tools, report publication, stale-call denial, and fork, move and restart
+boundaries. It does not exercise a live provider, an operator deployment or
+model quality.
+
+For a moved or plugin-free restarted session, a missing-agent denial is not
+inferred from an empty inbox or a generic error. The fixture requires a
+correlated failure. If OpenCode leaves the admitted synthetic input undelivered,
+the fixture can cancel only the single inbox row matching the admission ID,
+session, type and payload. It requires unchanged history or exactly one new
+failed idle row. A typed missing-agent error naming `thoughtloom-export` on
+that idle can establish the failure; otherwise a fresh drain failure for the
+same exact session and agent is required. A conflicting agent or an idle that
+did not fail is refused. After cancellation, the fixture rechecks the empty
+inbox, unchanged history and terminal evidence, inactive session, same server
+PID and unchanged provider arrivals.
+Each history observation starts in ascending order and follows forward cursors
+through the full history. A reverse link alone does not indicate unseen rows.
+The fixture rejects invalid or repeated forward cursors, duplicate row IDs,
+and histories exceeding eight pages or 256 rows. The receipt's `continuations`
+section records the named check, page and row counts, completion status,
+idle outcome and error type, observed state before and after, and any
+cancellation. This is fixture cleanup, not application cancellation logic.
+Run the synthetic controls without OpenCode using
+`bun --no-env-file test tests/opencode/acceptance-continuation.test.ts`.
+
+The sealed native run allows 15 minutes of work and an outer 90-second margin
+for cleanup and evidence. The in-namespace bootstrap attests the sealed inputs,
+then spawns only the fixed staged Bun fixture, which repeats attestation before
+starting work. Both fixture output streams go to diagnostic stderr. After
+cleanup, the fixture writes one redacted JSON receipt (at most 64 KiB) to its
+private `/tmp/opencode`. After the fixture exits, the bootstrap relays the exact
+bytes on its dedicated stdout only if the private file is bounded and regular
+(not a symlink) and its contents match the fixture exit and seal. The host waits
+for exit and EOF and atomically retains the validated bytes at a path that is
+not mounted into the sandbox:
+`/tmp/opencode/acceptance-native-receipt-*/receipt.json`, or
+`/tmp/opencode/acceptance-preflight-receipt-*/receipt.json` for preflight.
+A successful native receipt must show both starts responsive. A completed
+failure retains its receipt and exit status. The final native sandbox forwards
+launcher `SIGINT`/`SIGTERM` by a fixed cancellation byte; the fixture can clean up
+and return 130/143, or retain a failure whose work deadline already won (1).
+An interrupted launcher never publishes a success receipt. If cleanup does not
+finish within 30 seconds of a signal or by the outer deadline, the launcher
+forcibly stops the sandbox. A hard stop, an early entry failure, or an interrupt
+after success was finalized can leave no receipt. `SIGKILL` cannot run cleanup
+handlers, so killing the launcher itself may also leave host staging. Missing
+evidence is not a pass. The synthetic
+namespace teardown check verifies its owned helper, not the absence of arbitrary
+host processes.
+
+Run the standalone receipt regression with
+`/usr/bin/bun --no-install --no-env-file tests/opencode/receipt-channel.ts`.
+It uses the namespace bootstrap and a disposable Bun stand-in with a synthetic
+seal, not OpenCode or a provider. It checks exact receipt retention and exit
+status despite noise on both child streams, cancellation delivery and rejection
+of missing, oversized, symlinked or inconsistent receipts. It is not native
+workflow or pinned-artifact validation.
 
 ## Isolated walkthrough
 
@@ -982,9 +1149,9 @@ scripts/web.local.sh
 scripts/demo.local.sh
 ```
 
-Setup builds spellfix and runs checks, then writes private matching daemon, web and demo launchers without resetting `.data/thoughtloom.sqlite`. The web launcher runs the Next.js development server with the matching user token and daemon URL, plus `THOUGHTLOOM_WEB_ORIGIN=http://127.0.0.1:3000`; it does not embed the AI token, database path or agent configuration. Setup itself starts no services or browser. It preserves an explicit `THOUGHTLOOM_AGENT_CONFIG`; otherwise it selects `openai/gpt-6.1-sol` with `quick: low`, `standard: medium`, and `thorough: high`. The generated daemon discovers the operator-managed OpenCode service lazily when agent work needs it; that service must provide the selected model and variants. Supply explicit configuration to choose a different model or variants. Validation checks exclude agent configuration and do not use the live model.
+Setup builds spellfix and runs checks, then writes private matching daemon, web and demo launchers without resetting `.data/thoughtloom.sqlite`. The web launcher runs the Next.js development server with the matching user token and daemon URL, plus `THOUGHTLOOM_WEB_ORIGIN=http://127.0.0.1:3000`; it does not embed the AI token, database path or agent configuration. Setup itself starts no services or browser. It preserves an explicit `THOUGHTLOOM_AGENT_CONFIG`; otherwise this historical helper supplies service discovery and `openai/gpt-6.1-sol` with `quick: low`, `standard: medium`, and `thorough: high`. That generated configuration can be used for optional Markdown segmentation if the service provides the model and standard variant; it does not configure either workflow transport. The helper's model and variants are not fallbacks for paired sessions. Validation checks exclude agent configuration and do not use the live model.
 
-**Starting the generated daemon can process existing queued weaving; captures and Evolve actions in the site, or running the generated demo, can also trigger real model work and incur charges.** The smoke client waits up to 45 seconds per run, then prints an inspection hint without stopping the daemon-owned work. Rerunning setup generates new daemon credentials, so restart both the test daemon and web client with their matching new launchers. Setup does not start or change the OpenCode service.
+**With a configured workflow transport, starting the generated daemon can process queued weaving, and captures, Evolve actions or the demo can trigger real model work and incur charges.** The smoke client waits up to 45 seconds per run, then prints an inspection hint without stopping the daemon-owned work. Rerunning setup generates new daemon credentials, so restart both the test daemon and web client with their matching new launchers. Setup does not start or change the OpenCode service.
 
 ## Manual testing against a running daemon
 

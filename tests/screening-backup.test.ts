@@ -17,6 +17,7 @@ import { SqliteRunRepository } from "../src/storage/run";
 import { SqliteRunWorkerState } from "../src/storage/run-worker";
 import { SqliteStore } from "../src/storage/sqlite";
 import { SqliteRejectionRepository } from "../src/storage/rejection";
+import { projectLegacyBinding } from "./fixtures/legacy-backup-binding";
 
 const logger = createLogger("verbose",() => {}), now = () => "2030", restoredAt = "2031-02-03T04:05:06.000Z";
 const policy = JSON.stringify({version:"connection-screening-1",threshold:0.6,judgeIdentity:"owned-backup-judge"});
@@ -98,7 +99,7 @@ async function owned(action: (f: Fixture) => Promise<void>): Promise<void> {
 
 test("current capture, staged recovery and offline installation preserve screening history and fence execution", async () => owned(async f => {
   const manifest = decodeManifest(await readFile(join(f.snapshot,"manifest.json")));
-  expect(manifest.appSchema).toBe("thoughtloom-logical-11");
+  expect(manifest.appSchema).toBe("thoughtloom-logical-14");
   expect(manifest.tables.filter(table => table.name.startsWith("run_screening_")).map(table => table.rowCount)).toEqual(["5","5"]);
   const parent = join(f.dir,"stage"); await mkdir(parent,{mode:0o700});
   const stage = await stageRestoreSnapshot({snapshotDirectory:f.snapshot,stagingParentDirectory:parent,logger});
@@ -150,8 +151,10 @@ test("frozen logical-7 restore preserves nonnull screening exclusions and defaul
   const manifestPath = join(legacy,"manifest.json"), manifest = decodeManifest(await readFile(manifestPath));
   const legacyNames = new Set(shapesForSchema("thoughtloom-logical-7").map(item => item.name));
   for (const entry of manifest.tables) if (!legacyNames.has(entry.name)) await rm(join(legacy,entry.path));
-  await writeFile(manifestPath,encodeManifest({...manifest,appSchema:"thoughtloom-logical-7",tables:manifest.tables.filter(entry => legacyNames.has(entry.name)).map(entry => entry.name === "runs"
-    ? {...entry,byteLength:String(bytes.length),sha256:createHash("sha256").update(bytes).digest("hex")} : entry)}),{mode:0o600});
+  const tables = await Promise.all(manifest.tables.filter(entry => legacyNames.has(entry.name)).map(entry => entry.name === "runs"
+    ? {...entry,byteLength:String(bytes.length),sha256:createHash("sha256").update(bytes).digest("hex")} :
+    entry.name === "agent_bindings" ? projectLegacyBinding(legacy,entry,"thoughtloom-logical-7") : entry));
+  await writeFile(manifestPath,encodeManifest({...manifest,appSchema:"thoughtloom-logical-7",tables}),{mode:0o600});
   const parent = join(f.dir,"legacy-stage"); await mkdir(parent,{mode:0o700});
   const selectedDigest = createHash("sha256").update(await readFile(manifestPath)).digest("hex");
   const stage = await stageRestoreSnapshot({snapshotDirectory:legacy,stagingParentDirectory:parent,logger});

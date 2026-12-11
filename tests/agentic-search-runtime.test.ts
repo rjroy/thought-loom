@@ -4,58 +4,17 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ConfiguredRunWorker } from "../src/agent/configured-worker";
 import { RunSupervisor } from "../src/agent/supervisor";
-import { AgentSessionMissingError } from "../src/agent/errors";
-import type { InboxItem, NativeMessage, NativeSession, PublicClient } from "../src/agent/opencode-adapter";
-import type { AgentConfig } from "../src/daemon/agent-config";
 import { RejectionService } from "../src/domain/rejection";
 import { SqliteRejectionRepository } from "../src/storage/rejection";
 import { SqliteRunOperations } from "../src/storage/run-operations";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
 import { createLogger } from "../src/logging";
-
-// Decoded PublicClient fixture mirrors the native history correlation contract;
-// it does not start or contact a service and never directly completes SQL work.
-class OwnedClient implements PublicClient {
-  async instructionList(): Promise<never> { throw new Error("Unexpected instruction list"); }
-  async instructionPut(): Promise<never> { throw new Error("Unexpected instruction put"); }
-  async instructionRemove(): Promise<never> { throw new Error("Unexpected instruction remove"); }
-  readonly sessions = new Map<string, NativeSession>();
-  readonly messages = new Map<string, NativeMessage[]>();
-  readonly prompts: Parameters<PublicClient["prompt"]>[0][] = [];
-  constructor(private readonly output: (index: number) => object) {}
-  async serverInfo() { return { version: "fixture-compatible" }; }
-  async sessionCreate(input: Parameters<PublicClient["sessionCreate"]>[0]): Promise<NativeSession> {
-    const session: NativeSession = { id: input.id, location: input.location, model: input.model, permissions: input.permissions, metadata: input.metadata };
-    this.sessions.set(input.id, session); this.messages.set(input.id, []); return session;
-  }
-  async sessionGet(input: { readonly sessionID: string }): Promise<NativeSession> {
-    const session = this.sessions.get(input.sessionID);
-    if (!session) throw new AgentSessionMissingError("fixture session absent");
-    return session;
-  }
-  async prompt(input: Parameters<PublicClient["prompt"]>[0]): Promise<InboxItem> {
-    const messages = this.messages.get(input.sessionID);
-    if (!messages) throw new Error("fixture session missing");
-    const index = this.prompts.length;
-    this.prompts.push(input);
-    messages.push({ id: input.id, type: "user", time: { created: 10 }, text: input.text },
-      { id: `assistant-${input.id}`, type: "assistant", time: { created: 11, completed: 12 }, content: [{ type: "text", text: JSON.stringify(this.output(index)) }], finish: "stop" },
-      { id: `idle-${input.id}`, type: "idle", time: { created: 13 }, outcome: "succeeded" });
-    return { id: input.id, sessionID: input.sessionID, type: "user", payload: { text: input.text }, delivery: "queue", time: { created: 10 } };
-  }
-  async inbox() { return []; }
-  async history(input: Parameters<PublicClient["history"]>[0]) { return { data: this.messages.get(input.sessionID) ?? [], cursor: {} }; }
-  async active() { return {}; }
-  async cancelInbox() {}
-  async interrupt() { return { interrupted: true }; }
-}
-
-const config: AgentConfig = { service: { url: "http://127.0.0.1:44991" }, directory: "/tmp/opencode/owned-agent-fixture",
-  model: { providerID: "fixture-provider", id: "fixture-model" }, effort: { quick: "fixture-quick", standard: "fixture-standard", thorough: "fixture-thorough" } };
+import { searchToolNames } from "../src/storage/search-tool-actions";
+import { NativeSearchClient, nativeSearchConfig, nativeSearchService, type NativeSearchProgram } from "./agentic-search-native-client";
 const now = () => "2030-01-01T12:00:03.000Z";
 const logger = createLogger("error", () => {});
 
-async function fixture(action: (db: Database, store: SqliteStore, worker: ConfiguredRunWorker, client: OwnedClient, id: () => string) => Promise<void>, output: (index: number) => object): Promise<void> {
+async function fixture(action: (db: Database, store: SqliteStore, worker: ConfiguredRunWorker, client: NativeSearchClient, id: () => string) => Promise<void>, program: NativeSearchProgram): Promise<void> {
   const dir = mkdtempSync(join("/tmp/opencode", "search-runtime-owned-"));
   const db = new Database(join(dir, "owned.sqlite"));
   try {
@@ -63,11 +22,12 @@ async function fixture(action: (db: Database, store: SqliteStore, worker: Config
     let sequence = 0;
     const id = () => `fixture${String(++sequence).padStart(24, "0")}`;
     const store = new SqliteStore(db);
-    const client = new OwnedClient(output);
-    const worker = new ConfiguredRunWorker({ db, config, id, now, logger,
-      resolve: async () => ({ url: "http://127.0.0.1:44991" }), client: () => client });
+    const client = new NativeSearchClient(program);
+    const worker = new ConfiguredRunWorker({ db, config: nativeSearchConfig, id, now, logger,
+      resolve: async () => ({ url: nativeSearchService }), client: () => client });
+    client.connect(worker);
     try { await action(db, store, worker, client, id); }
-    finally { worker.pause(); }
+    finally { worker.pause(); await worker.drain(); }
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -91,8 +51,13 @@ test("owned decoded facade drives a new Weaver with unattended native permission
   await drive(worker, db, run.id);
   expect(status(db, run.id)).toBe("completed");
   expect(client.prompts).toHaveLength(1);
-  expect([...client.sessions.values()][0]?.permissions).toEqual([{ action: "*", resource: "*", effect: "allow" }]);
-}, () => ({ version: 1, kind: "complete", reply: "fixture complete" })));
+  expect([...client.sessions.values()][0]?.permissions).toEqual([
+    {action:"*",resource:"*",effect:"allow"}, {action:"thoughtloom_*",resource:"*",effect:"deny"},
+    ...["thoughtloom_complete_weave","thoughtloom_connection","thoughtloom_interpretation","thoughtloom_read_connection",
+      "thoughtloom_read_response","thoughtloom_read_thought","thoughtloom_search","thoughtloom_title_fill"]
+      .map(action => ({action,resource:"*",effect:"allow" as const})),
+  ]);
+}, async ({call}) => { await call("thoughtloom_complete_weave", {reply:"fixture complete"}); }));
 
 test("search clarification and follow-up use fresh owned native contexts and never write library knowledge", async () => fixture(async (db, store, worker, client, id) => {
   for (const [thoughtId, text] of [["safe", "safe source fixture"], ["hidden", "REJECTED-NATIVE-SENTINEL"]]) {
@@ -137,15 +102,20 @@ test("search clarification and follow-up use fresh owned native contexts and nev
   expect(secondPrompt.text).not.toContain("REJECTED-NATIVE-SENTINEL");
   expect(client.sessions.get(firstPrompt.sessionID)?.metadata.runId).toBe(first.run.id);
   expect(client.sessions.get(secondPrompt.sessionID)?.metadata.runId).toBe(second.run.id);
-  expect(client.messages.get(secondPrompt.sessionID)?.map(message => message.type)).toEqual(["user", "assistant", "idle"]);
+  expect(client.messages.get(secondPrompt.sessionID)?.map(message => message.type)).toEqual(["user", "assistant", "assistant", "idle"]);
   expect([...client.sessions.values()].map(item => item.permissions)).toEqual([
-    [{ action: "*", resource: "*", effect: "deny" }], [{ action: "*", resource: "*", effect: "deny" }],
+    [{ action: "*", resource: "*", effect: "deny" }, ...[...searchToolNames].sort().map(action => ({action,resource:"*",effect:"allow" as const}))],
+    [{ action: "*", resource: "*", effect: "deny" }, ...[...searchToolNames].sort().map(action => ({action,resource:"*",effect:"allow" as const}))],
   ]);
   expect(knowledge(db)).toEqual(before);
   expect(db.query("SELECT count(*) AS n FROM runs WHERE kind='weave'").get()).toEqual({ n: 0 });
   await worker.tick(first.run.id); await worker.tick(second.run.id);
   expect(client.prompts).toHaveLength(2);
-}, index => ({ version: 1, kind: "search-reply", reply: index === 0 ? "CLARIFICATION-REPLY" : "NO-FINDINGS-REPLY", disposition: index === 0 ? "awaiting-user" : "done", sourceThoughtIds: [] })));
+}, async ({call, input}) => {
+  const first = input.text.includes("FIRST-SEARCH-QUESTION") && !input.text.includes("SECOND-SEARCH-ANSWER");
+  await call("thoughtloom_submit_search_reply", {reply:first ? "CLARIFICATION-REPLY" : "NO-FINDINGS-REPLY",
+    disposition:first ? "awaiting-user" : "done", sourceThoughtIds:[]});
+}));
 
 test("existing supervisor includes queued search runs in its bounded scan", async () => fixture(async (db, store, worker, _client, id) => {
   const sessions = store.searchSessions({ id, now, logger }), session = sessions.create("user", "session", {}).session;
@@ -155,4 +125,4 @@ test("existing supervisor includes queued search runs in its bounded scan", asyn
   const supervisor = new RunSupervisor({ db, logger, startTimer: () => () => {}, worker: { tick: async runId => { seen.push(runId); await worker.tick(runId); }, pause: () => worker.pause() } });
   try { await supervisor.poll(); expect(seen).toContain(turn.run.id); }
   finally { await supervisor.stop(); }
-}, () => ({ version: 1, kind: "search-reply", reply: "none", disposition: "done", sourceThoughtIds: [] })));
+}, async ({call}) => { await call("thoughtloom_submit_search_reply", {reply:"none",disposition:"done",sourceThoughtIds:[]}); }));

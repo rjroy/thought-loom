@@ -2,10 +2,11 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { copyFile, cp, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { body, bounded, mediaApiCredentials, mediaApiFixture, mediaApiMaxBytes, mediaClarification, object, originalPath, receipt, retry, text, upload } from "./fixtures/media-import-api";
+import { body, bounded, mediaApiCredentials, mediaApiFixture, mediaApiMaxBytes, mediaClarification, object, originalPath, receipt, retry, text, upload } from "./fixtures/media-import-native-writer";
+import { nativeCompletion, nativeTool } from "./fixtures/native-workflow-worker";
 import { classicPdf } from "./fixtures/media-pdfs";
 import { corruptPngPixels, independentPng } from "./fixtures/media-rasters";
-import { pathComplete, pathRequest, promptStrings } from "./fixtures/media-path-worker";
+import { promptStrings } from "./fixtures/media-path-worker";
 import { admitWeave } from "../src/storage/weave-admission";
 import { SqliteStore } from "../src/storage/sqlite";
 import { connectionDiscoveryOrigin, resolveWeavePurpose } from "../src/domain/weave-scheduling";
@@ -194,13 +195,13 @@ test("configured media admission gives the normal worker real PNG and PDF paths 
     expect(reply).toMatchObject({text:"Saved the owned media interpretation.",state:"complete",thoughtIds:[admitted.thought.id,childId]});
     const initial = f.client.prompts.find(prompt => {
       const value: unknown = JSON.parse(prompt.text);
-      return object(value).kind === "job" && promptStrings(prompt.text).includes(admitted.thought.id);
+      return object(object(object(value).context).job).subjectId === admitted.thought.id;
     });
     if (!initial) throw new Error("Expected the actual configured worker's initial prompt");
     const path = originalPath(initial.text,admitted.thought.id);
     expect(path).toBe(await realpath(join(f.mediaDirectory,"objects",admitted.thought.mediaSource.id)));
     expect(Array.from(await readFile(path))).toEqual(Array.from(item.bytes));
-    expect(f.client.sessions.get(initial.sessionID)?.permissions).toEqual([{action:"*",resource:"*",effect:"allow"}]);
+    expect(f.client.sessions.get(initial.sessionID)?.permissions).toEqual(expect.arrayContaining([{action:"*",resource:"*",effect:"allow"}]));
     const instructions = promptStrings(initial.text).join(" ");
     if ("clarification" in item.metadata) expect(promptStrings(initial.text)).toContain(mediaClarification);
     else expect(instructions).toMatch(/summari[sz]e|summary/i);
@@ -209,34 +210,46 @@ test("configured media admission gives the normal worker real PNG and PDF paths 
   expect(f.client.scriptErrors).toEqual([]);
   const diagnostics = JSON.stringify([f.events,f.logs]);
   for (const privateValue of [mediaApiCredentials.user,mediaApiCredentials.ai,mediaClarification,f.directory]) expect(diagnostics).not.toContain(privateValue);
-},{configured:true,script:(_index,input) => {
-  const prompt = object(JSON.parse(input));
-  if (prompt.kind === "job") return object(object(prompt.context).job).purpose === "connection-only"
-    ? pathComplete("No connection warranted.") : pathRequest("interpretation",{text:"Owned searchable media interpretation.",sourceIds:[]});
-  return object(prompt.request).capability === "interpretation"
-    ? pathRequest("title-fill",{title:"Owned media title"}) : pathComplete("Saved the owned media interpretation.");
+},{configured:true,script:async turn => {
+  const prompt = object(JSON.parse(turn.input.text));
+  if (object(object(prompt.context).job).purpose === "connection-only") {
+    await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"No connection warranted."});
+    return;
+  }
+  await nativeTool(turn,"thoughtloom_interpretation",{text:"Owned searchable media interpretation.",sourceIds:[]});
+  await nativeTool(turn,"thoughtloom_title_fill",{title:"Owned media title"});
+  await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"Saved the owned media interpretation."});
 }}),30000);
 
-test("media HTTP retry reuses a failed original after normal cancellation without duplicating its interpretation", async () => {
+test("media HTTP retry reuses a failed original after pending cancellation without duplicating its interpretation", async () => {
   let interpret = false;
   await mediaApiFixture(async f => {
     let holdTerminalEvidence = true, heldReads = 0;
     f.client.historyPage = async input => {
       const failed = f.read(db => db.query("SELECT 1 FROM runs WHERE session_id=? AND status='failed'").get(input.sessionID)) !== null;
-      if (holdTerminalEvidence && failed) { heldReads++; return {data:[],cursor:{}}; }
+      if (holdTerminalEvidence && failed) {
+        heldReads++;
+        return {data:(f.client.messages.get(input.sessionID) ?? []).filter(message => message.type === "user"),cursor:{}};
+      }
       return {data:f.client.messages.get(input.sessionID) ?? [],cursor:{}};
     };
+    f.client.holdOutput = true;
     const bytes = independentPng(), first = await receipt(await f.request("/imports/media",upload(bytes,"failed-source")));
     const source = first.thought.mediaSource.id, retryPath = `/media-sources/${source}/retry`;
-    await f.until(async () => (await body(await f.request(`/runs/${first.runId}`))).status === "failed","failed source outcome");
+    await f.until(() => f.client.hasHeldOutput(first.runId),"held failed native outcome");
+    // Model a persisted failed predecessor awaiting cancellation, without replaying the retired step protocol.
+    const predecessor = new Database(f.dbPath);
+    try { predecessor.run("UPDATE runs SET status='failed',cancellation_state='pending' WHERE id=?",[first.runId]); }
+    finally { predecessor.close(); }
     await f.until(() => heldReads > 0,"cancellation without terminal evidence");
     expect(f.read(db => db.query("SELECT cancellation_state AS state FROM runs WHERE id=?").get(first.runId))).toEqual({state:"pending"});
     expect((await f.request(retryPath,retry("deliberate-retry"))).status).toBe(409);
     expect(f.read(db => db.query("SELECT cancellation_state AS state FROM runs WHERE id=?").get(first.runId))).toEqual({state:"pending"});
+    await f.until(() => f.client.interrupts.size > 0,"active native interruption");
+    f.client.holdOutput = false;
     holdTerminalEvidence = false;
     await f.until(() => f.read(db => db.query("SELECT 1 FROM runs WHERE id=? AND cancellation_state='settled'").get(first.runId)) !== null,"ordinary cancellation settlement");
-    expect(f.client.inboxCancellations).toHaveLength(0); // The fixture never placed a prompt in the native inbox.
-    expect(f.client.interrupts.length).toBeGreaterThan(0);
+    expect(f.client.interrupts.size).toBeGreaterThan(0);
     interpret = true;
     const accepted = await f.request(retryPath,retry("deliberate-retry"));
     expect(accepted.status).toBe(202);
@@ -252,16 +265,16 @@ test("media HTTP retry reuses a failed original after normal cancellation withou
     expect(mediaRuns.map(run => [run.id,run.status,resolveWeavePurpose("media-original",run.trigger,null)])).toEqual([
       [first.runId,"failed","ordinary"],[runId,"completed","ordinary"],
     ]);
-    const initialPrompts = f.client.prompts.filter(prompt => object(JSON.parse(prompt.text)).kind === "job" &&
+    const initialPrompts = f.client.prompts.filter(prompt =>
       mediaRuns.some(run => f.client.sessions.get(prompt.sessionID)?.metadata.runId === run.id));
     expect(initialPrompts).toHaveLength(2);
     expect(initialPrompts.map(prompt => f.client.sessions.get(prompt.sessionID)?.metadata.runId)).toEqual([first.runId,runId]);
     const paths = initialPrompts.map(prompt => originalPath(prompt.text,first.thought.id));
     expect(paths).toEqual([join(f.mediaDirectory,"objects",source),join(f.mediaDirectory,"objects",source)]);
     for (const prompt of initialPrompts) {
-      const capabilities = object(JSON.parse(prompt.text)).capabilities;
-      if (!Array.isArray(capabilities)) throw new Error("Expected media Weaver capabilities");
-      expect(capabilities.map(item => object(item).capability)).toEqual(expect.arrayContaining(["interpretation","title-fill","connection"]));
+      expect(prompt.text).toContain("thoughtloom_interpretation");
+      expect(prompt.text).toContain("thoughtloom_title_fill");
+      expect(prompt.text).toContain("thoughtloom_connection");
     }
     const child = f.read(db => db.query<{id:string},[string]>("SELECT id FROM thoughts WHERE parent_id=? AND kind='ai-interpretation'").get(first.thought.id));
     if (!child) throw new Error("Expected the retried media interpretation");
@@ -272,25 +285,27 @@ test("media HTTP retry reuses a failed original after normal cancellation withou
     if (!discovery) throw new Error("Expected the interpretation's discovery owner");
     expect(resolveWeavePurpose("ai-interpretation",discovery.trigger,null)).toBe("connection-only");
     expect(connectionDiscoveryOrigin(discovery.trigger)).toBe(runId);
-    const discoveryPrompt = () => f.client.prompts.find(prompt => object(JSON.parse(prompt.text)).kind === "job" &&
+    const discoveryPrompt = () => f.client.prompts.find(prompt =>
       f.client.sessions.get(prompt.sessionID)?.metadata.runId === discovery.id);
     await f.until(() => discoveryPrompt() !== undefined,"interpretation discovery prompt");
     const discoveryInput = discoveryPrompt();
     if (!discoveryInput) throw new Error("Expected the discovery prompt");
-    const discoveryCapabilities = object(JSON.parse(discoveryInput.text)).capabilities;
-    if (!Array.isArray(discoveryCapabilities)) throw new Error("Expected discovery capabilities");
-    expect(discoveryCapabilities.map(item => object(item).capability).sort()).toEqual(["connection","readConnection","readResponse","readThought","search"].sort());
+    expect(discoveryInput.text).toContain("thoughtloom_connection");
+    expect(discoveryInput.text).not.toContain("thoughtloom_interpretation");
     expect(f.read(db => db.query("SELECT count(*) AS n FROM thoughts WHERE parent_id=? AND kind='ai-interpretation'").get(first.thought.id))).toEqual({n:1});
     expect(Array.from(await readFile(join(f.mediaDirectory,"objects",source)))).toEqual(Array.from(bytes));
     expect(f.read(db => db.query("SELECT count(*) AS n FROM media_sources").get())).toEqual({n:1});
     expect(f.client.scriptErrors).toEqual([]);
-  },{configured:true,script:(_index,input) => {
-    if (!interpret) return pathComplete("The owned source could not be understood.");
-    const prompt = object(JSON.parse(input));
-    if (prompt.kind !== "job") return object(prompt.request).capability === "interpretation"
-      ? pathRequest("title-fill",{title:"Retried media title"}) : pathComplete("Saved the retried interpretation.");
-    if (object(object(prompt.context).job).purpose === "connection-only") return pathComplete("No connection warranted.");
-    return pathRequest("interpretation",{text:"Retried owned interpretation.",sourceIds:[]});
+  },{configured:true,script:async turn => {
+    if (!interpret) return "failed";
+    const prompt = object(JSON.parse(turn.input.text));
+    if (object(object(prompt.context).job).purpose === "connection-only") {
+      await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"No connection warranted."});
+      return;
+    }
+    await nativeTool(turn,"thoughtloom_interpretation",{text:"Retried owned interpretation.",sourceIds:[]});
+    await nativeTool(turn,"thoughtloom_title_fill",{title:"Retried media title"});
+    await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"Saved the retried interpretation."});
   }});
 },30000);
 
@@ -428,4 +443,7 @@ test("media daemon shutdown joins entered normal native work and reopens retaine
     expect(Array.from(new Uint8Array(await raw.arrayBuffer()))).toEqual(Array.from(independentPng()));
     expect(f.client.prompts).toHaveLength(1);
   } finally { release.resolve(); if (stopping) await bounded(stopping,"held native fixture release"); }
-},{configured:true,script:() => pathComplete("A late source outcome must not publish during shutdown.")}),30000);
+},{configured:true,script:async turn => {
+  await turn.call("thoughtloom_complete_weave",{reply:"A late source outcome must not publish during shutdown."},true);
+  return "interrupted";
+}}),30000);

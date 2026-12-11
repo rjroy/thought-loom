@@ -1,0 +1,7 @@
+{
+  "name": "thoughtloom-acceptance-sdk",
+  "private": true,
+  "dependencies": {
+    "@opencode/plugin": "2.4.5"
+  }
+}

@@ -6,7 +6,8 @@ import { ConfiguredRunWorker } from "../src/agent/configured-worker";
 import { RunSupervisor } from "../src/agent/supervisor";
 import { ExecutionOwnerLease } from "../src/storage/execution-owner";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
-import { ScriptedClient, config, knowledge, logger, now, setup } from "./agentic-search-capability-fixture";
+import { knowledge, logger, now, setup } from "./agentic-search-capability-fixture";
+import { NativeSearchClient, nativeDiscovery, nativeSearchConfig as config } from "./agentic-search-native-client";
 
 async function bounded<T>(promise: Promise<T>, label:string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -27,9 +28,10 @@ test("purged pending cleanup resumes after orderly qualified owner replacement t
   try {
     lease = await ExecutionOwnerLease.acquire(path,logger); db = new Database(path); migrate(db,logger); lease.register(db);
     let sequence = 0; const id = () => `fixture${String(++sequence).padStart(24,"0")}`;
-    const client = new ScriptedClient(() => ({ version:1,kind:"search-reply",reply:"PRIVATE-PREDECESSOR-OUTPUT",disposition:"done",sourceThoughtIds:[] }));
+    const client = new NativeSearchClient(nativeDiscovery("PRIVATE-PREDECESSOR-OUTPUT"));
     const store = new SqliteStore(db), { runId,session } = setup(db,store,id), library = knowledge(db);
     worker = new ConfiguredRunWorker({ db,config,id,now,logger,executionOwner:lease,resolve:async () => ({url:"http://127.0.0.1:44991"}),client:() => client });
+    client.connect(worker);
     client.dropNextAck = true;
     await pollWorker(worker,runId,() => client.prompts.length === 1);
     expect(client.prompts).toHaveLength(1);

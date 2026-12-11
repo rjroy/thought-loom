@@ -20,11 +20,13 @@ import { readSqlSnapshot } from "../src/backup/records";
 import { encodeTable } from "../src/backup/format";
 import { insertMediaSource, mediaBytes, mediaThought } from "./fixtures/media-source";
 import { SqliteAgenticExports } from "../src/storage/agentic-export";
+import { seedLegacyExport, seedLegacyExportReport } from "./fixtures/export-history";
 import { SqliteRunRepository } from "../src/storage/run";
 import { SqliteRunProtocolRepository } from "../src/storage/run-protocol";
 import { AgentService } from "../src/domain/agent";
 import { SqliteAgentRuns } from "../src/storage/agent";
 import { ConfiguredRunWorker } from "../src/agent/configured-worker";
+import { lookupNativeSessionOwnership } from "../src/storage/native-session-ownership";
 
 const credentials = { user: "user-0123456789-0123456789-abcdef", ai: "agent-0123456789-0123456789-abcdef" };
 const logger = createLogger("verbose", () => {}), restoredAt = "2031-02-03T04:05:06.000Z";
@@ -102,7 +104,7 @@ const legacyNames = [
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
 /** Freeze the changed historical table shapes; other controlled fixture tables use the shared inventory. */
-async function legacySnapshot(root: string, version: 1 | 2 | 3 | 4 = 1): Promise<string> {
+async function legacySnapshot(root: string, version: 1 | 2 | 3 | 4 = 1, binding = false): Promise<string> {
   const dbPath = join(root,"legacy-source.sqlite"), output = join(root,"legacy-snapshot");
   const writer = new Database(dbPath);
   try {
@@ -112,12 +114,11 @@ async function legacySnapshot(root: string, version: 1 | 2 | 3 | 4 = 1): Promise
     const sources = {id:(() => { let n=0; return () => `legacy-${++n}`; })(),now:() => "2030",logger};
     const legacyWeave = new SqliteRunOperations(writer,sources)
       .admitWeave("user",{subjectId:"legacy-root",triggerId:"legacy-trigger"});
+    if (binding) writer.run(`INSERT INTO agent_bindings(run_id,session_id,service_url,directory,model_json,permissions_json,protocol_version)
+      VALUES (?,'legacy-native','https://fixture.invalid','/owned','{}','[]',1)`,[legacyWeave.id]);
     writer.run("UPDATE run_steps SET input='legacy exact input' WHERE position=0");
-    const exports = new SqliteAgenticExports(writer,sources), run = exports.admit("user",{request:"Legacy report question",effort:"quick"});
-    const claim = new SqliteRunRepository(writer,sources).claim(run.id), steps = new SqliteRunProtocolRepository(writer,logger);
-    steps.prepare(claim,{promptId:run.promptId,input:"legacy export input"});
-    steps.completeStep(claim,run.promptId,{version:1,kind:"report",markdown:"Legacy report body.",sourceThoughtIds:[]});
-    exports.finalize(claim,run.promptId);
+    const run = seedLegacyExport(writer,sources,{request:"Legacy report question",effort:"quick"});
+    seedLegacyExportReport(writer,run,"legacy export input","Legacy report body.",[]);
     if (version >= 2) new SqliteAgentInstructions(writer,logger).save({...settings,revision:0});
     if (version === 4) {
       new SqliteRunOperations(writer,sources).fail(new SqliteRunRepository(writer,sources).claim(legacyWeave.id));
@@ -130,7 +131,8 @@ async function legacySnapshot(root: string, version: 1 | 2 | 3 | 4 = 1): Promise
     const oldSteps = ["envelope_json",...(version >= 2 ? ["guidance"] : []),"input","native_state","position","prompt_id","result_json","run_id","state","submit_owner"];
     const shapes = backupTableShapes.filter(shape => names.includes(shape.name)).map(shape => ({...shape,columns:
       shape.name === "export_intents" && version < 3 ? ["effort","request","run_id"] : shape.name === "run_steps" ? oldSteps :
-      shape.name === "runs" ? shape.columns.filter(column => column !== "weave_schedule_kind" && (version >= 4 || column !== "weave_retired_at")) : shape.columns}));
+      shape.name === "runs" ? shape.columns.filter(column => column !== "weave_schedule_kind" && (version >= 4 || column !== "weave_retired_at")) :
+      shape.name === "agent_bindings" ? shape.columns.filter(column => column !== "installation_id") : shape.columns}));
     expect(shapes.map(shape => shape.name).sort()).toEqual(names);
     if (version < 3) expect(shapes.find(shape => shape.name === "export_intents")?.columns).toEqual(["effort","request","run_id"]);
     expect(shapes.find(shape => shape.name === "run_steps")?.columns.includes("guidance")).toBe(version >= 2);
@@ -152,6 +154,41 @@ async function legacySnapshot(root: string, version: 1 | 2 | 3 | 4 = 1): Promise
 
 function code(error: unknown): unknown { return error && typeof error === "object" && "code" in error ? error.code : null; }
 async function failure(promise: Promise<unknown>): Promise<unknown> { return promise.then(() => null, (error: unknown) => error); }
+
+test("logical-14 backup retains detached installation/session pairs through restore", async () => fixture(async f => {
+  const session = "ses_12345678-1234-4123-8123-123456789abc";
+  const db = new Database(f.source);
+  try { db.run("INSERT INTO native_session_ownership(installation_id,session_id) VALUES (?,?)",["owned-installation",session]); }
+  finally { db.close(); }
+  const output = join(f.dir,"ownership-capture"); await mkdir(output,{mode:0o700});
+  const captured = await captureBackup({databasePath:f.source,mediaDirectory:`${f.source}.media`,outputDirectory:output,logger});
+  const manifest = JSON.parse(await readFile(join(captured.snapshotDirectory,"manifest.json"),"utf8")) as {appSchema:string};
+  expect(manifest.appSchema).toBe("thoughtloom-logical-14");
+  const restored = await restoreBackup({snapshotDirectory:captured.snapshotDirectory,targetDirectory:join(f.dir,"ownership-target"),restoredAt,logger});
+  const target = new Database(restored.databasePath,{readonly:true});
+  try {
+    expect(target.query("SELECT installation_id,session_id FROM native_session_ownership").all())
+      .toEqual([{installation_id:"owned-installation",session_id:session}]);
+    expect(lookupNativeSessionOwnership(target,"owned-installation",session)).toEqual({state:"retained"});
+    expect(lookupNativeSessionOwnership(target,"other-installation",session)).toEqual({state:"unproven"});
+  } finally { target.close(); }
+}),45000);
+
+test("legacy restore retains known sessions without granting installation authority", async () => {
+  const dir = await mkdtemp("/tmp/opencode/restore-legacy-ownership-");
+  try {
+    const snapshot = await legacySnapshot(dir,1,true);
+    const restored = await restoreBackup({snapshotDirectory:snapshot,targetDirectory:join(dir,"target"),restoredAt,logger});
+    const db = new Database(restored.databasePath,{readonly:true});
+    try {
+      expect(db.query("SELECT installation_id,session_id FROM native_session_ownership").all())
+        .toEqual([{installation_id:"",session_id:"legacy-native"}]);
+      expect(db.query("SELECT installation_id FROM agent_bindings").all()).toEqual([{installation_id:null}]);
+      expect(lookupNativeSessionOwnership(db,"new-installation","legacy-native")).toEqual({state:"retained"});
+      expect(lookupNativeSessionOwnership(db,"new-installation","unknown-native")).toEqual({state:"unproven"});
+    } finally { db.close(); }
+  } finally { await rm(dir,{recursive:true,force:true}); }
+},45000);
 
 // The child uses the real sidecar lock while the synchronous diagnostic sink holds the restore at its boundary.
 function competingOwner(path: string): number | null {
@@ -255,7 +292,7 @@ test("logical-3 preserves restored export local Stop across capture and restore,
   finally { source.close(); }
   const output = join(f.dir,"export-capture"); await mkdir(output,{mode:0o700});
   const first = await captureBackup({databasePath:f.source,mediaDirectory:`${f.source}.media`,outputDirectory:output,logger});
-  expect((JSON.parse(await readFile(join(first.snapshotDirectory,"manifest.json"),"utf8")) as {appSchema:string}).appSchema).toBe("thoughtloom-logical-11");
+  expect((JSON.parse(await readFile(join(first.snapshotDirectory,"manifest.json"),"utf8")) as {appSchema:string}).appSchema).toBe("thoughtloom-logical-14");
   const restored = await restoreBackup({snapshotDirectory:first.snapshotDirectory,targetDirectory:join(f.dir,"export-first"),restoredAt,logger});
   const firstDb = new Database(restored.databasePath);
   let originalFence: unknown;
@@ -324,7 +361,7 @@ test("final restore installs the exact recovered snapshot on one exclusively own
   }
   finally { await reference.dispose(); }
   const sourceBefore = tables(f.source), manifest = await readFile(join(f.snapshot.snapshotDirectory, "manifest.json"));
-  expect((JSON.parse(manifest.toString()) as {appSchema:string}).appSchema).toBe("thoughtloom-logical-11");
+  expect((JSON.parse(manifest.toString()) as {appSchema:string}).appSchema).toBe("thoughtloom-logical-14");
   const boundaries: { message: string; inode: bigint; marker: boolean; competing?: number | null; schemaObjects?: number }[] = [];
   const boundaryLogger = createLogger("verbose", record => {
     if (["[restore] target ownership acquired", "[restore] target marker durable", "[restore] target database committed", "[restore] target validated"].includes(record.message)) {

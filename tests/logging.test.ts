@@ -7,18 +7,18 @@ import { ConfigError, parseConfig, validateConfig } from "../src/daemon/config";
 import type { AgentConfig } from "../src/daemon/agent-config";
 import { startDaemon, type DaemonEvent, type RunningDaemon } from "../src/daemon/runtime";
 import { createLogger, type LogLevel, type LogRecord } from "../src/logging";
-import { AgentSessionMissingError } from "../src/agent/errors";
 import { ConfiguredRunWorker } from "../src/agent/configured-worker";
-import type { InboxItem, NativeMessage, NativeSession, PublicClient } from "../src/agent/opencode-adapter";
+import type { NativeMessage, PublicClient } from "../src/agent/opencode-adapter";
 import { SqliteRunOperations } from "../src/storage/run-operations";
 import { SqliteRunProtocolRepository } from "../src/storage/run-protocol";
 import { SqliteRunRepository } from "../src/storage/run";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
+import { NativeSearchClient } from "./agentic-search-native-client";
 
 const user = "logging-user-012345678901234567890123";
 const ai = "logging-agent-01234567890123456789012";
 const env = { THOUGHTLOOM_USER_TOKEN: user, THOUGHTLOOM_AI_TOKEN: ai, THOUGHTLOOM_DB_PATH: "/test/owned.sqlite" };
-const agent: AgentConfig = { service: { url: "http://127.0.0.1:44999" }, directory: "/tmp/opencode/logging-fixture", model: { providerID: "fixture", id: "fixture" }, effort: { quick: null, standard: null, thorough: null } };
+const agent: AgentConfig = { service: { url: "http://127.0.0.1:44991" }, directory: "/tmp/opencode/logging-fixture", model: { providerID: "fixture", id: "fixture" }, effort: { quick: null, standard: null, thorough: null }, exportTools:{callbackToken:"owned-search-callback-token-0123456789",directory:"/tmp/opencode/logging-guarded",model:{providerID:"guarded-fixture",id:"guarded-fixture"}} };
 async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
   return Promise.race([promise, Bun.sleep(3000).then(() => { throw new Error(`${label} timed out`); })]);
 }
@@ -77,38 +77,20 @@ test("observation transport outage warns once and reports recovery without treat
   const thoughtText = "observation private thought sentinel";
   const token = "observation-private-native-token";
   const exception = "observation-private-transport-detail";
-  class Client implements PublicClient {
-    async instructionList(): Promise<never> { throw new Error("Unexpected instruction list"); }
-    async instructionPut(): Promise<never> { throw new Error("Unexpected instruction put"); }
-    async instructionRemove(): Promise<never> { throw new Error("Unexpected instruction remove"); }
-    session: NativeSession | null = null;
-    readonly prompts: { sessionID: string; id: string; text: string }[] = [];
-    historyMode: "uncertain" | "failure" | "running" = "running";
+  class Client extends NativeSearchClient {
+    constructor() { super(async () => {}); }
+    observationMode: "uncertain" | "failure" | "running" = "running";
     historyFailures = 0;
-    async serverInfo() { return { version: "99.0.0-owned" }; }
-    async sessionCreate(input: Parameters<PublicClient["sessionCreate"]>[0]): Promise<NativeSession> {
-      this.session = { id: input.id, location: input.location, model: input.model, permissions: input.permissions, metadata: input.metadata };
-      return this.session;
-    }
-    async sessionGet(input: { readonly sessionID: string }): Promise<NativeSession> {
-      if (!this.session || this.session.id !== input.sessionID) throw new AgentSessionMissingError("Native session is absent");
-      return this.session;
-    }
-    async prompt(input: Parameters<PublicClient["prompt"]>[0]): Promise<InboxItem> {
-      this.prompts.push(input);
-      return { id: input.id, sessionID: input.sessionID, type: "user", payload: { text: input.text }, delivery: "queue", time: { created: 1 } };
-    }
-    async history(input: Parameters<PublicClient["history"]>[0]): Promise<{ data: readonly NativeMessage[]; cursor: { next?: string } }> {
-      if (this.historyMode === "failure") { this.historyFailures++; throw new Error(`${exception} ${token} ${thoughtText}`); }
+    override async history(input: Parameters<PublicClient["history"]>[0]): Promise<{ data: NativeMessage[]; cursor: {} }> {
+      if (this.observationMode === "failure") { this.historyFailures++; throw new Error(`${exception} ${token} ${thoughtText}`); }
       const item = this.prompts.find(prompt => prompt.sessionID === input.sessionID);
-      return { data: item && this.historyMode === "running" ? [{ id: item.id, type: "user", text: item.text, time: { created: 1 } }] : [], cursor: {} };
+      return { data: item && this.observationMode === "running" ? [{ id: item.id, type: "user", text: item.text, time: { created: 1 } }] : [], cursor: {} };
     }
-    async inbox(): Promise<readonly InboxItem[]> { return []; }
-    async active(): Promise<Readonly<Record<string, unknown>>> {
-      return this.session && this.prompts.length > 0 && this.historyMode === "running" ? { [this.session.id]: {} } : {};
+    override async active() {
+      const active: Record<string, Record<string, never>> = {};
+      if (this.observationMode === "running") for (const prompt of this.prompts) active[prompt.sessionID] = {};
+      return active;
     }
-    async cancelInbox() {}
-    async interrupt() { return { interrupted: false }; }
   }
   try {
     migrate(db, logger);
@@ -119,7 +101,8 @@ test("observation transport outage warns once and reports recovery without treat
     const steps = new SqliteRunProtocolRepository(db, logger);
     const run = new SqliteRunOperations(db, sources).admitWeave("user", { subjectId: "owned-subject", triggerId: "logging-observation" });
     const client = new Client();
-    const worker = new ConfiguredRunWorker({ db, config: agent, ...sources, resolve: async () => ({ url: "http://127.0.0.1:44999", token }), client: () => client });
+    const worker = new ConfiguredRunWorker({ db, config: agent, ...sources, resolve: async () => ({ url: "http://127.0.0.1:44991", token }), client: () => client });
+    client.connect(worker);
     try {
       for (let i = 0; i < 10 && client.prompts.length === 0; i++) await worker.tick(run.id);
       expect(client.prompts).toHaveLength(1);
@@ -133,16 +116,16 @@ test("observation transport outage warns once and reports recovery without treat
       expect(initial[0]?.input).toBe(submitted.text);
 
       records.length = 0;
-      client.historyMode = "uncertain";
+      client.observationMode = "uncertain";
       await worker.tick(run.id);
       expect(runs.get(run.id)?.status).toBe("uncertain");
       expect(records.filter(record => record.level === "warning")).toEqual([]);
-      client.historyMode = "running";
+      client.observationMode = "running";
       await worker.tick(run.id);
       expect(runs.get(run.id)?.status).toBe("running");
       records.length = 0;
 
-      client.historyMode = "failure";
+      client.observationMode = "failure";
       await worker.tick(run.id); await worker.tick(run.id);
       expect(client.historyFailures).toBe(2);
       expect(runs.get(run.id)?.status).toBe("uncertain");
@@ -150,7 +133,7 @@ test("observation transport outage warns once and reports recovery without treat
       expect(warnings).toHaveLength(1);
       expect(warnings[0]?.message).toMatch(/observ|native|service|unavailable/i);
       expect(JSON.stringify(warnings[0])).toContain(run.id);
-      client.historyMode = "running";
+      client.observationMode = "running";
       await worker.tick(run.id);
       expect(runs.get(run.id)?.status).toBe("running");
       expect(records.filter(record => record.level === "info" && /recover|available/i.test(record.message))).toHaveLength(1);
@@ -161,7 +144,7 @@ test("observation transport outage warns once and reports recovery without treat
       expect(runs.get(run.id)?.generation).toBe(before.generation);
       const diagnostic = JSON.stringify(records);
       for (const privateValue of [token, exception, thoughtText, user, ai]) expect(diagnostic).not.toContain(privateValue);
-    } finally { worker.pause(); }
+    } finally { worker.pause(); await worker.drain(); }
   } finally { db.close(); }
 });
 

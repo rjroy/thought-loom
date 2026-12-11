@@ -8,11 +8,13 @@ import { SqliteRunAggregate } from "./run-aggregate";
 import { SqliteSearchInvestigation } from "./investigative-retrieval";
 import { SqliteSearchRepository } from "./search";
 import { SqliteSearchPublication } from "./search-publication";
-import { requireCurrentSearchPublication, searchPublicationOwner } from "./search-publication-guard";
+import { requireCurrentSearchPublication, searchNativePublicationOwner, searchPublicationOwner } from "./search-publication-guard";
 import { readSearchThoughtPreview } from "./search-workspace-content";
 import { confirmSearchResult, searchResultReferences } from "./search-capability-result";
 import { readSearchConnection, readSearchResponse } from "./search-library-read";
 import { readSearchAgentConversation, readSearchAgentDiscoveries, readSearchTimeRange } from "./search-capability-context";
+
+export type SearchReadRequest = Exclude<SearchCapabilityRequest, { capability: "addDiscovery" }>;
 
 /** Trusted claim/persisted-prompt port, not actor-selected browser authority or an ordinary capability subtype. */
 export class SqliteSearchCapabilityDispatcher extends SqliteRunAggregate {
@@ -39,17 +41,30 @@ export class SqliteSearchCapabilityDispatcher extends SqliteRunAggregate {
         confirmSearchResult(this.db,run.id,result);
         return { kind: "result", result } as const;
       }
-      const result = this.read(owner.sessionId,request);
-      const canonical = readSearchCapabilityResult(request,result), fullRead = searchCapabilityFullRead(canonical);
-      for (const ref of searchResultReferences(this.db,run.id,canonical)) this.track(run.id,ref,
-        fullRead !== null && ref.kind === fullRead.kind && ref.id === fullRead.id);
-      confirmSearchResult(this.db,run.id,canonical);
+      const canonical = this.readAndWitness(run.id,owner.sessionId,request);
       this.db.run("UPDATE run_steps SET result_json=? WHERE run_id=? AND prompt_id=?",[protocolJson(canonical),run.id,promptId]);
       return { kind: "result", result: canonical } as const;
     });
     return outcome.kind === "publication" ? this.publication.addDiscovery(claim,promptId) : outcome.result;
   }
-  private read(sessionId: string, request: Exclude<SearchCapabilityRequest, { capability: "addDiscovery" }>): SearchCapabilityResult {
+  /** The caller couples this read and its exposure witnesses to an accepted native occurrence receipt. */
+  readNative(claim: Claim, promptId: string, input: SearchReadRequest): SearchCapabilityResult {
+    return this.guardedExecution("dispatch native Search read",claim,run => {
+      if (run.kind !== "search") throw new RunForbiddenError("Search run authority required");
+      const owner = searchNativePublicationOwner(this.db,claim,promptId);
+      const request = parseSearchCapabilityRequest(input);
+      if (request.capability === "addDiscovery") throw new RunForbiddenError("Search read capability required");
+      return this.readAndWitness(run.id,owner.sessionId,request);
+    });
+  }
+  private readAndWitness(runId: string, sessionId: string, request: SearchReadRequest): SearchCapabilityResult {
+    const canonical = readSearchCapabilityResult(request,this.read(sessionId,request)), fullRead = searchCapabilityFullRead(canonical);
+    for (const ref of searchResultReferences(this.db,runId,canonical)) this.track(runId,ref,
+      fullRead !== null && ref.kind === fullRead.kind && ref.id === fullRead.id);
+    confirmSearchResult(this.db,runId,canonical);
+    return canonical;
+  }
+  private read(sessionId: string, request: SearchReadRequest): SearchCapabilityResult {
     switch (request.capability) {
       case "findThoughts": return this.investigation.findThoughts(request.arguments);
       case "relatedThoughts": {

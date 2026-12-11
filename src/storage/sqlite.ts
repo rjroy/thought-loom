@@ -8,9 +8,9 @@ import { migrateRunSchema } from "./run-schema";
 import { nonEmpty } from "../domain/validation";
 import type { WeaveSources } from "./weave-admission";
 import { migrateImportFoundation } from "./import-migration";
-import { migrateSearchFoundation } from "./search-migration";
+import { migrateSearchFoundation, migrateSearchNativeDiscovery } from "./search-migration";
 import { migrateExecutionOwners } from "./execution-owner-schema";
-import { migrateSearchCleanup } from "./search-cleanup-migration";
+import { installSearchCleanupGuards, migrateSearchCleanup } from "./search-cleanup-migration";
 import { immediate } from "./transaction";
 import { randomUUID } from "node:crypto";
 import { SearchSessionService, type SearchSessionSources, type SearchSessions } from "../domain/agentic-search";
@@ -28,10 +28,14 @@ import { initializeMediaStore, mediaStoreId, saveMediaSource, storedThought, typ
 import { rebuildResponseSearch } from "./search-projections";
 import { migrateAgentInstructions } from "./agent-instructions";
 import { migrateExportLifecycle } from "./agentic-export-schema";
+import { migrateExportTools } from "./export-tools-schema";
+import { migrateNativeWorkflowTools } from "./native-workflow-tools-schema";
 import { migrateRunScreening } from "./run-screening-schema";
 import { migrateDailyReview } from "./daily-review-schema";
 import { migrateLocalWorkStops } from "./local-work-stop-schema";
 import { migrateEvolveSessions } from "./evolve-schema";
+import { migrateNativeSessionOwnership } from "./native-session-ownership";
+import { migrateNativeSessionActions } from "./native-session-actions-schema";
 
 function boundary<T>(logger: Logger, operation: string, action: () => T): T {
   logger.verbose(`[storage] ${operation} attempt`);
@@ -196,12 +200,12 @@ export function migrate(db: Database, logger: Logger = createLogger()): void {
       migrateRunSchema(db);
       migrateImportFoundation(db);
       migrateSearchFoundation(db);
-      migrateExecutionOwners(db);
-      migrateSearchCleanup(db);
+       migrateExecutionOwners(db);
+       migrateSearchCleanup(db);
       migrateMediaFoundation(db, logger);
       migrateRestoreFences(db);
       migrateAgentInstructions(db);
-      migrateExportLifecycle(db);
+      migrateNativeSessionOwnership(db);
       // Install after legacy table rebuilds so existing run identities and history are preserved.
       if (!db.query<{name:string},[]>("PRAGMA table_info(runs)").all().some(column => column.name === "weave_retired_at")) {
         db.exec("ALTER TABLE runs ADD COLUMN weave_retired_at TEXT");
@@ -229,9 +233,15 @@ export function migrate(db: Database, logger: Logger = createLogger()): void {
             (NEW.weave_schedule_kind='connection-review' AND NEW.weave_trigger_id GLOB 'connection-review:????-??-??')))
         BEGIN SELECT RAISE(ABORT,'invalid scheduled weave identity'); END;`);
       migrateRunScreening(db);
-      migrateDailyReview(db);
-      migrateLocalWorkStops(db);
-      migrateEvolveSessions(db);
+       migrateLocalWorkStops(db);
+       migrateNativeWorkflowTools(db);
+       migrateEvolveSessions(db);
+       migrateExportTools(db);
+       migrateNativeSessionActions(db);
+       installSearchCleanupGuards(db);
+       migrateSearchNativeDiscovery(db);
+       migrateDailyReview(db);
+       migrateExportLifecycle(db);
       if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_revisions'").get()) db.exec(`
         CREATE TRIGGER IF NOT EXISTS retrieval_thought_insert AFTER INSERT ON thoughts BEGIN UPDATE search_revisions SET retrieval=retrieval+1 WHERE id=1; END;
         CREATE TRIGGER IF NOT EXISTS retrieval_title_insert AFTER INSERT ON thought_titles BEGIN UPDATE search_revisions SET retrieval=retrieval+1 WHERE id=1; END;

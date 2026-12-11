@@ -1,6 +1,6 @@
 # Agent instructions
 
-Thoughtloom captures and develops connected thinking. Keep the business model independent of its visual presentation. This file owns stable repository guidance; task status belongs in Beads, not here.
+Thoughtloom captures and develops connected thinking. Keep the business model independent of its visual presentation. This file owns stable repository guidance.
 
 ## Start with the right context
 
@@ -78,21 +78,30 @@ See [testing concepts](docs/testing.md) for focused checks and manual scripts. R
 - Validate the affected boundaries, not just a green test count. Record commands, results, and limitations; do not claim checks you did not run.
 - Use the shared [leveled logger](src/logging.ts) for daemon/backend diagnostics: routine polls/reads are Verbose, meaningful changes are Info, recoverable conditions are Warning, and terminal failures are Error. Pass the instance logger through dependencies instead of changing global console methods. See [logging configuration](docs/server-startup.md#logging). Log boundary attempts/outcomes without credentials, raw sensitive exceptions, or thought content.
 
-## Beads and change management
-
-Run `bd prime` for current workflow help. Use `bd` for all durable task tracking and `bd remember` for project memory; do not create parallel markdown task lists or ad hoc memory files.
-
-- Inspect an issue with `bd show <id>` before claiming it with `bd update <id> --claim`.
-- Label actionable open work `agentic` when scope is executable, or `escalate` when a user decision is needed. An `escalate` issue is not implementation authorization. Keep parent routing consistent with the next required action.
-- Use a dedicated branch for an agreed sequence of Beads issues. After each issue is completed and verified, close it and create a local checkpoint commit referencing its ID, including only relevant changes. Respect explicit instructions not to commit; unrelated work stays untouched.
-- Outside authorized checkpoints, commit only with clear authority. Pushing, merging, and Dolt remote sync require separate authorization; do not treat `bd prime` session-close examples as that permission.
-- Beads' local Dolt database is authoritative. Do not generate `.beads/issues.jsonl` exports unless explicitly requested; use `bd` to inspect and verify tracker changes.
-- Always include the complete current `.beads/interactions.jsonl` changes in authorized commits. This file is a normal side effect of using Beads; do not classify its entries as unrelated work or partially stage them by issue.
-
 ## Protect local work and secrets
 
 Preserve user changes and untracked assets. Do not read, log, or commit `.env`, credential-bearing generated `*.local.sh` launchers, or database contents merely to debug configuration. Use explicit test-owned inputs instead. Do not reset a user database without authorization.
 
 Use non-interactive shell operations; aliased `cp`, `mv`, and `rm` may prompt. Force flags prevent prompts but do not authorize destructive actions: verify the target set and scope before overwriting or removing files.
 
-Maintain project guidance in this file. Update it when repository conventions change; keep transient plans and completion histories in Beads.
+Maintain project guidance in this file. Update it when repository conventions change.
+
+<!-- BEGIN WAYSTATION INTEGRATION v:2 -->
+## Waystation
+
+Project work for this repository is tracked in Waystation. Mutations are
+scoped to the active project, and model inputs cannot override mutation
+authority. Use Waystation for all durable task tracking; do not duplicate or
+drop work by tracking it in a parallel system.
+
+### Quick Reference
+
+- `waystation_work()` — ready and in-progress work for the active project
+- `waystation_refresh()` — current issues and knowledge
+- `waystation_issue_find({query?, project?})` — find issues by ID or title, including blocked and closed ones
+- `waystation_issue_get({id})` then `waystation_issue_patch({id, revision, changes})` — read an issue, then edit or reparent it
+- `waystation_issue_claim` — claim ready work atomically; release with its epoch and generation, or take over with `previousSession` and that token
+- `waystation_issue_create` — create an issue in the active project
+- `waystation_knowledge_get/add/patch/remove` — explicitly scoped project knowledge; patch and remove require the current revision
+- `waystation_knowledge_import` — import source as a pending proposal for an assigned curator and independent reviewer; use `waystation_knowledge_redispatch` if dispatch needs retrying
+<!-- END WAYSTATION INTEGRATION -->

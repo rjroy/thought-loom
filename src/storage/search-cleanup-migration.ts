@@ -28,6 +28,9 @@ export function migrateSearchCleanup(db: Database): void {
     }
   }
   for (const name of searchCleanupGuardNames) db.exec(`DROP TRIGGER IF EXISTS ${quote(name)}`);
-  db.exec(searchCleanupGuards);
   if (db.query("PRAGMA foreign_key_check").all().length) throw new Error("Search cleanup migration foreign key integrity failure");
+}
+
+export function installSearchCleanupGuards(db: Database): void {
+  db.exec(searchCleanupGuards);
 }

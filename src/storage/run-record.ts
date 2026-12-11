@@ -19,12 +19,15 @@ export function readRun(db: Database, id: string): RunRecord | null {
 /** Canonical immutable binding projection without an aggregate import cycle. */
 export function readAgentBinding(db: Database, runId: string): AgentBinding | null {
   const row = db.query<{ sessionId: string; serviceUrl: string; directory: string; model: string; permissions: string;
-    protocolVersion: number; kind: RunKind }, [string]>(`SELECT b.session_id AS sessionId,b.service_url AS serviceUrl,b.directory,
-    b.model_json AS model,b.permissions_json AS permissions,b.protocol_version AS protocolVersion,r.kind
-    FROM agent_bindings b JOIN runs r ON r.id=b.run_id WHERE b.run_id=?`).get(runId);
+    protocolVersion: number; kind: RunKind; exportAgent: string | null; workflowAgent: string | null }, [string]>(`SELECT b.session_id AS sessionId,b.service_url AS serviceUrl,b.directory,
+    b.model_json AS model,b.permissions_json AS permissions,b.protocol_version AS protocolVersion,r.kind,t.agent AS exportAgent,n.agent AS workflowAgent
+    FROM agent_bindings b JOIN runs r ON r.id=b.run_id LEFT JOIN export_tool_runs t ON t.run_id=b.run_id
+    LEFT JOIN native_workflow_tool_runs n ON n.run_id=b.run_id WHERE b.run_id=?`).get(runId);
   if (row === null) return null;
   const binding = normalizeBinding({sessionId:row.sessionId,serviceUrl:row.serviceUrl,location:{directory:row.directory},
-    model:JSON.parse(row.model),permissions:JSON.parse(row.permissions),protocolVersion:row.protocolVersion});
+    model:JSON.parse(row.model),permissions:JSON.parse(row.permissions),protocolVersion:row.protocolVersion,
+    ...(row.exportAgent === null ? {} : {exportAgent:row.exportAgent}),
+    ...(row.workflowAgent === null ? {} : {workflowAgent:row.workflowAgent})});
   assertBindingPermissions(row.kind,binding);
   return binding;
 }

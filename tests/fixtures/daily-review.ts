@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { initialWorkerPrompt, capabilityResultPrompt } from "../../src/agent/worker-prompts";
+import { initialWorkerPrompt, capabilityResultPrompt } from "./legacy-worker-prompts";
+import type { AgentBinding } from "../../src/agent/opencode-adapter";
 import type { CapabilityRequest } from "../../src/domain/capability";
 import { dailyReviewCeiling, dailyReviewInstant, dailyReviewPolicyJson, dailyReviewTrigger, selectDailyReviewSubjects, type DailyReviewAdmission, type DailyReviewCandidate, type DailyReviewPolicy } from "../../src/domain/daily-review";
 import { RejectionService } from "../../src/domain/rejection";
@@ -9,6 +10,7 @@ import type { Claim, RunRecord } from "../../src/domain/run";
 import { TitleService } from "../../src/domain/title";
 import { createLogger } from "../../src/logging";
 import { SqliteCapabilityDispatcher } from "../../src/storage/capability";
+import { SqliteAgentBindings } from "../../src/storage/agent-binding";
 import { SqliteDailyReviews } from "../../src/storage/daily-review";
 import { SqliteRejectionRepository } from "../../src/storage/rejection";
 import { SqliteRunOperations } from "../../src/storage/run-operations";
@@ -80,7 +82,14 @@ export function dailyReviewSetup(db: Database, policy = reviewPolicy) {
     const envelope = ops.weaveIntent(current.id)?.triggerId.startsWith("daily-review:") ? reviewComplete : {version:1,kind:"complete",reply:"No connection"} as const;
     steps.completeStep(claim,current.promptId,envelope); state.finish(claim,current.promptId);
   }
-  return {db,sources,clock,store,runs,ops,steps,state,capabilities,reviews,rejection,titles,seed,run,admit,admitLegacy,prepare,invoke,complete};
+  /** Retained pre-native-tool journal for backup/recovery tests only; no simulated live assistant submission. */
+  function seedHistoricalRequest(id: string, binding: AgentBinding, request: CapabilityRequest) {
+    const claim = prepare(id), promptId = run(id).promptId;
+    new SqliteAgentBindings(db,sources.logger).bind(id,binding,claim);
+    steps.completeStep(claim,promptId,{version:1,kind:"request",request});
+    return {claim,promptId};
+  }
+  return {db,sources,clock,store,runs,ops,steps,state,capabilities,reviews,rejection,titles,seed,run,admit,admitLegacy,prepare,invoke,complete,seedHistoricalRequest};
 }
 export type DailyReviewFixture = ReturnType<typeof dailyReviewSetup> & {readonly dir:string;readonly path:string;readonly media:string};
 export async function dailyReviewFixture(action: (fixture: DailyReviewFixture) => Promise<void> | void, policy = reviewPolicy): Promise<void> {

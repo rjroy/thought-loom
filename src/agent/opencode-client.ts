@@ -1,7 +1,7 @@
 import { OpenCode, isSessionNotFoundError, type SessionInfo, type SessionMessageInfo, type SessionInboxInfo } from "@opencode/client";
 import { AgentBindingError, validateServiceUrl } from "./binding";
 import { AgentSessionMissingError, AgentUncertainError } from "./errors";
-import type { NativeInboxItem, NativeMessage, NativeSession, PublicClient, ResolvedAgentService } from "./opencode-adapter";
+import type { NativeInboxItem, NativeMessage, NativeSession, NativeToolOccurrence, PublicClient, ResolvedAgentService } from "./opencode-adapter";
 
 // Per-HTTP-request transport timeout. It neither interrupts model execution nor imposes an effort budget.
 const requestOptions = () => ({signal:AbortSignal.timeout(10_000)});
@@ -17,7 +17,8 @@ async function request<T>(action: () => Promise<T>): Promise<T> {
 function session(value: SessionInfo): NativeSession {
   if (!value.metadata) throw new AgentUncertainError("Native session identity is incomplete");
   const permissions = (value.permissions ?? []).map(rule => ({action:rule.action,resource:rule.resource,effect:rule.effect}));
-  return {id:value.id,...(value.location ? {location:{directory:value.location.directory}} : {}),...(value.model ? {model:{...value.model}} : {}),permissions,metadata:{...value.metadata},
+  return {id:value.id,...(value.location ? {location:{directory:value.location.directory}} : {}),...(value.model ? {model:{...value.model}} : {}),
+    ...(value.agent === undefined ? {} : {agent:value.agent}),permissions,metadata:{...value.metadata},
     ...(value.parentID || value.fork || value.revert || value.time?.archived ? {unsafe:true} : {})};
 }
 
@@ -27,10 +28,11 @@ function inboxItem(value: SessionInboxInfo): NativeInboxItem {
   return {id:value.id,sessionID:value.sessionID,type:"user",payload:{text:value.payload.text},delivery:value.delivery,time:{created:value.time.created}};
 }
 
-function assistant(value: Extract<SessionMessageInfo,{type:"assistant"}>): NativeMessage {
+function assistant(value: Extract<SessionMessageInfo,{type:"assistant"}>, exportTools: boolean): NativeMessage {
   if (!Array.isArray(value.content)) throw new AgentBindingError("Unexpected native assistant context");
   const content: {type:"text";text:string}[] = [];
-  let unsafe = false, hasTools = false;
+  const toolCalls: NativeToolOccurrence[] = [];
+  let unsafe = false, hasTools = false, toolIdentityInvalid = false;
   for (const item of value.content) {
     if (!item || typeof item !== "object") { unsafe = true; continue; }
     switch (item.type) {
@@ -39,22 +41,33 @@ function assistant(value: Extract<SessionMessageInfo,{type:"assistant"}>): Nativ
         else content.push({type:"text",text:item.text});
         break;
       case "reasoning": break; // Known private reasoning is not application output.
-      case "tool": hasTools = true; break;
+      case "tool": {
+        hasTools = true;
+        if (!exportTools) break;
+        const state = item.state?.status;
+        if (typeof item.id !== "string" || !item.id || typeof item.name !== "string" || !item.name || !state) { toolIdentityInvalid = true; break; }
+        // Native `executed:false` plus an explicit terminal error and no executor start is positive non-execution.
+        toolCalls.push({id:item.id,name:item.name,state:state === "error" && item.executed === false && item.time?.ran === undefined ? "not-executed" : state});
+        break;
+      }
       default: break; // Opaque native parts are not application reply text.
     }
   }
   return {id:value.id,type:"assistant",time:{created:value.time.created,...(value.time.completed === undefined ? {} : {completed:value.time.completed})},
-    content,...(hasTools ? {hasTools:true as const} : {}),...(value.finish === undefined ? {} : {finish:value.finish}),
+    content,...(hasTools ? {hasTools:true as const,...(exportTools && !toolIdentityInvalid ? {toolCalls} : {})} : {}),...(value.finish === undefined ? {} : {finish:value.finish}),
     ...(value.error ? {error:true} : {}),...(unsafe ? {unsafe:true} : {})};
 }
 
-function message(value: SessionMessageInfo): NativeMessage {
+function message(value: SessionMessageInfo, exportTools: boolean): NativeMessage {
   if (value.type === "user") return {id:value.id,type:"user",text:value.text,time:{created:value.time.created},
     ...(value.files?.length || value.agents?.length || value.skills?.length || Object.keys(value.metadata ?? {}).length ? {unsafe:true} : {})};
   if (value.type === "idle") return {id:value.id,type:"idle",time:{created:value.time.created},outcome:value.outcome,...(value.error ? {error:true} : {})};
-  if (value.type === "assistant") return assistant(value);
+  if (value.type === "assistant") return assistant(value,exportTools);
   // Do not silently discard synthetic inputs, compaction, switches, shells, or other untracked native context.
-  return {id:value.id,type:"other",nativeType:value.type,time:{created:value.time.created}};
+  return {id:value.id,type:"other",nativeType:value.type,time:{created:value.time.created},
+    ...(value.type === "agent-switched" && value.previous === undefined ? {agent:value.agent} : {}),
+    ...(value.type === "model-switched" && value.previous === undefined ? {model:value.model} : {}),
+    ...(value.type === "location-switched" && !value.previous ? {directory:value.location.directory} : {})};
 }
 
 function connectionHeaders(config: ResolvedAgentService): Headers {
@@ -78,15 +91,24 @@ export function createPublicClient(config: ResolvedAgentService): PublicClient {
     serverInfo:() => request(async () => { const info = await client.server.info(requestOptions()); return {version:info.version}; }),
     sessionCreate:input => request(async () => session(await client.session.create(input,requestOptions()))),
     sessionGet:input => request(async () => session(await client.session.get(input,requestOptions()))),
+    protectExportSession:({sessionID}) => request(async () => {
+      const owned = await client.session.get({sessionID},requestOptions());
+      if (owned.id !== sessionID || !owned.location?.directory) throw new AgentBindingError("Native Export RPC location is unavailable");
+      const {output}: {output?: unknown} = await client.rpc.call({rpcID:"thoughtloom_export",method:"protect_session",
+        location:{directory:owned.location.directory},input:{sessionId:sessionID}},requestOptions());
+      if (output === null || typeof output !== "object" || Array.isArray(output) || Object.keys(output).length !== 0) {
+        throw new AgentBindingError("Native Export protection RPC did not attest protection");
+      }
+    }),
     instructionList:input => request(async () => (await client.experimental.session.instructions.entry.list(input,requestOptions())).map(({key,value}) => ({key,value}))),
     instructionPut:input => request(() => client.experimental.session.instructions.entry.put(input,requestOptions())),
     instructionRemove:input => request(() => client.experimental.session.instructions.entry.remove(input,requestOptions())),
     prompt:input => request(async () => { const receipt=inboxItem(await client.session.prompt({sessionID:input.sessionID,id:input.id,text:input.text},requestOptions()));
       if (receipt.type !== "user") throw new AgentBindingError("Unexpected native admission receipt"); return receipt; }),
     inbox:input => request(async () => (await client.session.inbox.list(input,requestOptions())).map(inboxItem)),
-    history:input => request(async () => {
+    history:({exportTools,...input}) => request(async () => {
       const page = await client.message.list(input,requestOptions());
-      return {data:page.data.map(message),cursor:page.cursor.next == null ? {} : {next:page.cursor.next}};
+      return {data:page.data.map(item => message(item,exportTools === true)),cursor:page.cursor.next == null ? {} : {next:page.cursor.next}};
     }),
     active:() => request(() => client.session.active(requestOptions())),
     cancelInbox:input => request(() => client.session.inbox.cancel(input,requestOptions())),

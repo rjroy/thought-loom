@@ -6,7 +6,9 @@ import { startDaemon, type RunningDaemon } from "../src/daemon/runtime";
 import { ExecutionOwnerLease } from "../src/storage/execution-owner";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
 import { createLogger } from "../src/logging";
-import { ScriptedClient, config, drive, fixture, now, setup, status } from "./agentic-search-capability-fixture";
+import { drive, now, setup, status } from "./agentic-search-capability-fixture";
+import { NativeSearchClient, nativeReply, nativeSearchConfig } from "./agentic-search-native-client";
+import { EvolveNativeClient } from "./fixtures/evolve-native-client";
 import type { NativeSession, PublicClient } from "../src/agent/opencode-adapter";
 import { ConfiguredRunWorker } from "../src/agent/configured-worker";
 import { foreignKeyGroups, orderForeignKeyGroups, type ForeignKeyPart } from "./fixtures/sqlite-foreign-keys";
@@ -72,15 +74,23 @@ test("real runtime binds search setup to its registered owner before the native 
     db.run("UPDATE thought_titles SET title='Owned target',title_author='user' WHERE thought_id='target'");
     sealDailyReview(db);
     const captured: ({ execution_owner_id: string | null } | null)[] = [];
-    class OwnedClient extends ScriptedClient {
+    class OwnedClient extends EvolveNativeClient {
       override async sessionCreate(input: Parameters<PublicClient["sessionCreate"]>[0]): Promise<NativeSession> {
         captured.push(db.query("SELECT execution_owner_id FROM agent_bindings WHERE run_id=?").get(runId) as { execution_owner_id: string | null } | null);
         return super.sessionCreate(input);
       }
     }
-    const client = new OwnedClient(() => ({ version: 1, kind: "search-reply", reply: "Finished.", disposition: "done", sourceThoughtIds: [] }));
+    const token = "owned-provenance-callback-token-123456";
+    const client = new OwnedClient((path,body) => {
+      if (!daemon) throw new Error("Owned daemon unavailable");
+      return fetch(new URL(`/internal/opencode/v1${path}`,daemon.url),{method:"POST",
+        headers:{authorization:`Bearer ${token}`,"content-type":"application/json"},body:JSON.stringify(body)});
+    },async turn => {
+      const response = await turn.call("thoughtloom_submit_search_reply",{reply:"Finished.",disposition:"done",sourceThoughtIds:[]});
+      expect(response.status).toBe(200);
+    });
     daemon = await startDaemon({ dbPath: path, port: 0, credentials, agent: { service: { url: "http://127.0.0.1:44991" }, directory: "/tmp/opencode/owned-fixture",
-      model: { providerID: "fixture", id: "fixture-model" }, effort: { quick: null, standard: null, thorough: null } } }, () => {}, {
+      model: { providerID: "fixture", id: "fixture-model" }, effort: { quick: null, standard: null, thorough: null },exportTools:{callbackToken:token} } }, () => {}, {
       logSink: () => {}, startTimer(callback) { poll = callback; return () => { poll = undefined; }; },
       resolveAgentService: async () => ({ url: "http://127.0.0.1:44991" }), createPublicClient: () => client, now: () => sealedReviewNow,
     });
@@ -286,31 +296,40 @@ test("a real held lease supplies search setup and submission attribution before 
     let sequence = 0; const id = () => `fixture${String(++sequence).padStart(24, "0")}`;
     const { runId } = setup(db, new SqliteStore(db), id);
     const beforeSetup: ({ execution_owner_id: string | null } | null)[] = [];
-    class OwnedClient extends ScriptedClient {
+    class OwnedClient extends NativeSearchClient {
       override async sessionCreate(input: Parameters<PublicClient["sessionCreate"]>[0]): Promise<NativeSession> {
         beforeSetup.push(db.query("SELECT execution_owner_id FROM agent_bindings WHERE run_id=?").get(runId) as { execution_owner_id: string | null } | null);
         return super.sessionCreate(input);
       }
     }
-    const client = new OwnedClient(() => ({ version: 1, kind: "search-reply", reply: "Done.", disposition: "done", sourceThoughtIds: [] }));
-    worker = new ConfiguredRunWorker({ db, config, id, now, logger, executionOwner: lease,
+    const client = new OwnedClient(nativeReply("Done."));
+    worker = new ConfiguredRunWorker({ db, config:nativeSearchConfig, id, now, logger, executionOwner: lease,
       resolve: async () => ({ url: "http://127.0.0.1:44991" }), client: () => client });
+    client.connect(worker);
     await drive(worker, db, runId);
     expect(status(db, runId)).toBe("completed");
     expect(beforeSetup).toEqual([{ execution_owner_id: lease.id }]);
     expect(db.query("SELECT submit_owner FROM run_steps WHERE run_id=? AND position=0").get(runId)).toEqual({ submit_owner: lease.id });
     expect(db.query("SELECT id,database_identity,lease_protocol FROM execution_owners WHERE id=?").get(lease.id))
       .toEqual({ id: lease.id, database_identity: lease.databaseIdentity, lease_protocol: lease.leaseProtocol });
-  } finally { worker?.pause(); db.close(); lease.release(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { worker?.pause(); await worker?.drain(); db.close(); lease.release(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("an isolated worker without a lease never manufactures qualified setup or submission attribution", async () => {
-  await fixture(() => ({ version: 1, kind: "search-reply", reply: "Done.", disposition: "done", sourceThoughtIds: [] }), async (db, store, worker, _client, id) => {
-    const { runId } = setup(db, store, id); await drive(worker, db, runId);
+  const dir = mkdtempSync(join("/tmp/opencode","owner-unleased-search-")), db = new Database(join(dir,"owned.sqlite"));
+  let worker: ConfiguredRunWorker | undefined;
+  try {
+    migrate(db,logger); let sequence=0;
+    const id = () => `fixture${String(++sequence).padStart(24,"0")}`;
+    const { runId } = setup(db,new SqliteStore(db),id);
+    const client = new NativeSearchClient(nativeReply("Done."));
+    worker = new ConfiguredRunWorker({db,config:nativeSearchConfig,id,now,logger,resolve:async () => ({url:"http://127.0.0.1:44991"}),client:() => client});
+    client.connect(worker);
+    await drive(worker, db, runId);
     expect(status(db, runId)).toBe("completed");
     expect(db.query("SELECT execution_owner_id FROM agent_bindings WHERE run_id=?").get(runId)).toEqual({ execution_owner_id: null });
     const step = db.query("SELECT submit_owner FROM run_steps WHERE run_id=? AND position=0").get(runId) as { submit_owner: string | null } | null;
     expect(step?.submit_owner).toBeTruthy();
     expect(db.query("SELECT id FROM execution_owners WHERE id=?").get(step?.submit_owner ?? "")).toBeNull();
-  });
+  } finally { worker?.pause(); await worker?.drain(); db.close(); rmSync(dir,{recursive:true,force:true}); }
 });

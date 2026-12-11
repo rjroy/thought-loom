@@ -18,6 +18,7 @@ const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
 const frozenBytes = new Uint8Array(Buffer.from("efbbbf436166c3a90d0ae6bca2e5ad970d0a", "hex"));
 const frozenStepColumns = "rowid,run_id,position,prompt_id,input,state,native_state,envelope_json,result_json,submit_owner";
 const frozenRunColumns = "rowid,id,kind,status,session_id,prompt_id,created_at,generation,input_thought_id,weave_subject_id,weave_trigger_id,cancellation_state";
+const frozenBindingColumns = "rowid,run_id,session_id,service_url,directory,model_json,permissions_json,protocol_version,execution_owner_id";
 
 function seedFrozen(db: Database): void {
   db.exec(readFileSync(new URL("./fixtures/pre-media-schema.sql", import.meta.url), "utf8"));
@@ -65,11 +66,17 @@ function seedFrozen(db: Database): void {
 }
 
 function preserved(db: Database, excludeNewMedia = false) {
+  const bindingColumns = db.query<{name:string},[]>("PRAGMA table_info(agent_bindings)").all();
+  if (bindingColumns.some(column => column.name === "installation_id")) {
+    expect(db.query("SELECT run_id,installation_id FROM agent_bindings ORDER BY rowid").all())
+      .toEqual([{run_id:"legacy-weave",installation_id:null}]);
+  }
   return frozenTables.map(table => {
     const where = !excludeNewMedia ? "" : table === "thoughts" ? " WHERE id!='media-root'" :
       ["thought_titles", "thought_source_seals"].includes(table) ? " WHERE thought_id!='media-root'" : "";
-    // Explicitly retain every predecessor run and step column.
-    const columns = table === "run_steps" ? frozenStepColumns : table === "runs" ? frozenRunColumns : "rowid,*";
+    // Explicitly retain every predecessor run, step and binding column.
+    const columns = table === "run_steps" ? frozenStepColumns : table === "runs" ? frozenRunColumns :
+      table === "agent_bindings" ? frozenBindingColumns : "rowid,*";
     return { table, rows: db.query(`SELECT ${columns} FROM ${quote(table)}${where} ORDER BY rowid`).all(),
       fks: foreignKeyGroups(db,table) };
   });

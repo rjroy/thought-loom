@@ -50,6 +50,13 @@ try {
   if (!child.pid) throw new Error("Missing owned child PID");
   console.log(JSON.stringify({ event: "ready", pid: child.pid }));
   if (mode === "normal") {
+    let released = false;
+    for (let i = 0; i < 250; i++) {
+      try { await access(join(root, "normal-release")); released = true; break; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      await Bun.sleep(10);
+    }
+    if (!released) throw new Error("normal fixture release timed out");
     await lifecycle.cleanup();
   } else await new Promise<void>(() => {});
 } finally {

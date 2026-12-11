@@ -7,16 +7,22 @@ import { AgentBindingError, AgentUncertainError, OpenCodeAdapter, type AgentBind
 import { normalizeBinding } from "../src/agent/binding";
 import { AgentSessionMissingError } from "../src/agent/errors";
 import { importBusy, MarkdownImportWorker } from "../src/agent/import-worker";
+import { exportToolAgent, exportToolPermissions } from "../src/domain/export-tools";
 import { partitionMarkdown, prepareMarkdown } from "../src/domain/markdown-import";
+import { nativeWorkflowAgents, nativeWorkflowPermissions } from "../src/domain/native-workflow-tools";
 import { RunFenceError, RunService, type NativeDispatcher } from "../src/domain/run";
 import { SqliteAgentBindings } from "../src/storage/agent-binding";
 import { SqliteAgenticExports } from "../src/storage/agentic-export";
 import { SqliteCapabilityDispatcher } from "../src/storage/capability";
 import { SqliteMarkdownImports } from "../src/storage/markdown-import";
+import { admitNativeWorkflowTools } from "../src/storage/native-workflow-tools-schema";
+import { searchToolNames } from "../src/storage/search-tool-actions";
+import { SqliteWeaveEvolveToolActions } from "../src/storage/weave-evolve-tool-actions";
 import { SqliteRunRepository } from "../src/storage/run";
 import { SqliteRunProtocolRepository } from "../src/storage/run-protocol";
 import { SqliteRunOperations } from "../src/storage/run-operations";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
+import { immediate } from "../src/storage/transaction";
 
 const quiet = { verbose: () => {}, info: () => {}, warning: () => {}, error: () => {} };
 const binding: AgentBinding = { sessionId: "fixture-session", serviceUrl: "http://127.0.0.1:44999", location: { directory: "/owned" }, model: { providerID: "fixture", id: "fixture" }, permissions: [{ action: "*", resource: "*", effect: "deny" }], protocolVersion: 1 };
@@ -74,29 +80,38 @@ function prepared(imports: SqliteMarkdownImports, text = "Owned café source") {
 test("native-tool bindings allow Weaver/Evolve but storage refuses allow for Search, export and import", async () => owned(async ({ db, imports, bindings, runs, sources }) => {
   // The positive control must succeed first: global rejection of every allow binding is not a restricted-kind guard.
   const allowed = normalizeBinding({ ...binding, permissions: [{ action: "*", resource: "*", effect: "allow" }] });
-  expect(allowed.permissions).toEqual([{ action: "*", resource: "*", effect: "allow" }]);
   const store = new SqliteStore(db);
   store.saveThought({ id: "policy-root", text: "test-owned policy context", title: null, author: "user", kind: "captured-original", createdAt: sources.now(), origin: "fixture", parentId: null, sourceIds: [] });
   const service = new RunService({ repository: runs, dispatcher: { submit: async () => {}, observe: async () => "running" }, ...sources });
   const weave = new SqliteRunOperations(db, sources).admitWeave("user", { subjectId: "policy-root", triggerId: "policy-trigger" });
   const evolve = service.admit("user", "evolve", { parentId: "policy-root", text: "test-owned contribution" }).run;
-  for (const run of [weave, evolve]) {
-    const actual = { ...allowed, sessionId: run.sessionId };
+  const actions = new SqliteWeaveEvolveToolActions(db,sources);
+  for (const [run,workflowAgent] of [[weave,nativeWorkflowAgents.weave],[evolve,nativeWorkflowAgents.evolve]] as const) {
+    const tools = actions.tools(run);
+    expect(tools.length).toBeGreaterThan(0);
+    immediate(db, () => admitNativeWorkflowTools(db,run.id,tools,true));
+    const actual = { ...binding, sessionId: run.sessionId,workflowAgent,permissions:nativeWorkflowPermissions(tools,true) };
+    expect(actual.permissions[0]).toEqual({ action: "*", resource: "*", effect: "allow" });
     bindings.bind(run.id, actual, service.claim(run.id));
     expect(bindings.get(run.id)).toEqual(actual);
   }
   const sessions = store.searchSessions(sources), session = sessions.create("user", "policy-session", {}).session;
   const composer = sessions.openComposer("user", session.id);
-  const search = sessions.admitTurn("user", session.id, "policy-turn", { text: "find existing thinking", startingThoughtIds: [],
+  const searchView = sessions.admitTurn("user", session.id, "policy-turn", { text: "find existing thinking", startingThoughtIds: [],
     requestClock: { at: sources.now(), timeZone: "UTC" }, composerId: composer.composerId, contextToken: composer.contextToken }).run;
+  const search = runs.get(searchView.id);
+  if (!search) throw new Error("Expected admitted search run");
   const exported = new SqliteAgenticExports(db, sources).admit("user", { request: "test-owned report request" });
-  for (const runId of [search.id, exported.id]) {
-    const run = runs.get(runId);
-    if (!run) throw new Error("Expected owned restricted run");
+  immediate(db, () => admitNativeWorkflowTools(db,search.id,searchToolNames,false));
+  const restricted: readonly (readonly [typeof search,AgentBinding])[] = [
+    [search,{...binding,sessionId:search.sessionId,workflowAgent:nativeWorkflowAgents.search,permissions:nativeWorkflowPermissions(searchToolNames,false)}],
+    [exported,{...binding,sessionId:exported.sessionId,exportAgent:exportToolAgent,permissions:exportToolPermissions}],
+  ];
+  for (const [run,denied] of restricted) {
     const claim = service.claim(run.id);
-    expect(() => bindings.bind(run.id, { ...allowed, sessionId: run.sessionId }, claim)).toThrow(AgentBindingError);
+    expect(() => bindings.bind(run.id, {...denied,permissions:allowed.permissions}, claim)).toThrow(AgentBindingError);
     expect(bindings.get(run.id)).toBeNull();
-    const denied = { ...binding, sessionId: run.sessionId };
+    expect(denied.permissions[0]).toEqual({ action: "*", resource: "*", effect: "deny" });
     bindings.bind(run.id, denied, claim);
     expect(bindings.get(run.id)).toEqual(denied);
   }

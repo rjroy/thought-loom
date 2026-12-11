@@ -2,7 +2,7 @@
 
 [Start here](../README.md) · [Server startup](server-startup.md) · [Database schema](database-schema.md) · [Testing](testing.md)
 
-This is the loopback Hono API. Route definitions are in [`src/daemon/app.ts`](../src/daemon/app.ts); business creation and title rules live in [`creation.ts`](../src/domain/creation.ts) and [`title.ts`](../src/domain/title.ts). There is no version prefix. Configured agents run asynchronously; HTTP admission is not model completion.
+This is the loopback Hono API. Route definitions are in [`src/daemon/app.ts`](../src/daemon/app.ts); business creation and title rules live in [`creation.ts`](../src/domain/creation.ts) and [`title.ts`](../src/domain/title.ts). Public routes have no version prefix. Configured agents run asynchronously; HTTP admission is not model completion.
 
 ## Authentication
 
@@ -12,7 +12,7 @@ Every request requires:
 Authorization: Bearer <configured-role-token>
 ```
 
-The daemon compares the credential with `THOUGHTLOOM_USER_TOKEN` or `THOUGHTLOOM_AI_TOKEN` and assigns the corresponding role. Body fields, query parameters, and `x-role` headers cannot select or elevate that role.
+On public routes, the daemon compares the credential with `THOUGHTLOOM_USER_TOKEN` or `THOUGHTLOOM_AI_TOKEN` and assigns the corresponding role. Body fields, query parameters, and `x-role` headers cannot select or elevate that role. The private [OpenCode session callback](#opencode-session-tool-callback) and [legacy callbacks](#private-opencode-workflow-callback) use separate credentials that have neither role.
 
 These are server-side service credentials, not user accounts. The browser client calls through Next.js; neither credential belongs in browser code. No permissive CORS access is enabled.
 
@@ -255,7 +255,7 @@ Thought attribution also supports `author:'source'`, `kind:'imported-original'`,
 
 Retained media originals are the other source variant: `author:'source'`, `kind:'media-original'`, `text:null`, `origin:'media-import'`, `parentId:null`, `sourceIds:[]`. Their required `mediaSource` is `{id,name,mimeType,byteLength,fileAuthorship:'unverified',clarification,clarificationAuthor}`. Clarification is exact nonblank user wording or null, with `clarificationAuthor:'user'` exactly when present, otherwise null. An absent title uses the display filename, not invented thought text. Ordinary/scoped/inspection reads, nested search context and saved-search thought previews hydrate this variant with the same visibility rules; rejecting a source hides its descriptor from AI access, including through an active descendant's provenance.
 
-The [media import routes](#retained-media-import-and-source-inspection) retain and validate originals, admit normal weaving and support inspection/download/retry. `/thoughts` creation commands still create textual thoughts only. Daemon startup connects the private store, [bounded validators](server-startup.md#internal-media-validation) and normal Weaver/Evolve [shared-file path resolver](server-startup.md#retained-media-and-shared-filesystem). Paths are private model context, not public Thought or capability-result fields. Search and Agentic Export read eligible descriptors/clarification, not originals; Markdown whole-document exclusion is unchanged. The Next.js client implements media upload through its server boundary, decodes media descriptors and displays clarification and processing/recovery controls. Original download is explicit; the client does not render original binaries inline. See the [web workflow](server-startup.md#image-and-pdf-import-workflow), [agreement](../.lore/context/media-import.md) and [storage contract](database-schema.md#media-source-storage-foundation).
+The [media import routes](#retained-media-import-and-source-inspection) retain and validate originals, admit normal weaving and support inspection/download/retry. `/thoughts` creation commands still create textual thoughts only. Daemon startup connects the private store, [bounded validators](server-startup.md#internal-media-validation) and normal Weaver/Classic Evolve [shared-file path resolver](server-startup.md#retained-media-and-shared-filesystem). Paths can enter private model context and scoped native tool results, not public Thought or API fields. Search and Agentic Export read eligible descriptors/clarification, not originals; Markdown whole-document exclusion is unchanged. The Next.js client implements media upload through its server boundary, decodes media descriptors and displays clarification and processing/recovery controls. Original download is explicit; the client does not render original binaries inline. See the [web workflow](server-startup.md#image-and-pdf-import-workflow), [agreement](../.lore/context/media-import.md) and [storage contract](database-schema.md#media-source-storage-foundation).
 
 A response has a nonempty, unique association list; a fallback has exactly one associated thought. Shared text is retained once. The state field describes that retained output. A completed Evolve reply links to its issued developments in order, or uses the admitted contribution as fallback when no separate development was recorded. Machine protocol envelopes and malformed output are not conversational replies.
 
@@ -314,7 +314,7 @@ These are user-only daemon routes, separate from Classic Evolve. AI credentials 
 | --- | --- |
 | `POST /evolve-sessions` | `{anchorThoughtId}` creates a new workspace and returns `201 {session}`. Missing or rejected anchors return `404`. Each call creates a fresh session. |
 | `GET /evolve-sessions/:id` | With `limit=1..20` and optional `before=<turnId>`, returns `{session,turns,nextBefore}`. Without query parameters, the legacy read returns all `{session,turns}` with full receipts in admission order. Missing session returns `404`. Both are explicit user inspection, including retained dialogue after rejection; neither is an AI context read. |
-| `POST /evolve-sessions/:id/turns` | `{parentId,text,expectedContinuationThoughtId?}` and `Idempotency-Key` admit a message and, when configured, its run in the same commit. Returns `201 {receipt,turn,run}` or `200` on exact replay with the same receipt and current turn/run state. Optional `view=receipt` requests bounded recovery metadata. |
+| `POST /evolve-sessions/:id/turns` | `{parentId,text,expectedContinuationThoughtId?}` and `Idempotency-Key` admit a message and, when a workflow transport is configured, its run in the same commit. Returns `201 {receipt,turn,run}` or `200` on exact replay with the same receipt and current turn/run state. Optional `view=receipt` requests bounded recovery metadata. |
 | `GET /evolve-sessions/:id/turns/by-key/:key` | Returns `{receipt,turn,run}` or `404`. Optional `view=receipt` requests the same bounded recovery metadata without writing. A missing result does not prove an earlier delayed request cannot commit. |
 | `PUT /evolve-sessions/:id/continuation` | `{thoughtId,expectedContinuationThoughtId?}` returns `200 {session}`. Select the active anchor or a confirmed active save from this session; merely opening a thought does not change continuation. |
 | `GET /evolve-sessions/:id/turns/:turnId/saves` | With required `limit=1..20` and optional `after=<thoughtId>`, returns `{saves,nextAfter}` in receipt order. Missing session or turn returns `404`. |
@@ -335,11 +335,11 @@ Use `expectedContinuationThoughtId` to opt into conditional writes. On Send it m
 
 Keys contain 1–128 ASCII letters, digits, `.`, `_`, `:`, or `-`, excluding `.` and `..`. Text and IDs must be nonempty, well-formed Unicode without NUL and are compared without normalizing. Send limits user text to 4096 UTF-8 bytes; Keep accepts up to 16384. HTTP caps encoded bodies separately (send 28672 bytes, Keep 102400, other JSON 4096). Exact keyed replay precedes current eligibility checks; changed input returns `409 idempotency-conflict`. New work needs the normally visible anchor and selected parent (`404` if missing/rejected). Another active configured turn blocks send and continuation selection with `409 turn-active`. An unrelated or incorrect parent returns `409 invalid-continuation`. New Keep from an ineligible source exchange or for an unverified passage returns `409 invalid-passage`; existing receipts remain available by key and exact replay.
 
-Use `GET /runs/:id` and `POST /runs/:id/stop` for the configured run. The run uses `kind:'evolve'`, reports automatic `confirmedThoughtIds`, and always has `responseId:null` in this mode. Stop fences subsequent publication while retaining confirmed saves, and does not establish that the native service has stopped. Rejecting a recalled save makes both its original source turn and the turn that saved it ineligible, and fences active runs that consumed either, even if the saving turn was interrupted. Private user transcript inspection is not AI context authority.
+Use `GET /runs/:id` and `POST /runs/:id/stop` for the configured run. The run uses `kind:'evolve'`, reports automatic `confirmedThoughtIds`, and always has `responseId:null` in this mode. `thoughtloom_save_idea` can confirm an early save, while `thoughtloom_submit_ideas_reply` stages the reply and its selections until successful owned settlement. Ordinary assistant text cannot publish either. Stop fences subsequent publication while retaining confirmed saves; it does not establish that the native service has stopped. Rejecting a recalled save makes both its original source turn and the turn that saved it ineligible, and fences active runs that consumed either, even if the saving turn was interrupted. Private user transcript inspection is not AI context authority.
 
 ## Agentic search sessions
 
-All routes below are user-only; AI credentials receive `403`. Only fresh turn admission requires agent configuration. All responses, including authentication failures, are `Cache-Control: private, no-store`. The metadata routes expose no conversation text or composer context. The [conversational search web client](server-startup.md#conversational-search) uses fixed Next.js server boundaries; the browser never calls the daemon directly. See [`search-session-routes.ts`](../src/daemon/search-session-routes.ts) and the [isolated walkthrough](testing.md#isolated-agentic-search-walkthrough).
+All routes below are user-only; AI credentials receive `403`. Only fresh turn admission requires a configured [OpenCode workflow transport](server-startup.md#native-opencode-workflow-integration). All responses, including authentication failures, are `Cache-Control: private, no-store`. The metadata routes expose no conversation text or composer context. The [conversational search web client](server-startup.md#conversational-search) uses fixed Next.js server boundaries; the browser never calls the daemon directly. See [`search-session-routes.ts`](../src/daemon/search-session-routes.ts). Keyword `GET /search` does not require any agent.
 
 | Method | Path | Contract |
 | --- | --- | --- |
@@ -374,7 +374,9 @@ Thought previews use the full Thought union, including a media descriptor when e
 
 `POST /search-sessions/:id/turns` requires an `Idempotency-Key` and JSON `{text,requestClock:{at,timeZone},composerId,contextToken,startingThoughtIds?,effort?,contextMode?}`. `requestClock.at` must be an offset-bearing timestamp consistent with its IANA zone; it is the user's intent anchor, not a daemon record timestamp. Effort is `quick`, `standard` (default) or `thorough`; context mode is `continue` (default) or `restart`. The daemon assigns all run/message/native IDs and record times. A fresh admission returns `201`, exact replay `200`; both return only `{receipt,run,session}`, never message text, token, native binding or tool output. `receipt` is `{searchSessionId,runId,userMessageId,admittedAt}`; `run` has the search control fields above.
 
-`GET /search-sessions/:id/turns/by-key/:requestKey` returns that control-only view or `404` for an absent/deleted owner. An exact replay resolves before checking current composer, active turn or configuration; changed payload under the same key is `409 idempotency-conflict`, and a new key with active work is `409 turn-active`. Fresh turns require configured agents and otherwise return `503 agents-not-configured` before admission or ID allocation. Known replay, by-key, Check and Stop work without current agent configuration. Configuration is checked, not service connectivity: an unavailable configured service leaves admitted work queued/uncertain. After admission the existing bounded supervisor is notified; no native call occurs in the handler.
+The daemon retains effort in immutable turn intent. For paired Search it does not override OpenCode's model or variant; only the legacy guarded Search transport uses the configured effort-to-variant mapping.
+
+`GET /search-sessions/:id/turns/by-key/:requestKey` returns that control-only view or `404` for an absent/deleted owner. An exact replay resolves before checking current composer, active turn or configuration; changed payload under the same key is `409 idempotency-conflict`, and a new key with active work is `409 turn-active`. Without a configured workflow transport, a fresh turn returns `503 agents-not-configured` before admission or ID allocation. Known replay, by-key, Check and Stop remain available. Configuration is checked, not service connectivity: an unavailable configured service can leave work queued or uncertain. The handler notifies the supervisor without calling OpenCode. Each admitted turn has one native prompt; `thoughtloom_submit_search_reply` stages its reply for successful owned settlement. Assistant-authored JSON is not an alternative.
 
 A permanently restore-fenced composer cannot authorize a new turn, even with its still-valid token (`409 context-changed`); known exact turn-key replay still resolves first. Saved sessions are not globally fenced, so a fresh composer remains available under ordinary admission rules. Local Delete uses the existing retention boundary, retaining permanent fences and old cleanup evidence without creating a new native certificate for historical runs.
 
@@ -382,7 +384,9 @@ A permanently restore-fenced composer cannot authorize a new turn, even with its
 
 Search-session requests and known search-run Check/Stop accept optional `X-Thoughtloom-Client-Time` and `X-Thoughtloom-Client-Zone` **together**. The time must be a full ISO timestamp with `Z` or numeric offset matching the IANA zone; a missing partner, ambiguous/duplicate header or invalid calendar/zone/offset gives `400 invalid-search-request`. Large valid skew is accepted. User authentication precedes validation. Direct API clients can omit both headers; turn `requestClock` remains mandatory and is the immutable original intent anchor.
 
-The daemon stamps a valid header sample with its own receipt time and keeps at most 128 transient active-run associations. It records an admitted turn's sample after commit and before waking the existing supervisor; later polls can update the in-memory sample without a SQL write or model call. Owner/session/native identity and current execution generation are checked before the configured worker can use it. New turns never inherit a prior run's sample. At a normal initial or due successor preparation boundary, the worker may attach the latest available pair; already prepared input and exact replay keep their original bytes. Stop and successful local Delete forget affected associations; eviction, restart or absence of a fresh sample falls back to the last retained report, not an invented current user clock. A reported client/daemon difference includes unknown transit delay and does not change record timestamps. The web client forwards fresh paired clock headers through Next.js while retaining the original turn `requestClock` for uncertain-admission reconciliation.
+The daemon stamps a valid header sample with its own receipt time and keeps at most 128 transient active-run associations. It records an admitted turn's sample after commit and before waking the existing supervisor; later polls can update the in-memory sample without a SQL write or model call. Owner/session/native identity and current execution generation are checked before the configured worker can use it. New turns never inherit a prior run's sample. Stop and successful local Delete forget the affected associations. The web client forwards paired clock headers through Next.js while retaining the original turn `requestClock` for uncertain-admission reconciliation.
+
+The initial prepared prompt includes the frozen intent anchor and labeled clock observations. The [legacy guarded transport](#native-search-clock-context) can also attach refreshed observations to an eligible model request; the ordinary plugin does not intercept provider traffic to do this. Checking status, receiving a browser sample or observing remote execution does not request a model step.
 
 ## Search: `GET /search`
 
@@ -447,7 +451,7 @@ bun run api --role user POST /exports/simple '{"rootId":"<thought-id>","count":2
 
 ## Agentic export
 
-All Agentic export routes are user-only. AI credentials receive `403` and missing credentials receive `401`. Responses, including failures, use `Cache-Control: private, no-store`.
+The public Agentic Export routes are user-only. AI credentials receive `403` and missing credentials receive `401`. Responses, including failures, use `Cache-Control: private, no-store`.
 
 ### History and local deletion
 
@@ -469,23 +473,101 @@ Use `POST /runs/:id/stop` before deleting active work, then wait for cancellatio
 {"request":"Gather the recorded arguments about this approach","effort":"thorough"}
 ```
 
-Returns `201 {run}` using the run-status shape below. Missing agent configuration returns `503` before admitting a run or intent. A configured but unavailable service leaves work queued for execution, not falsely completed. Poll `GET /runs/:id`; use the existing Stop command to interrupt it.
+Returns `201 {run}` using the run-status shape below. Missing workflow configuration returns `503 {"error":"Agentic Export requires a configured native OpenCode integration"}` before admitting a run or intent, even with ordinary service/model settings present. Configuration is not a remote readiness check. A configured but unreachable service can leave work queued. For the paired transport, the daemon reserves the session before creation and verifies the binding before sending prompt content. Poll `GET /runs/:id`; use the existing Stop command to request interruption.
 
-Effort selects the corresponding server-configured native model variant. It does not impose application turn, token, cost, search-count or note-count quotas. The selected model/variant is bound to the run; restart does not replace it with changed configuration.
+The daemon retains effort in immutable export intent. For paired Export it does not override OpenCode's model or variant. On the legacy guarded transport it selects the configured variant for the saved binding; restart does not replace that binding. Effort does not impose application turn, token, cost, search-count or note-count quotas.
 
 The agent investigates existing, AI-eligible thinking through read/search capabilities only. It cannot create thoughts, change titles or connections, reject/restore material, or schedule new development. Structured source IDs must identify fully read, currently eligible thoughts before publication. For a media source, this is a descriptor/clarification read, not a binary read. The report appends validated IDs, titles (including media filename fallback) and thought attribution; arbitrary prose and body links remain model text, not independently fact-checked evidence.
 
+Export uses one owned prompt with restricted application tools. OpenCode delivers tool results in the native conversation, not through successor user prompts. On the paired path, citations require a durable full-read witness from the same run and current eligibility, not evidence that a specific provider request received the result. Export completes only after `thoughtloom_submit_report` stages the report and the owned native turn settles with a publishable final finish (`stop`). Final assistant text is not the report, and staged Markdown is not downloadable.
+
+A definitively terminal owned turn with a nonpublishable final finish (for example, `length`) settles as `failed`, even if a report was staged. Successful terminal idle without a submission also fails. Missing or ambiguous terminal evidence remains `uncertain`; it does not prove failure. Neither outcome retries the prompt or publishes a report. Stop remains a separate action that fences publication. Predecessor Export runs without native-tool ownership are retained for history and applicable Stop, not converted, executed, or replayed. Old guarded bindings retain their separate transport. Previously published reports and Simple Export are unchanged.
+
 ### Download: `GET /exports/agentic/:runId`
 
-**Role:** user. No query parameters. A completed artifact returns `200 text/markdown`. Missing or non-export runs return `404`; queued, running, uncertain, interrupted or failed runs return `409` rather than partial machine output. AI callers receive `403` for admission and download.
+**Role:** user. No query parameters. A completed artifact returns `200 text/markdown`. Missing or non-export runs return `404`; queued, submitting, running, uncertain, interrupted or failed runs return `409` rather than partial machine output. AI callers receive `403` for admission and download.
 
-Historical artifacts are retained for deliberate user download, including after later source rejection. They are not indexed as thoughts or made available through AI capabilities. Rejection or Stop during investigation fences further work and publication; already-sent native context cannot be withdrawn retroactively.
+Historical artifacts are retained for deliberate user download, including after later source rejection. They are not indexed as thoughts or made available through AI capabilities. Rejection or Stop during investigation fences further Thoughtloom work and publication. Already-sent native context cannot be withdrawn; OpenCode may reuse text it already received in ordinary history.
 
 ```sh
 bun run api --role user POST /exports/agentic '{"request":"Summarize the existing thinking about search","effort":"quick"}'
 bun run api --role user GET '/runs/<run-id>'
 bun run api --role user GET '/exports/agentic/<run-id>'
 ```
+
+## OpenCode session tool callback
+
+`POST /internal/opencode/v1/session-tool-call` is a private plugin-to-daemon callback mounted by [`nativeTools`](server-startup.md#native-opencode-workflow-integration), not a browser or public-role API. Every response from the handler uses `Cache-Control: private, no-store`. The bearer selects the configured installation and either managed or standalone read-only authority. Neither bearer grants a public role.
+
+The daemon omits model, variant and agent overrides when creating a paired managed session and submitting its prompt. OpenCode resolves its normal defaults at prompt time. The resulting model and agent are not part of Thoughtloom's ownership or permission checks.
+
+The request body has exactly `sessionId`, `tool` and `arguments`. For example, with synthetic IDs:
+
+```json
+{"sessionId":"ses_000000000000AbCdEf01234567","tool":"thoughtloom_read_thought","arguments":{"id":"example-thought"}}
+```
+
+Use `application/json` (optional UTF-8 charset) without query parameters or duplicate keys. `sessionId` and `tool` are 1–256 printable ASCII characters excluding spaces; `arguments` is an object. `thoughtloom_read_thought` requires exactly one nonblank string `id` of at most 4096 UTF-8 bytes. The body limit is 2 MiB. The plugin obtains the session ID from OpenCode's executor context (`sessionID`), never from model-supplied arguments. There is no installation ID, prompt ID, provider request ID, message ID or tool occurrence ID in the body.
+
+| Authorization | Scope and response |
+| --- | --- |
+| `Authorization: Bearer <nativeTools.callbackToken>` | A live binding for the paired installation and exact session gets its current named application grants and scoped reads. Production success is `200 {"content":"..."}` with the tool result string. Any call in that active session shares the current scope, even if it comes from a direct continuation; a different session (including a fork or child) does not inherit it. Pending, uncertain or closed work cannot gain authority by reusing a session ID. |
+| `Authorization: Bearer <nativeTools.standaloneToken>` | Requires explicit `standaloneReads:true`, a recognized ordinary OpenCode 2.5.1 session ID, and a successful ownership lookup with no matching binding or ownership record for that session ID. The current standalone capability is only `thoughtloom_read_thought`, returning `200 {id,text}` for an eligible textual thought. It provides no listing, retained-original file access, writes or completion authority. |
+
+Reserved, retained, ambiguous or unavailable ownership cannot authorize standalone access. The plugin tries the standalone credential only after a definite managed `403` for a registered read, never after an uncertain transport failure or for an effect. The daemon still rechecks standalone eligibility. Rejected material cannot be freshly disclosed through either path; this does not clear OpenCode history or prevent it from resending previously delivered text.
+
+Invalid/missing credentials return `401`; malformed input returns `400`; oversized bodies return `413`. Unsupported tools, refused scope/authority, unavailable standalone material and failed ownership checks return an opaque `403`. The response limit is 1 MiB of encoded JSON. Managed tools can return structured application refusals inside `content`; `200` alone does not mean an effect committed or a staged publication became final. An uncertain outcome does not authorize a retry of an effect.
+
+<a id="private-opencode-export-callback"></a>
+
+### Private OpenCode workflow callback
+
+**Legacy guarded transport only; not a new setup contract.** `exportTools` still mounts these separate callbacks for the older guarded plugin and unpaired native-tool bindings. The ordinary plugin does not call them and the legacy bearer cannot authorize the session callback. All responses, including errors, are `Cache-Control: private, no-store`. Use `Authorization: Bearer <exportTools.callbackToken>`; missing/wrong credentials, including either public role token, return `401`. The callback bearer grants no access to public routes and is never part of prompts or tool arguments.
+
+| POST path | Exact JSON body | Successful response |
+| --- | --- | --- |
+| `/internal/opencode/v1/dispatch` | `{sessionId}` | `200 {state}` with `unbound`, `inactive`, or `prepared`; or `200 {state:"active",promptId,inputSha256,agent,tools,nativeTools?}`. `nativeTools`, when present, is `true`. No thought text. |
+| `/internal/opencode/v1/model-context` | `{sessionId,promptId,requestId,results}`; `results` is an array of `{messageId,toolCallId,contentSha256}`. | Authorizes the attested outgoing model request and its recorded result set. `200 {clockContext}` only for an eligible [native Search clock attachment](#native-search-clock-context), otherwise `204` without a body. |
+| `/internal/opencode/v1/tool-call` | `{sessionId,promptId,requestId,messageId,toolCallId,tool,arguments}` | `200 {content}`; `content` is the exact result string to return to OpenCode, not a string to parse and reserialize. |
+
+`prepared` is read-only and permits `thoughtloom_export.protect_session({sessionId})` to durably register the managed root. The daemon requires its `{}` acknowledgment and rechecks the saved root, owner, transport marker, named profile and exact session tool policy before sending private guidance or prompt content. `active` requires durable submission intent and live ownership. Its `inputSha256` is the lowercase SHA-256 hex digest of the exact UTF-8 input; `tools` contains only the allowed Thoughtloom names, or is empty after staging. An `unbound` lookup grants no tool access and does not clear a native protection record. The plugin must verify native request and call origin; a matching user message alone is not sufficient.
+
+| Named profile | Completion tool | Other authority |
+| --- | --- | --- |
+| `thoughtloom-weaver` | `thoughtloom_complete_weave` | Purpose-scoped Thoughtloom reads and writes; eligible operator tools. Title-only and connection-only jobs have narrower application tools than interpretation. |
+| `thoughtloom-evolve` | `thoughtloom_complete_evolve` | Scoped reads and authorized title, development and connection tools; eligible operator tools. |
+| `thoughtloom-ideas` | `thoughtloom_submit_ideas_reply` | `thoughtloom_save_idea`; eligible operator tools, but no general Thoughtloom reads or Classic Evolve writes. |
+| `thoughtloom-search` | `thoughtloom_submit_search_reply` | Scoped search, read, discovery and time tools; no operator tools or library writes. |
+| `thoughtloom-export` | `thoughtloom_submit_report` | The read tools below; no operator tools or library writes. |
+
+Managed workflows execute one owned prompt. The private broker records request authorization and exact occurrence receipts; successful owned settlement is required to publish the staged result. Confirmed non-publication effects, such as a discovery or an early save, can survive a later failure. Historical records are readable through their public contracts but prepared or dispatched legacy prompts cannot be converted or replayed. Markdown import segmentation does not use these callbacks.
+
+`model-context` rechecks current eligibility of all material previously exposed to the run, including snippets, and validates the digests of intact prior tool results actually present in this request. A result digest covers the exact UTF-8 tool content. Stopped or restore-fenced runs, runs with ineligible context, and missing or conflicting execution identities cannot receive context.
+
+#### Native Search clock context
+
+On the legacy `model-context` callback, the daemon attaches a clock refresh only to an already-occurring, authorized `thoughtloom-search` model request, when more than one hour has elapsed since the last attachment or a backwards clock discontinuity is detected. There is no clock timer, additional native user prompt or change to the original input or tool results. The old guarded plugin adds a validated attachment as system context to that outgoing provider request only, not to the stored native conversation.
+
+- `clockContext.requestAnchor` is `{clock:{at,timeZone},daemonObservedAt}`: the original `requestClock` paired with the daemon admission instant.
+- `clockContext.observedNow` contains the reported `clock:{at,timeZone}`, its `daemonObservedAt` receipt time, and `daemonNow` at attachment. `source` is `latest` when using an available scoped observation, or `last-reported` when using the last retained sample. `ageMs` is the elapsed wall time since receipt, or `null` if the daemon time precedes the receipt. `clientMinusDaemonMs` uses that receipt instant and has `offsetBasis:"apparent-including-transit-delay"`; `backwardClockDiscontinuity` flags a detected reversal.
+
+A refresh is observational data: it is not a live reading of the user's clock, verified synchronization, or authority to re-anchor relative phrases or change record times. A still-eligible exact retry of the same lease returns its recorded attachment or original `204` without sampling again, even after cache loss or daemon restart. Changed witnesses or tool authority, Stop, and loss of eligibility still deny the retry. A committed attachment records issuance, not proof of provider delivery or settlement; it does not authorize resending the model request. See the [native workflow journal](database-schema.md#native-workflow-tool-journal) for persistence and restore behavior.
+
+#### Export-specific tools and citations
+
+On the legacy callback, only a full thought read present in the submitting request's verified context can support a citation. Search snippets and related connection/response reads do not qualify; neither does a parallel read issued by the same model request. A dropped or altered read result does not count. On the paired path the same tool names and argument shapes are used, but citation authority is the current run's accepted full-read witness, not provider-request attestation.
+
+| Tool | Exact `arguments` | Effect |
+| --- | --- | --- |
+| `thoughtloom_search` | `{query}` | Existing AI-scoped candidate snippets. |
+| `thoughtloom_read_thought` | `{id}` | Existing scoped full thought or no result. |
+| `thoughtloom_read_connection` | `{id}` | Eligible connection or no result; no full thought-read witness. |
+| `thoughtloom_read_response` | `{id}` | Eligible response or no result; no full thought-read witness. |
+| `thoughtloom_submit_report` | `{markdown,sourceThoughtIds}` | Stages one Markdown report. Source IDs must be unique; an honest no-findings report may use an empty array. |
+
+An accepted submission returns the content `{"ok":true,"status":"report_staged"}` (JSON key order is not an argument contract). An attributable, recoverable refusal returns `200` with content encoding `{ok:false,code}`, where `code` is `invalid_arguments`, `citation_not_eligible`, `report_already_staged`, or `result_too_large`. It has no effect and grants no citation evidence. An exact eligible retry reuses the original result and never repeats an effect. If arguments cannot be represented as canonical JSON (for example, a number that decodes as Infinity), retrying that refusal requires the same callback body bytes. A request after staging can still be authorized to let the native model finish, but gets no new tools. A frozen, restored, missing or conflicting execution identity is denied with an opaque `403` on the model-context or tool-call route; a late attributable call after Stop can record private no-effect cleanup evidence and still returns `403`.
+
+Use JSON without query parameters or duplicate object keys; invalid callback input returns `400`. Request bodies are limited to 4 KiB for dispatch, 1 MiB for model-context (at most 1024 witness entries), and 2 MiB for tool-call; oversized bodies return `413`. Tool Markdown must be well-formed Unicode without NUL characters and fit within 256 KiB of UTF-8, with at most 256 source IDs. Unpaired surrogates and NUL are refused as `invalid_arguments`, even when JSON-escaped. The plugin's 1 MiB tool response limit includes the entire UTF-8 JSON body, including the `{content}` wrapper and its escaping. An oversized fresh read returns `result_too_large` without exposing the read result or recording citation evidence. Availability failures do not establish safe replay or remote settlement. See the [storage and settlement rules](database-schema.md#agentic-export-artifacts).
 
 ## Agent runs
 
@@ -539,7 +621,7 @@ Success returns `201 {contribution, run}`. The daemon creates the user contribut
 
 During the run, Evolve may fill an absent title only on the admitted contribution and may record warranted connections after scoped full reads. Successful completion requires the contribution to have a title at publication; a concurrent user title satisfies this requirement and wins over a late AI fill. A missing title fails the run and retains its final reply as interrupted rather than publishing it as successful. Every saved development also acquires its own connection-only discovery owner in the creation/receipt transaction, including non-latest developments. Confirmed changes remain saved on Stop or failure. A completed run still schedules ordinary title/interpretation-capable follow-up weaving on its latest issued development when one exists, without repeating that thought's creation screening/nominations. A reply without a development remains associated with the contribution; its already-admitted connection-only work does not create interpretations or another Full reply.
 
-Without [agent configuration](server-startup.md#agent-configuration), this returns actionable `503` before saving the contribution. With configuration present, service unavailability leaves admitted work durable rather than discarding the contribution. The daemon owns execution; disconnecting the HTTP client does not cancel it.
+Without a configured [OpenCode workflow transport](server-startup.md#native-opencode-workflow-integration), this returns `503` before saving the contribution. With configuration present, service unavailability can leave admitted work queued rather than discarding the contribution. `thoughtloom_complete_evolve` stages the Full reply for successful owned settlement. The daemon owns execution; disconnecting the HTTP client does not cancel it.
 
 ### Status: `GET /runs/:id`
 

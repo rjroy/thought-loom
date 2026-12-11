@@ -42,8 +42,8 @@ function fixture(action: (value: { db: Database; service: RunService; runs: Sqli
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 }
 
-function start(value: Parameters<Parameters<typeof fixture>[0]>[0], kind: "weave" | "export" = "weave") {
-  const run = kind === "weave" ? value.ops.admitWeave("user", { subjectId: "subject", triggerId: "fixture-trigger" }) : value.service.admit("user", "export").run;
+function start(value: Parameters<Parameters<typeof fixture>[0]>[0]) {
+  const run = value.ops.admitWeave("user", { subjectId: "subject", triggerId: "fixture-trigger" });
   const claim = value.service.claim(run.id);
   value.steps.prepare(claim, { promptId: run.promptId, input: "test-owned initial context" });
   let promptId = run.promptId;
@@ -237,15 +237,6 @@ describe("run-scoped capabilities and durable witnesses", () => {
     expect(value.db.query("SELECT COUNT(*) AS n FROM thoughts WHERE text='atomic cache interpretation'").get()).toEqual({ n: 1 });
     expect(value.db.query("SELECT COUNT(*) AS n FROM run_operation_receipts WHERE run_id=? AND operation_id=?").get(run.run.id, promptId)).toEqual({ n: 1 });
     expect(value.db.query("SELECT COUNT(*) AS n FROM run_issued_thoughts WHERE run_id=? AND operation_id=?").get(run.run.id, promptId)).toEqual({ n: 1 });
-  }));
-
-  test("export run has scoped reads but no knowledge-write authority", () => fixture(value => {
-    const run = start(value, "export");
-    expect(run.invoke(search).type).toBe("search");
-    expect(run.invoke(read("subject")).type).toBe("thought");
-    run.complete(connect);
-    expect(() => run.dispatch(connect)).toThrow(RunForbiddenError);
-    expect(value.ops.stepReceipt(run.run.id, run.current())).toBeNull();
   }));
 
   test("unknown or malformed model proposals cannot choose authority or write", () => fixture(value => {

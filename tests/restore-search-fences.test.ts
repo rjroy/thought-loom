@@ -8,7 +8,9 @@ import { ExecutionOwnerLease } from "../src/storage/execution-owner";
 import { SqliteRunRepository } from "../src/storage/run";
 import { SqliteSearchCleanup } from "../src/storage/search-cleanup";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
-import { ScriptedClient, config, knowledge, logger, now, setup } from "./agentic-search-capability-fixture";
+import { knowledge, logger, now, setup } from "./agentic-search-capability-fixture";
+import { NativeSearchClient, nativeReply, nativeSearchConfig, nativeSearchService } from "./agentic-search-native-client";
+import { searchFixtureIds } from "./fixtures/managed-session-id";
 
 const clock = { at: "2030-01-01T12:00:00Z", timeZone: "UTC" };
 function fence(db: Database, kind: "run" | "composer", id: string): void {
@@ -19,17 +21,18 @@ async function bounded<T>(promise: Promise<T>): Promise<T> {
   try { return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("fixture timed out")), 4000); })]); }
   finally { if (timer) clearTimeout(timer); }
 }
-async function fixture(action: (db: Database, store: SqliteStore, worker: ConfiguredRunWorker, client: ScriptedClient, id: () => string, lease: ExecutionOwnerLease, calls: { resolutions: number }) => Promise<void>): Promise<void> {
+async function fixture(action: (db: Database, store: SqliteStore, worker: ConfiguredRunWorker, client: NativeSearchClient, id: () => string, lease: ExecutionOwnerLease, calls: { resolutions: number }) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join("/tmp/opencode", "restore-search-")), path = join(dir, "owned.sqlite");
   const lease = await ExecutionOwnerLease.acquire(path, logger), db = new Database(path);
   let worker: ConfiguredRunWorker | undefined;
   try {
     migrate(db, logger); lease.register(db);
     let sequence = 0; const id = () => `fixture${String(++sequence).padStart(24, "0")}`;
-    const store = new SqliteStore(db), client = new ScriptedClient(() => ({ version: 1, kind: "search-reply", reply: "owned reply", disposition: "done", sourceThoughtIds: [] }));
+    const store = new SqliteStore(db), client = new NativeSearchClient(nativeReply("owned reply"));
     const calls = { resolutions: 0 };
-    worker = new ConfiguredRunWorker({ db, config, id, now, logger, executionOwner: lease,
-      resolve: async () => { calls.resolutions++; return { url: "http://127.0.0.1:44991" }; }, client: () => client });
+    worker = new ConfiguredRunWorker({ db, config:nativeSearchConfig, id, now, logger, executionOwner: lease,
+      resolve: async () => { calls.resolutions++; return { url:nativeSearchService }; }, client: () => client });
+    client.connect(worker);
     await action(db, store, worker, client, id, lease, calls);
   } finally {
     if (worker) { worker.pause(); await bounded(worker.drain()); }
@@ -46,7 +49,7 @@ function cleanup(db: Database, runId: string): unknown {
 
 test("a fenced active composer cannot authorize a turn with its still-valid token; fresh work and history remain available", async () => {
   await fixture(async (db, store, _worker, _client, id) => {
-    const sessions = store.searchSessions({ id, now, logger });
+    const sessions = store.searchSessions({ id:searchFixtureIds(id), now, logger });
     const session = sessions.create("user", "saved", {}).session;
     const old = sessions.openComposer("user", session.id);
     const input = { text: "old question", startingThoughtIds: [], requestClock: clock, composerId: old.composerId, contextToken: old.contextToken };

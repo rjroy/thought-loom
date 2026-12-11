@@ -1,6 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { parseAgentConfig } from "../src/daemon/agent-config";
-import { ConfigError, parseConfig } from "../src/daemon/config";
+import { ConfigError, parseConfig, validateConfig } from "../src/daemon/config";
 import { AgentUnavailableError, requireAgentConfig, resolveAgentService } from "../src/agent/opencode-adapter";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -12,6 +12,9 @@ const configured = {
   directory: "/owned/workspace", model: { providerID: "fixture-provider", id: "fixture-model" },
   effort: { quick: "fixture-quick", standard: null, thorough: "fixture-thorough" },
 };
+const nativeTools = { installationId: "fixture-managed-installation", callbackToken: "fixture-managed-callback" };
+const pinnedService = { url: configured.service.url, discover: true } as const;
+const authorization = `Basic ${btoa("fixture-user:fixture-password")}`;
 
 describe("optional agent configuration", () => {
   test("absence keeps the daemon configured without choosing an arbitrary model", () => {
@@ -23,6 +26,96 @@ describe("optional agent configuration", () => {
     const env = { ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(configured) };
     expect(parseAgentConfig(env)).toEqual(configured);
     expect(parseConfig(env).agent).toEqual(configured);
+  });
+  test("both daemon validation paths accept a pinned managed service for native pairing", () => {
+    const agent = { ...configured, service: pinnedService, nativeTools };
+    const env = { ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(agent) };
+    const direct = { port: 0, dbPath: base.THOUGHTLOOM_DB_PATH,
+      credentials: { user: base.THOUGHTLOOM_USER_TOKEN, ai: base.THOUGHTLOOM_AI_TOKEN }, agent };
+    expect(parseConfig(env).agent).toEqual(agent);
+    expect(validateConfig(direct).agent).toEqual(agent);
+  });
+  test.each([
+    { discover: true },
+    { ...pinnedService, token: configured.service.token },
+    { ...pinnedService, password: "fixture-password" },
+    { ...pinnedService, discover: false },
+    { ...pinnedService, url: null },
+    { ...pinnedService, url: "http://fixture-user:fixture-password@127.0.0.1:44999" },
+  ])("paired config rejects a missing pin, combined credentials, or an invalid discovery pin", service => {
+    const parse = () => parseAgentConfig({ THOUGHTLOOM_AGENT_CONFIG: JSON.stringify({ ...configured, service, nativeTools }) });
+    expect(parse).toThrow(new ConfigError("THOUGHTLOOM_AGENT_CONFIG must contain a valid explicit agent configuration"));
+  });
+  test("export tools opt in with a dedicated callback token and leave legacy configuration unchanged", () => {
+    const callbackToken = "fixture-export-callback-secret";
+    const info = spyOn(console, "info").mockImplementation(() => {});
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const error = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const legacy = parseAgentConfig({ THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(configured) });
+      expect(legacy).toEqual(configured);
+      expect(Object.hasOwn(legacy ?? {}, "exportTools")).toBe(false);
+      const optedIn = { ...configured, exportTools: { callbackToken } };
+      const env = { ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(optedIn) };
+      expect(parseAgentConfig(env)).toEqual(optedIn);
+      expect(parseConfig(env).agent).toEqual(optedIn);
+      expect(JSON.stringify([info.mock.calls, warn.mock.calls, error.mock.calls])).not.toContain(callbackToken);
+    } finally {
+      info.mockRestore(); warn.mockRestore(); error.mockRestore();
+    }
+  });
+  test("daemon config accepts a dedicated export callback credential through both validation paths", () => {
+    const agent = { ...configured, exportTools: { callbackToken: "fixture-dedicated-callback" } };
+    const direct = { port: 0, dbPath: base.THOUGHTLOOM_DB_PATH,
+      credentials: { user: base.THOUGHTLOOM_USER_TOKEN, ai: base.THOUGHTLOOM_AI_TOKEN }, agent };
+    expect(parseConfig({ ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(agent) }).agent).toEqual(agent);
+    expect(validateConfig(direct).agent).toEqual(agent);
+  });
+  test("validates a paired routing override and normalizes only the Export location", () => {
+    const callbackToken = "fixture-export-callback-secret";
+    const model = {providerID:"fixture-guarded-provider",id:"fixture-export-model"};
+    const exportTools = {callbackToken,directory:"/owned/isolated/../guarded",model};
+    const env = (value: object) => ({...base,THOUGHTLOOM_AGENT_CONFIG:JSON.stringify({...configured,exportTools:value})});
+    expect(parseConfig(env(exportTools)).agent).toEqual({...configured,exportTools:{...exportTools,directory:"/owned/guarded"}});
+    for (const routing of [{callbackToken,model},{callbackToken,directory:"/owned/guarded"},
+      {...exportTools,directory:"/owned/path/../workspace/"},{...exportTools,directory:"relative"},
+      {...exportTools,model:{...model,providerID:configured.model.providerID}},{...exportTools,model:{...model,token:"unallowed"}}]) {
+      expect(() => parseConfig(env(routing))).toThrow(ConfigError);
+    }
+  });
+  test("real daemon transport cannot enable Export on its shared location or provider", async () => {
+    const config = parseConfig({...base,THOUGHTLOOM_AGENT_CONFIG:JSON.stringify({
+      ...configured,exportTools:{callbackToken:"fixture-export-callback-secret"},
+    })});
+    await expect(startDaemon(config,() => {})).rejects.toThrow("Native Export requires isolated exportTools.directory and exportTools.model");
+  });
+  test.each([
+    ["environment", "user", base.THOUGHTLOOM_USER_TOKEN],
+    ["environment", "ai", base.THOUGHTLOOM_AI_TOKEN],
+    ["direct", "user", base.THOUGHTLOOM_USER_TOKEN],
+    ["direct", "ai", base.THOUGHTLOOM_AI_TOKEN],
+  ])("daemon config rejects %s export callback credential matching the %s credential", (path, _actor, callbackToken) => {
+    const agent = { ...configured, exportTools: { callbackToken } };
+    const env = { ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(agent) };
+    const direct = { port: 0, dbPath: base.THOUGHTLOOM_DB_PATH,
+      credentials: { user: base.THOUGHTLOOM_USER_TOKEN, ai: base.THOUGHTLOOM_AI_TOKEN }, agent };
+    let failure: unknown;
+    try { if (path === "environment") parseConfig(env); else validateConfig(direct); } catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(ConfigError);
+    for (const secret of [base.THOUGHTLOOM_USER_TOKEN, base.THOUGHTLOOM_AI_TOKEN, configured.service.token]) {
+      expect(String(failure)).not.toContain(secret);
+    }
+  });
+  test.each([
+    null, {}, { callbackToken: "" }, { callbackToken: "   " }, { callbackToken: 1 },
+    { callbackToken: "fixture-export-callback-secret\ninjected" },
+    { callbackToken: "fixture-export-callback-secret", unexpected: true },
+  ])("malformed export tool configuration is rejected without exposing the callback token", exportTools => {
+    const env = { ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify({ ...configured, exportTools }) };
+    let failure: unknown;
+    try { parseConfig(env); } catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(ConfigError);
+    expect(String(failure)).not.toContain("fixture-export-callback-secret");
   });
   test.each([
     "{",
@@ -51,7 +144,6 @@ describe("optional agent configuration", () => {
   });
   test("discovery preserves authoritative managed authentication headers without emitting secrets", async () => {
     const discovered = { ...configured, service: { discover: true } } as const;
-    const authorization = `Basic ${btoa("fixture-user:fixture-password")}`;
     const result = await resolveAgentService(discovered, { async discover() { return { url: "http://127.0.0.1:44555", headers: { authorization } }; } });
     expect(result).toEqual({ url: "http://127.0.0.1:44555", headers: { authorization } });
     let failure: unknown;
@@ -60,6 +152,37 @@ describe("optional agent configuration", () => {
     expect(failure).toBeInstanceOf(AgentUnavailableError);
     expect(String(failure)).not.toContain(authorization);
     expect(String(failure)).not.toContain("fixture-password");
+  });
+  test("explicit Bearer or unauthenticated attachment never enters discovery", async () => {
+    const discovery = { async discover(): Promise<never> { throw new Error("Unexpected discovery"); } };
+    expect(await resolveAgentService(configured, discovery)).toEqual(configured.service);
+    const service = { url: configured.service.url };
+    expect(await resolveAgentService({ ...configured, service }, discovery)).toEqual(service);
+  });
+  test("a normalized full URL match returns managed headers and the original configured pin", async () => {
+    const service = { url: "http://LOCALHOST:80/fixture/../managed", discover: true } as const;
+    const endpoint = { url: "http://localhost/managed", headers: { Authorization: authorization } };
+    expect(await resolveAgentService({ ...configured, service, nativeTools }, { async discover() { return endpoint; } }))
+      .toEqual({ url: service.url, headers: { authorization } });
+  });
+  test.each([
+    "http://127.0.0.1:44998", "https://127.0.0.1:44999", "http://localhost:44999",
+    `${pinnedService.url}/different-base`, "http://fixture-user:fixture-password@127.0.0.1:44999",
+  ])("pinned discovery refuses an invalid or different endpoint before reading headers", async url => {
+    let headersRead = 0;
+    const discovery = { async discover() {
+      return { url, get headers() { headersRead++; return { authorization }; } };
+    } };
+    await expect(resolveAgentService({ ...configured, service: pinnedService, nativeTools }, discovery))
+      .rejects.toThrow(new AgentUnavailableError("Configured agent service is unavailable"));
+    expect(headersRead).toBe(0);
+  });
+  test("pinned discovery does not fall back to the explicit URL when discovery is unavailable", async () => {
+    const agent = { ...configured, service: pinnedService, nativeTools };
+    const unavailable = new AgentUnavailableError("Configured agent service is unavailable");
+    await expect(resolveAgentService(agent, { async discover() { return null; } })).rejects.toThrow(unavailable);
+    await expect(resolveAgentService(agent, { async discover() { throw new Error(`untrusted ${authorization}`); } }))
+      .rejects.toThrow(unavailable);
   });
   test("without agent configuration capture, read, search and simple export stay available", async () => {
     const dir = await mkdtemp(join("/tmp/opencode", "no-agent-config-"));

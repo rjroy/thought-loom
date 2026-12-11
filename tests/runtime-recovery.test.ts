@@ -4,14 +4,16 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { AgentConfig } from "../src/daemon/agent-config";
 import { startDaemon, type RunningDaemon, type RuntimeDependencies } from "../src/daemon/runtime";
+import { EvolveNativeClient } from "./fixtures/evolve-native-client";
+import type { PublicClient } from "../src/agent/opencode-adapter";
 
 const user = "test-runtime-user-0123456789-abcdef0123";
 const ai = "test-runtime-agent-0123456789-abcdef012";
 const oldToken = "test-owned-old-service-token";
 const newToken = "test-owned-new-service-token";
-const config = (url: string, token: string, model = "old-model"): AgentConfig => ({ service: { url, token }, directory: "/tmp/opencode/owned-runtime", model: { providerID: "fixture", id: model }, effort: { quick: null, standard: "standard", thorough: null } });
-const envelope = (capability: string, args: Record<string, unknown>) => JSON.stringify({ version: 1, kind: "request", request: { capability, arguments: args } });
-const complete = JSON.stringify({ version: 1, kind: "complete", reply: "no more findings" });
+const callbackToken = "owned-runtime-callback-token-0123456789";
+const config = (url: string, token: string, model = "old-model"): AgentConfig => ({ service: { url, token }, directory: "/tmp/opencode/owned-runtime", model: { providerID: "fixture", id: model }, effort: { quick: null, standard: "standard", thorough: null },
+  exportTools:{callbackToken,directory:"/tmp/opencode/owned-runtime-guarded",model:{providerID:"guarded-fixture",id:`guarded-${model}`}} });
 
 function record(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Expected object");
@@ -46,55 +48,66 @@ async function drive(daemon: RunningDaemon, timer: ReturnType<typeof manualTimer
 
 /** Owned wire fixture shaped like the maintained SDK's actual decoded API. */
 function serviceFixture() {
-  const sessions = new Map<string, Record<string, unknown>>();
-  const inputs = new Map<string, { id: string; text: string }[]>();
   const calls: { path: string; method: string; authorization: string | null; body: unknown }[] = [];
+  const promptFlights: Promise<{error:unknown} | null>[] = [];
   const historyEntered = deferred(); const historyRelease = deferred();
-  let blockHistory = false, failFirstAdmission = false, finishFirst = false;
+  let blockHistory = false, failFirstAdmission = false, daemonUrl = "";
+  const script = new EvolveNativeClient(async (endpoint,body) => fetch(new URL(`/internal/opencode/v1${endpoint}`,daemonUrl),{
+    method:"POST",headers:{authorization:`Bearer ${callbackToken}`,"content-type":"application/json"},body:JSON.stringify(body),signal:AbortSignal.timeout(3000),
+  }),async turn => {
+    const title = await turn.call("thoughtloom_title_fill",{title:"Recovered title"});
+    expect(title.status).toBe(200);
+    const completed = await turn.call("thoughtloom_complete_weave",{reply:"no more findings"});
+    expect(completed.status).toBe(200);
+  });
+  script.holdOutput = true;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const path = new URL(req.url).pathname;
     const raw = await req.text(); const body: unknown = raw ? JSON.parse(raw) : null;
     calls.push({ path, method: req.method, authorization: req.headers.get("authorization"), body });
     if (path === "/api/info") return Response.json({ version: "99.0.0-fixture", pid: 1, urls: [], paths: { tmp: "/owned" } });
     if (path === "/api/session" && req.method === "POST") {
-      const data = record(body); const id = text(data.id);
-      const session = { ...data, projectID: "fixture-project", cost: 0, tokens: {}, time: { created: 1, updated: 1 } };
-      sessions.set(id, session); inputs.set(id, []); return Response.json({ data: session });
+      const session = await script.sessionCreate(body as Parameters<PublicClient["sessionCreate"]>[0]);
+      return Response.json({data:{...session,projectID:"fixture-project",cost:0,tokens:{},time:{created:1,updated:1}}});
     }
-    if (path === "/api/session/active") return Response.json({ data: {} });
-    const parts = path.split("/"); const id = parts[3] ?? ""; const session = sessions.get(id);
+    if (path === "/api/rpc/thoughtloom_export/protect_session" && req.method === "POST") {
+      await script.protectExportSession({sessionID:text(record(record(body).input).sessionId)});
+      return Response.json({output:{}});
+    }
+    if (path === "/api/session/active") return Response.json({ data: await script.active() });
+    const parts = path.split("/"); const id = parts[3] ?? ""; const session = script.sessions.get(id);
     if (!session) return Response.json({ _tag: "SessionNotFoundError", sessionID: id, message: "Native session is absent" }, { status: 404 });
-    const items = inputs.get(id);
-    if (!items) return new Response("fixture history missing", { status: 500 });
-    if (parts.length === 4 && req.method === "GET") return Response.json({ data: session });
+    if (parts.length === 4 && req.method === "GET") return Response.json({ data: {...session,projectID:"fixture-project",cost:0,tokens:{},time:{created:1,updated:1}} });
     if (parts[4] === "prompt" && req.method === "POST") {
-      const data = record(body); const item = { id: text(data.id), text: text(data.text) }; items.push(item);
+      const data = record(body);
+      const flight = script.prompt({sessionID:id,id:text(data.id),text:text(data.text)});
+      promptFlights.push(flight.then(() => null, error => ({error})));
+      const item = await flight;
       if (failFirstAdmission) { failFirstAdmission = false; return new Response("admitted before acknowledgement loss", { status: 503 }); }
-      return Response.json({ data: { id: item.id, sessionID: id, type: "user", payload: { text: item.text }, delivery: "queue", time: { created: items.length * 10 } } });
+      return Response.json({data:item});
     }
     if (parts[4] === "message") {
       if (blockHistory) { historyEntered.release(); await historyRelease.promise; }
-      const messages = items.flatMap((item, index) => {
-        if (index === 0 && !finishFirst) return [];
-        const created = index * 10 + 10;
-        const output = index === 0 ? envelope("title-fill", { title: "Recovered title" }) : complete;
-        return [
-          { id: item.id, type: "user", text: item.text, time: { created } },
-          { id: `assistant-${item.id}`, type: "assistant", time: { created: created + 1, streamed: created + 1, completed: created + 2 }, agent: "build", model: session.model, content: [{ type: "text", text: output }], finish: "stop", rawFinish: "stop", cost: 0, tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } },
-          { id: `idle-${item.id}`, type: "idle", time: { created: created + 3 }, outcome: "succeeded" },
-        ];
+      const messages = (await script.history({sessionID:id})).data.map(message => message.type !== "assistant" ? message : {
+        ...message,agent:"build",model:session.model,rawFinish:message.finish,cost:0,tokens:{input:1,output:1,reasoning:0,cache:{read:0,write:0}},
+        content:[...message.content,...(message.toolCalls ?? []).map(call => ({type:"tool",id:call.id,name:call.name,executed:true,state:{status:call.state}}))],
       });
       return Response.json({ data: messages, cursor: {} });
     }
     if (parts[4] === "inbox" && req.method === "GET") {
-      return Response.json({ data: !finishFirst && items.length ? [{ id: items[0]?.id, sessionID: id, type: "user", payload: { text: items[0]?.text }, delivery: "queue", time: { created: 10 } }] : [] });
+      return Response.json({ data: [] });
     }
     return new Response("unexpected fixture route", { status: 404 });
   } });
-  return { server, calls, historyEntered, historyRelease, setBlocked(value: boolean) { blockHistory = value; }, loseFirstAck() { failFirstAdmission = true; }, completeFirst() { finishFirst = true; } };
+  return { server, calls, historyEntered, historyRelease, attach(url:string) { daemonUrl = url; }, setBlocked(value: boolean) { blockHistory = value; }, loseFirstAck() { failFirstAdmission = true; }, completeFirst() { script.holdOutput = false; },
+    async drainPrompts() {
+      const results = await Promise.all(promptFlights);
+      const failed = results.find(result => result !== null);
+      if (failed) throw failed.error;
+    } };
 }
 
-test("daemon file reopen observes ambiguous admission and replays committed result without duplicate effect", async () => {
+test("daemon file reopen observes ambiguous admission and settles committed native result without duplicate effect", async () => {
   const dir = await mkdtemp(join("/tmp/opencode", "runtime-recovery-"));
   const path = join(dir, "owned.sqlite"); const service = serviceFixture();
   let daemon: RunningDaemon | undefined;
@@ -102,6 +115,7 @@ test("daemon file reopen observes ambiguous admission and replays committed resu
     service.loseFirstAck();
     let timer = manualTimer();
     daemon = await bound(startDaemon({ dbPath: path, port: 0, credentials: { user, ai }, agent: config(service.server.url.origin, oldToken) }, () => {}, timer.deps), "start");
+    service.attach(daemon.url);
     const capture = await http(daemon, "/thoughts", "POST", { text: "restart-owned thought" });
     expect(capture.status).toBe(201);
     const subjectId = text(record(capture.value).id);
@@ -128,12 +142,11 @@ test("daemon file reopen observes ambiguous admission and replays committed resu
     } finally { reopened.close(); }
     timer = manualTimer();
     daemon = await bound(startDaemon({ dbPath: path, port: 0, credentials: { user, ai }, agent: config(service.server.url.origin, oldToken, "changed-model") }, () => {}, timer.deps), "restart");
+    service.attach(daemon.url);
     for (let i = 0; i < 6; i++) { timer.tick(); await http(daemon, "/thoughts"); }
     expect(promptCalls()).toHaveLength(1);
     expect(query(path, "SELECT * FROM agent_bindings WHERE run_id=?", runId)).toEqual(binding);
     expect(query(path, "SELECT prompt_id,input FROM run_steps WHERE run_id=?", runId)).toEqual([{ prompt_id: original.prompt_id, input: original.input }]);
-    service.completeFirst();
-    await drive(daemon, timer, () => query(path, "SELECT result_json FROM run_steps WHERE run_id=? AND position=0 AND result_json IS NOT NULL", runId).length === 1);
     expect(query(path, "SELECT operation_id,thought_id,result_json FROM run_operation_receipts WHERE run_id=?", runId)).toHaveLength(1);
     expect(query(path, "SELECT title,title_author FROM thought_titles WHERE thought_id=?", subjectId)).toEqual([{ title: "Recovered title", title_author: "ai" }]);
     expect(promptCalls()).toHaveLength(1);
@@ -142,15 +155,17 @@ test("daemon file reopen observes ambiguous admission and replays committed resu
 
     timer = manualTimer();
     daemon = await bound(startDaemon({ dbPath: path, port: 0, credentials: { user, ai }, agent: config(service.server.url.origin, oldToken, "another-model") }, () => {}, timer.deps), "second restart");
+    service.attach(daemon.url);
+    service.completeFirst();
     await drive(daemon, timer, () => record(query(path, "SELECT status FROM runs WHERE id=?", runId)[0]).status === "completed");
-    expect(promptCalls()).toHaveLength(2);
+    expect(promptCalls()).toHaveLength(1);
     expect(query(path, "SELECT operation_id,thought_id,result_json FROM run_operation_receipts WHERE run_id=?", runId)).toEqual(receipt);
     expect(query(path, "SELECT title,title_author FROM thought_titles WHERE thought_id=?", subjectId)).toEqual([{ title: "Recovered title", title_author: "ai" }]);
     expect(query(path, "SELECT * FROM agent_bindings WHERE run_id=?", runId)).toEqual(binding);
     expect(service.calls.every(call => call.authorization === `Bearer ${oldToken}`)).toBe(true);
     const creates = service.calls.filter(call => call.path === "/api/session" && call.method === "POST");
     expect(creates).toHaveLength(1);
-    expect(record(record(creates[0]?.body).model)).toEqual({ providerID: "fixture", id: "old-model", variant: "standard" });
+    expect(record(record(creates[0]?.body).model)).toEqual({ providerID: "guarded-fixture", id: "guarded-old-model", variant: "standard" });
   } finally {
     service.historyRelease.release();
     try { if (daemon) await bound(daemon.stop(), "daemon cleanup"); }
@@ -167,6 +182,7 @@ test("daemon shutdown pauses actual SDK preflight, drains it before closing SQLi
   try {
     const timer = manualTimer();
     daemon = await bound(startDaemon({ dbPath: path, port: 0, credentials: { user, ai }, agent: config(service.server.url.origin, oldToken) }, () => {}, timer.deps), "start");
+    service.attach(daemon.url);
     expect((await http(daemon, "/thoughts", "POST", { text: "preflight-owned thought" })).status).toBe(201);
     for (let i = 0; i < 20 && !service.calls.some(call => call.path.endsWith("/message")); i++) { timer.tick(); await http(daemon, "/thoughts"); }
     await bound(service.historyEntered.promise, "SDK history request");
@@ -208,22 +224,28 @@ test("changed endpoint and credential cannot retarget a persisted native session
     oldService.loseFirstAck();
     let timer = manualTimer();
     daemon = await bound(startDaemon({ dbPath: path, port: 0, credentials: { user, ai }, agent: config(oldService.server.url.origin, oldToken) }, () => {}, timer.deps), "start");
+    oldService.attach(daemon.url);
     const root = text(record((await http(daemon, "/thoughts", "POST", { text: "old bound subject" })).value).id);
     const runRows = query(path, "SELECT id FROM runs WHERE kind='weave' AND weave_subject_id=?", root);
     const runId = text(record(runRows[0]).id);
     await drive(daemon, timer, () => oldService.calls.some(call => call.path.endsWith("/prompt")) && record(query(path, "SELECT status FROM runs WHERE id=?", runId)[0]).status === "uncertain");
     const oldBinding = query(path, "SELECT * FROM agent_bindings WHERE run_id=?", runId);
     const sessionId = text(record(oldBinding[0]).session_id);
+    await bound(oldService.drainPrompts(), "old service prompt drain");
     await bound(daemon.stop(), "first stop"); daemon = undefined;
     const oldCount = oldService.calls.length;
 
     newService.completeFirst();
     timer = manualTimer();
     daemon = await bound(startDaemon({ dbPath: path, port: 0, credentials: { user, ai }, agent: config(newService.server.url.origin, newToken, "new-model") }, () => {}, timer.deps), "restart");
+    newService.attach(daemon.url);
     // Positive control: the new endpoint is live and handles a distinct newly admitted run.
     const next = await http(daemon, "/thoughts", "POST", { text: "new endpoint subject" });
     expect(next.status).toBe(201);
-    await drive(daemon, timer, () => newService.calls.some(call => call.path.endsWith("/prompt")));
+    const nextRoot = text(record(next.value).id);
+    await drive(daemon, timer, () => query(path, "SELECT id FROM runs WHERE kind='weave' AND weave_subject_id=? AND status='completed'", nextRoot).length === 1);
+    await bound(newService.drainPrompts(), "new service prompt drain");
+    expect(newService.calls.some(call => call.path.endsWith("/prompt"))).toBe(true);
     for (let i = 0; i < 5; i++) { timer.tick(); await http(daemon, "/thoughts"); }
     expect(oldService.calls.length).toBe(oldCount);
     expect(oldService.calls.every(call => call.authorization === `Bearer ${oldToken}`)).toBe(true);
@@ -234,7 +256,10 @@ test("changed endpoint and credential cannot retarget a persisted native session
     expect(record(query(path, "SELECT status FROM runs WHERE id=?", runId)[0]).status).toBe("uncertain");
   } finally {
     oldService.historyRelease.release(); newService.historyRelease.release();
-    try { if (daemon) await bound(daemon.stop(), "daemon cleanup"); }
+    try {
+      try { await bound(Promise.all([oldService.drainPrompts(),newService.drainPrompts()]), "service prompt cleanup"); }
+      finally { if (daemon) await bound(daemon.stop(), "daemon cleanup"); }
+    }
     finally {
       try { await Promise.all([bound(oldService.server.stop(true), "old service cleanup"), bound(newService.server.stop(true), "new service cleanup")]); }
       finally { await rm(dir, { recursive: true, force: true }); }

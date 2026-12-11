@@ -8,10 +8,8 @@ import { migrate, SqliteStore } from "../src/storage/sqlite";
 import { SqliteRunOperations } from "../src/storage/run-operations";
 import { SqliteRunRepository } from "../src/storage/run";
 import { RunAdmissionService, RunConflictError, RunFenceError } from "../src/domain/run";
-import { RunWorker, type ScreeningPair } from "../src/agent/worker";
-import { OpenCodeAdapter } from "../src/agent/opencode-adapter";
-import { ScriptedClient } from "./agentic-search-capability-fixture";
-import { pathBinding } from "./fixtures/media-path-worker";
+import type { ScreeningPair } from "../src/agent/worker";
+import { nativeCompletion, nativeWorkflowWorker } from "./fixtures/native-workflow-worker";
 
 const user = "owned-user-01234567890123456789012345";
 const ai = "owned-agent-0123456789012345678901234";
@@ -78,11 +76,11 @@ test.each(cases)("direct $route discovery screens its text and finishes without 
   expect(response.status).toBe(201);
   const thought = await response.json() as {id:string}, owner = owners(db,thought.id)[0];
   if (!owner) throw new Error("Expected discovery owner");
-  const pairs: ScreeningPair[] = [], client = new ScriptedClient(() => ({version:1,kind:"complete",reply:"No useful connection"}));
+  const pairs: ScreeningPair[] = [];
   let sequence=0;
-  const worker = new RunWorker({db,id:() => `owned-direct-${++sequence}`,now:() => "2031",bindingFor:run => pathBinding(run,"/tmp/opencode/owned-direct"),
-    connectionScreening:{identity:"owned-direct-judge",async judge(pair) { pairs.push(pair); return 0.6; }},
-    native:bindings => new OpenCodeAdapter(client,bindings,bindings.assertActive.bind(bindings))});
+  const {instance:worker,client} = nativeWorkflowWorker(db,{id:() => `owned-direct-${++sequence}`,now:() => "2031"},
+    "/tmp/opencode/owned-direct",turn => nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"No useful connection"}),
+    {screening:{identity:"owned-direct-judge",async judge(pair) { pairs.push(pair); return 0.6; }}});
   const runs = new SqliteRunRepository(db,{id:() => "unused",now:() => "2031"});
   try {
     for (let i=0;i<12 && runs.get(owner.id)?.status !== "completed";i++) await worker.tick(owner.id);

@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
 import type { AgentBinding, PersistedPrompt } from "../../src/agent/opencode-adapter";
 import { RunWorker, type WorkerNative } from "../../src/agent/worker";
-import { capabilityResultPrompt, initialWorkerPrompt } from "../../src/agent/worker-prompts";
+import { capabilityResultPrompt, initialWorkerPrompt } from "./legacy-worker-prompts";
 import type { ReadCapabilityRequest, ReadCapabilityResult } from "../../src/domain/capability";
 import { RunAdmissionService, type RunRecord } from "../../src/domain/run";
 import type { InitialRunContext } from "../../src/domain/run-context";
@@ -80,13 +80,18 @@ export function prepareMediaRun(f: MediaWeaveFixture, run: RunRecord) {
 
 export type PreparedMediaRun = ReturnType<typeof prepareMediaRun>;
 
-export function startMediaTitleClear(f: MediaWeaveFixture): PreparedMediaRun {
+export function admitMediaTitleClear(f: MediaWeaveFixture): RunRecord {
   f.titles.setUser("user", mediaThought.id, null);
   const row = f.db.query<{ id: string }, [string]>(`SELECT id FROM runs
     WHERE kind='weave' AND weave_subject_id=? ORDER BY rowid DESC LIMIT 1`).get(mediaThought.id);
   const run = row ? f.runs.get(row.id) : null;
   if (!run) throw new Error("Expected a persisted title-clear invitation");
-  return prepareMediaRun(f, run);
+  return run;
+}
+
+/** Historical envelope-oriented cases call this explicitly prepared predecessor. */
+export function startMediaTitleClear(f: MediaWeaveFixture): PreparedMediaRun {
+  return prepareMediaRun(f,admitMediaTitleClear(f));
 }
 
 export function seedMediaRelations(f: MediaWeaveFixture): void {
@@ -128,7 +133,7 @@ export function mediaReplayWorker(f: MediaWeaveFixture) {
   const submitted: PersistedPrompt[] = [];
   const received: { readonly boundary: "submit" | "observe" | "cancel"; readonly prompt: PersistedPrompt }[] = [];
   const ensured: string[] = [];
-  const worker = new RunWorker({ db: f.db, ...f.sources,
+  const worker = new RunWorker({ db: f.db, ...f.sources, workflowTools:"available",
     bindingFor: () => { throw new Error("Retained replay must use its existing immutable binding"); },
     native: bindings => {
       const native: WorkerNative = {

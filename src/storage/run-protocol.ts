@@ -54,6 +54,7 @@ export class SqliteRunProtocolRepository extends SqliteRunAggregate implements R
   }
   completeStep(claim: Claim, promptId: string, envelope: ProtocolEnvelope): void {
     const kind = this.guardedExecution("complete prompt",claim,run => {
+      if (run.kind === "export") throw new RunForbiddenError("Export cannot accept model-authored envelopes");
       const step = this.current(run,promptId);
       const value = parseEnvelope(protocolJson(envelope));
       const ideasOnly = run.kind === "evolve" && run.inputThoughtId === null && selectiveRunOwner(this.db,run.id) !== null;
@@ -70,9 +71,7 @@ export class SqliteRunProtocolRepository extends SqliteRunAggregate implements R
           (value.kind === "request" && isSearchOnlyCapability(value.request.capability))) {
         throw new RunForbiddenError("Search run authority required");
       }
-      if ((value.kind === "report" && run.kind !== "export") || (value.kind === "complete" && run.kind === "export")) {
-        throw new RunForbiddenError("Final envelope does not match the run kind");
-      }
+      if (value.kind === "report") throw new RunForbiddenError("Historical report envelopes are read-only");
       const encoded = protocolJson(value);
       if (step.envelope !== null) {
         if (protocolJson(step.envelope) !== encoded) throw new RunConflictError("Completed prompt envelope differs");
@@ -87,6 +86,7 @@ export class SqliteRunProtocolRepository extends SqliteRunAggregate implements R
   }
   advance(claim: Claim, promptId: string, result: unknown, next: NextStep): RunStep {
     const successor = this.guarded<RunStep>("advance prompt",claim,run => {
+      if (run.kind === "export") throw new RunForbiddenError("Export has no capability-relay prompts");
       const step = this.readStep(run.id,promptId);
       if (!step) throw new RunConflictError("Prompt does not belong to this run");
       if (step.envelope?.kind === "request") this.requireWeaveCapability(run,step.envelope.request.capability);

@@ -23,7 +23,7 @@ export function exportPurgeSql(runId: string): string {
       AND export_intent.local_disposition='deleting')`;
 }
 
-export const exportOwnedChildTables = ["export_reports", "run_issued_thoughts", "run_operation_receipts", "run_replies",
+export const exportOwnedChildTables = ["export_reports", "native_session_actions", "export_tool_receipts", "export_tool_requests", "export_tool_runs", "run_issued_thoughts", "run_operation_receipts", "run_replies",
   "run_context", "agent_bindings", "run_steps"] as const;
 
 /** No cross-kind ownership may be cascaded or erased as a side effect of an export purge. */

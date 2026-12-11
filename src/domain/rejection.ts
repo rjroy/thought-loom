@@ -56,6 +56,7 @@ export interface RejectionTransaction {
 export interface RejectionRepository {
   snapshot(): RejectionSnapshot;
   state?(target: RejectionTarget): RejectionState;
+  thought?(id: string): Pick<RejectionSnapshot,"thoughts" | "rejectedThoughtIds">;
   transaction<T>(action: (tx: RejectionTransaction) => T): T;
   exportTree?(rootId: string): readonly ExportTreeNode[];
   browseThoughts?(scope: ReadScope, query: BrowseThoughtQuery): BrowseThoughtRows;
@@ -251,6 +252,15 @@ export class RejectionService {
 
   listThoughts(scope: ReadScope): readonly ThoughtRead[] {
     return this.thoughtsInSnapshot(scope, this.repository.snapshot());
+  }
+  getThought(scope: ReadScope, id: string): ThoughtRead | null {
+    const showRejected = inspection(scope);
+    nonEmpty(id, "id");
+    const state = this.repository.thought ? this.repository.thought(id) : this.repository.snapshot();
+    const thought = state.thoughts.find(item => item.id === id);
+    if (!thought) return null;
+    const rejected = new Set(state.rejectedThoughtIds);
+    return showRejected ? {...thought,rejected:rejected.has(id)} : scopeActiveThought(scope.actor,thought,rejected);
   }
 
   browseThoughts(scope: ReadScope, query: BrowseThoughtQuery): { items: readonly ThoughtRead[]; hasMore: boolean } {

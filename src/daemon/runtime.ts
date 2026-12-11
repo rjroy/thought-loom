@@ -42,6 +42,7 @@ import { runBackupAttempt } from "../backup/run";
 import { SqliteAgentInstructions } from "../storage/agent-instructions";
 import { ExportHistoryService } from "../domain/export-history";
 import { SqliteAgenticExports } from "../storage/agentic-export";
+import { SqliteExportTools } from "../storage/export-tools";
 import { SqliteDailyReviews } from "../storage/daily-review";
 import { SqliteScheduledTitles } from "../storage/title-scheduling";
 import { SqliteBackgroundWork } from "../storage/background-work";
@@ -126,6 +127,11 @@ export async function startDaemon(config: DaemonConfig, logger: (event: DaemonEv
   }
   try {
     const valid = validateConfig(config);
+    const exportTools = valid.agent?.exportTools;
+    const nativeTools = valid.agent?.nativeTools;
+    if (exportTools && exportTools.directory === undefined && !dependencies.createPublicClient) {
+      throw new ConfigError("Native Export requires isolated exportTools.directory and exportTools.model");
+    }
     const diagnostics = createLogger(valid.logLevel, dependencies.logSink);
     failureLogger = diagnostics;
     diagnostics.info("[import] transport configured",{maxBytes:valid.importMaxBytes ?? 1048576});
@@ -187,7 +193,8 @@ export async function startDaemon(config: DaemonConfig, logger: (event: DaemonEv
     const titles = new TitleService(new SqliteTitleRepository(db, scheduling));
     const search = new SearchService(new SqliteSearchRepository(db,undefined,diagnostics));
     const simpleExport = new SimpleExportService(rejection);
-    const agents = new AgentService(new SqliteAgentRuns(db,scheduling),valid.agent != null);
+    const managedTools = exportTools !== undefined || nativeTools !== undefined;
+    const agents = new AgentService(new SqliteAgentRuns(db,scheduling),managedTools,managedTools);
     const startPolling=dependencies.startTimer ?? ((poll: () => void) => {
       // Technical polling cadence only, never a model turn/time/token budget.
       const timer=setInterval(poll,250);
@@ -220,10 +227,38 @@ export async function startDaemon(config: DaemonConfig, logger: (event: DaemonEv
         return (expected.type === "import-file" || expected.kind === "import" ? importDriver : runWorker).stopLocalTracking(plan.runId,commit);
       },
     };
-    const app = createApp({ rejection, creation, titles, search, searchSessions, evolveSessions:new SqliteEvolveSessions(db,scheduling,configuredWorker !== undefined),
-      notifyEvolveWork:() => supervisor?.notifyWork(), searchAgentsConfigured: valid.agent != null,
+    const app = createApp({ rejection, creation, titles, search, searchSessions, evolveSessions:new SqliteEvolveSessions(db,scheduling,managedTools),
+      notifyEvolveWork:() => supervisor?.notifyWork(), searchAgentsConfigured: managedTools,
       notifySearchAdmission: () => supervisor?.notifyWork(), searchClockReceipts: receipts, simpleExport, agents, diagnostics, credentials: valid.credentials, logger,
       exportHistory:new ExportHistoryService(new SqliteAgenticExports(db,scheduling)),
+      ...(configuredWorker && nativeTools ? {sessionToolAccess:{
+        callbackToken:nativeTools.callbackToken,installation:nativeTools.installationId,
+        ...(nativeTools.standaloneToken === undefined ? {} : {standaloneToken:nativeTools.standaloneToken}),
+        standaloneReadsEnabled:() => nativeTools.standaloneReads === true,
+        assertServing:() => { if (!acceptingRequests) throw new Error("Daemon stopping"); owner.assertHeld(); },
+        lookup:(installation,sessionId) => {
+          if (configuredWorker.isStandaloneSession(installation,sessionId)) return {state:"unmanaged"};
+          const tools = configuredWorker.sessionToolNames(installation,sessionId);
+           return tools === null ? {state:"pending"} : {state:"active",actions:tools};
+        },
+        read:(binding,id,{installation,sessionId}) => {
+           if (binding.state === "active") return null;
+           if (!configuredWorker.isStandaloneSession(installation,sessionId)) return null;
+           const thought = rejection.getThought({actor:"ai",mode:"normal"},id);
+           return thought && thought.text !== null ? {id:thought.id,text:thought.text} : null;
+        },
+         invoke:async (_binding,tool,args,{installation,sessionId}) => {
+           const content = await configuredWorker.invokeSessionTool(installation,sessionId,tool,args);
+          return content === null ? null : {content};
+        },
+      }} : {}),
+      ...(configuredWorker && exportTools ? {exportToolCallbacks:{
+        token:exportTools.callbackToken, tools:new SqliteExportTools(db,diagnostics),workflows:configuredWorker.workflowToolBroker,
+        resolveMedia:(runId,sourceId) => configuredWorker.resolveNativeMedia(runId,sourceId),
+        service:() => configuredWorker.exportCallbackService(),
+        assertServing:() => { if (!acceptingRequests) throw new Error("Daemon stopping"); owner.assertHeld(); },
+        assertLive:runId => configuredWorker.assertExportCallbackLive(runId),
+      }} : {}),
       backgroundWork:new SqliteBackgroundWork(db,diagnostics,localStops),localStops,
       agentInstructions:new SqliteAgentInstructions(db,diagnostics),
       imports:{commands:new SqliteMarkdownImports(db,scheduling),inspection:new SqliteImportInspection(db,scheduling),maxBytes:valid.importMaxBytes ?? 1048576},

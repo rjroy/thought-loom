@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { createSearchSchema } from "./search-schema";
+import { createSearchNativeDiscoverySchema, createSearchSchema, searchDiscoveryTable } from "./search-schema";
 
 interface SchemaEntry {
   readonly name: string;
@@ -22,7 +22,7 @@ export function migrateSearchFoundation(db: Database): void {
   if (!/'search'/i.test(kinds)) {
     // Change only this CHECK. In particular, retain import constraints and unknown legacy evolve inputs.
     const widened = runs.sql.replace(kindCheck, `CHECK (kind IN (${kinds},'search'))`);
-    rebuildRunClosure(db, widened);
+    rebuildIncomingClosure(db, "runs", widened);
   }
   const columns = db.query("PRAGMA table_info(run_steps)").all() as { name: string }[];
   if (!columns.some(column => column.name === "submit_owner")) db.exec("ALTER TABLE run_steps ADD COLUMN submit_owner TEXT");
@@ -34,8 +34,21 @@ export function migrateSearchFoundation(db: Database): void {
   if (db.query("PRAGMA foreign_key_check").all().length) throw new Error("Search migration foreign key integrity failure");
 }
 
-/** Rebuild only runs and its incoming FK closure, not the cyclic imported-source/library aggregate. */
-function rebuildRunClosure(db: Database, runsSql: string): void {
+/** Run after the broker's receipt schema exists. Preserve the discovery and dependency rows with their rowids. */
+export function migrateSearchNativeDiscovery(db: Database): void {
+  const indexes = db.query<{name:string;unique:number;partial:number},[]>("PRAGMA index_list(search_discoveries)").all();
+  const singlePrompt = indexes.filter(index => {
+    if (!index.unique || index.partial) return false;
+    const fields = db.query<{name:string},[]>(`PRAGMA index_info(${quote(index.name)})`).all();
+    return fields.length === 1 && fields[0]?.name === "added_prompt_id";
+  });
+  if (singlePrompt.length) rebuildIncomingClosure(db,"search_discoveries",searchDiscoveryTable(false),new Set(singlePrompt.map(({name}) => name)));
+  createSearchNativeDiscoverySchema(db);
+  if (db.query("PRAGMA foreign_key_check").all().length) throw new Error("Search discovery migration foreign key integrity failure");
+}
+
+/** Rebuild only this table and its incoming FK closure, not the cyclic imported-source/library aggregate. */
+function rebuildIncomingClosure(db: Database, root: string, replacementSql: string, omitIndexes: ReadonlySet<string> = new Set()): void {
   const schema = db.query("SELECT name,tbl_name,type,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid").all() as SchemaEntry[];
   const tables = schema.filter(entry => entry.type === "table");
   // SQLite resolves ASCII case-insensitively; retain the actual schema names in the closure.
@@ -43,7 +56,7 @@ function rebuildRunClosure(db: Database, runsSql: string): void {
   const resolveTable = (name: string): string => actualNames.get(identifierKey(name)) ?? name;
   const parents = new Map(tables.map(table => [table.name,
     (db.query(`PRAGMA foreign_key_list(${quote(table.name)})`).all() as { table: string }[]).map(fk => resolveTable(fk.table))]));
-  const closure = new Set(["runs"]);
+  const closure = new Set([root]);
   for (let changed = true; changed;) {
     changed = false;
     for (const [name, refs] of parents) {
@@ -74,14 +87,14 @@ function rebuildRunClosure(db: Database, runsSql: string): void {
   const triggers = schema.filter(entry => entry.type === "trigger");
   for (const trigger of triggers) db.exec(`DROP TRIGGER ${quote(trigger.name)}`);
   for (const name of [...ordered].reverse()) db.exec(`DROP TABLE ${quote(name)}`);
-  for (const table of staged) db.exec(table.name === "runs" ? runsSql : table.sql);
+  for (const table of staged) db.exec(table.name === root ? replacementSql : table.sql);
   for (const table of staged) {
     const columns = table.columns.map(quote).join(',');
     db.exec(`INSERT INTO ${quote(table.name)} (${table.rowid ? 'rowid,' : ''}${columns})
       SELECT ${table.rowid ? '__preserved_rowid,' : ''}${columns} FROM ${quote(table.temp)}${table.rowid ? ' ORDER BY __preserved_rowid' : ''}`);
     db.exec(`DROP TABLE ${quote(table.temp)}`);
   }
-  for (const index of schema.filter(entry => entry.type === "index" && closure.has(entry.tbl_name))) db.exec(index.sql);
+  for (const index of schema.filter(entry => entry.type === "index" && closure.has(entry.tbl_name) && !omitIndexes.has(entry.name))) db.exec(index.sql);
   for (const trigger of triggers) db.exec(trigger.sql);
 }
 

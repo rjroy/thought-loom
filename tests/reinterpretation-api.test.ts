@@ -6,10 +6,11 @@ import { RunWorker } from "../src/agent/worker";
 import { SqliteAgentBindings } from "../src/storage/agent-binding";
 import { SqliteStore } from "../src/storage/sqlite";
 import { admitWeave } from "../src/storage/weave-admission";
-import { body, bounded, mediaApiFixture, object, text, type MediaApiFixture } from "./fixtures/media-import-api";
+import { body, bounded, mediaApiFixture, object, text, type MediaApiFixture } from "./fixtures/media-import-native-writer";
+import { nativeCompletion } from "./fixtures/native-workflow-worker";
 import { insertMediaSource, mediaThought } from "./fixtures/media-source";
 import { sealDailyReview, sealedReviewNow } from "./fixtures/seal-daily-review";
-import { heldLocalStop, localStopLookup } from "./fixtures/background-local-stop";
+import { localStopCommand, localStopLookup, localStopPath } from "./fixtures/background-local-stop";
 
 const stamp = "2030-01-01T00:00:00.000Z";
 const endpoint = (subject = "subject") => `/thoughts/${subject}/reinterpret`;
@@ -44,6 +45,19 @@ const acknowledge = (raw = '{"acknowledgeRemoteUncertainty":true}'): RequestInit
   method: "POST", headers: { "content-type": "application/json" }, body: raw,
 });
 
+async function heldRunLocalStop(f: MediaApiFixture, id: string, key: string) {
+  const target = {type:"run",id} as const;
+  const row = f.read(db => db.query<{kind:"weave";generation:string},[string]>(
+    "SELECT kind,CAST(generation AS TEXT) AS generation FROM runs WHERE id=?").get(id));
+  if (!row) throw new Error("Expected owned run");
+  let returned = false;
+  const pending = f.request(localStopPath(target),localStopCommand(key,{...target,...row})).then(response => { returned = true; return response; });
+  await f.until(() => returned || f.logs.some(record => record.message === "[background work] local stop attempt" && record.context?.targetId === id),"local stop entered");
+  expect(returned).toBe(false);
+  expect(await body(await f.request(localStopLookup(target,key)))).toEqual({receipt:null});
+  return {pending,returned:() => returned};
+}
+
 for (const boundary of ["execution","cleanup"] as const) test(`local stop joins ordinary ${boundary === "cleanup" ? "cleanupTail, not just execution" : "execution"} before confirmation and fences its late continuation`, async () => mediaApiFixture(async f => {
   seed(f);
   const reached = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -67,7 +81,7 @@ for (const boundary of ["execution","cleanup"] as const) test(`local stop joins 
       knowledge:db.query("SELECT id,parent_id,text FROM thoughts ORDER BY id").all(),
       replies:db.query("SELECT * FROM run_replies WHERE run_id=?").all(old.runId),
     }));
-    const held = await heldLocalStop(f,{type:"run",id:old.runId},`held-${boundary}`);
+    const held = await heldRunLocalStop(f,old.runId,`held-${boundary}`);
     stopRequest=held.pending;
     expect(held.returned()).toBe(false);
     expect((await f.request(endpoint(),command("while-locally-stopping"))).status).toBe(409);
@@ -84,7 +98,7 @@ for (const boundary of ["execution","cleanup"] as const) test(`local stop joins 
       replies:db.query("SELECT * FROM run_replies WHERE run_id=?").all(old.runId),
     }))).toEqual(before);
     expect(f.client.prompts).toHaveLength(1);
-    expect(f.client.interrupts).toEqual([]);
+    expect(f.client.interrupts.size).toBe(0);
     expect(f.client.inboxCancellations).toEqual([]);
     const reads = f.client.historyRequests.length;
     const polls = f.logs.filter(record => record.message === "[supervisor] poll succeeded").length;
@@ -92,12 +106,12 @@ for (const boundary of ["execution","cleanup"] as const) test(`local stop joins 
     expect(f.client.historyRequests).toHaveLength(reads);
     expect(f.client.prompts).toHaveLength(1);
     expect((await f.request(`/runs/${old.runId}/stop`,command())).status).toBe(200);
-    expect(f.client.interrupts).toEqual([]);
+    expect(f.client.interrupts.size).toBe(0);
   } finally {
     release.resolve(); f.client.beforePrompt=undefined; f.client.beforeHistory=undefined;
     if (stopRequest) await bounded(stopRequest,"held local-stop request cleanup");
   }
-}, {configured:true,now:() => sealedReviewNow,script:() => ({version:1,kind:"complete",reply:"PRIVATE LATE REPLY"})}), 20000);
+}, {configured:true,now:() => sealedReviewNow,script:async turn => nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"PRIVATE LATE REPLY"})}), 20000);
 
 for (const status of ["failed", "interrupted"] as const) test(`explicitly retired ${status} legacy work admits and dispatches a fresh weave without changing native facts`, async () => mediaApiFixture(async f => {
   seed(f);
@@ -151,7 +165,7 @@ for (const status of ["failed", "interrupted"] as const) test(`explicitly retire
     .toEqual({ session_id: f.client.prompts[0]?.sessionID });
   expect(facts()).toEqual(before);
   expect(f.client.scriptErrors).toEqual([]);
-}, { now: () => sealedReviewNow, script: () => ({ version: 1, kind: "complete", reply: "Owned replacement" }) }), 20000);
+}, { now: () => sealedReviewNow, script: async turn => nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"Owned replacement"}) }), 20000);
 
 test("retirement requires user authority, exact acknowledgement, terminal eligible work and the matching subject", async () => mediaApiFixture(async f => {
   seed(f);
@@ -202,7 +216,7 @@ test("retirement waits for the actual native execution flight and fences its lat
     const old = control(await body(await f.request(endpoint(), command("held-execution"))));
     await f.until(() => entered, "native prompt flight entered");
     expect((await f.request(`/runs/${old.runId}/stop`, {method:"POST",headers:{"content-type":"application/json"},body:"{}"})).status).toBe(200);
-    f.client.historyMode = "outage"; // Keep best-effort cleanup unsettled while the held result arrives.
+    f.client.historyOutage = true; // Keep best-effort cleanup unsettled while the held result arrives.
     const before = f.read(db => ({
       run: db.query("SELECT status,generation,cancellation_state,weave_retired_at FROM runs WHERE id=?").get(old.runId),
       steps: db.query("SELECT * FROM run_steps WHERE run_id=? ORDER BY position").all(old.runId),
@@ -232,7 +246,7 @@ test("retirement waits for the actual native execution flight and fences its lat
     expect(after.thoughts).toEqual(before.thoughts); expect(after.replies).toEqual(before.replies);
     expect(after.steps).toHaveLength(1);
   } finally { release.resolve(); f.client.beforePrompt = undefined; }
-}, {configured:true,script:() => ({version:1,kind:"complete",reply:"late owned output must not publish"})}), 20000);
+}, {configured:true,script:async turn => nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"late owned output must not publish"})}), 20000);
 
 test("shutdown while retirement waits for an execution flight refuses the retirement write", async () => mediaApiFixture(async f => {
   seed(f);
@@ -244,7 +258,7 @@ test("shutdown while retirement waits for an execution flight refuses the retire
     const old = control(await body(await f.request(endpoint(), command("shutdown-held"))));
     await f.until(() => entered, "native prompt flight entered");
     expect((await f.request(`/runs/${old.runId}/stop`, {method:"POST",headers:{"content-type":"application/json"},body:"{}"})).status).toBe(200);
-    f.client.historyMode = "outage";
+    f.client.historyOutage = true;
     const pending = f.request(retirement("subject",old.runId),acknowledge()).then(response => response.status, () => null);
     await f.until(() => f.logs.some(record => record.message === "[reinterpretation] retirement attempt" && record.context?.runId === old.runId), "retirement request entered");
     stopping = f.stop();
@@ -256,7 +270,7 @@ test("shutdown while retirement waits for an execution flight refuses the retire
     expect(f.read(db => db.query("SELECT status,weave_retired_at FROM runs WHERE id=?").get(old.runId)))
       .toEqual({status:"interrupted",weave_retired_at:null});
   } finally { release.resolve(); f.client.beforePrompt = undefined; if (stopping) await stopping; }
-}, {configured:true,script:() => ({version:1,kind:"complete",reply:"late output"})}), 20000);
+}, {configured:true,script:async turn => nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"late output"})}), 20000);
 
 test("media title-only and missing-intent runs cannot be retired or change interpretation eligibility", async () => mediaApiFixture(async f => {
   seed(f);
@@ -453,14 +467,14 @@ test("positively reconciled interrupted submission permits a fresh receipt and n
   expect(blocked.status).toBe(200);
   expect(object((await body(blocked)).eligibility).eligible).toBe(false);
 
+  f.client.holdOutput = false;
   f.client.messages.set(prompt.sessionID,[
     {id:prompt.id,type:"user",time:{created:10},text:prompt.text},
     {id:`interrupted-${prompt.id}`,type:"idle",time:{created:11},outcome:"interrupted"},
   ]);
-  f.client.holdOutput = false;
   await f.until(() => f.read(db => db.query<{cancellation_state:string},[string]>("SELECT cancellation_state FROM runs WHERE id=?").get(first.runId))?.cancellation_state === "settled", "positively reconciled cancellation");
   // The terminal snapshot may arrive before cleanup; any earlier active interruption must be owned.
-  expect(f.client.interrupts.every(sessionId => sessionId === prompt.sessionID)).toBe(true);
+  expect([...f.client.interrupts].every(sessionId => sessionId === prompt.sessionID)).toBe(true);
   expect(f.read(db => db.query("SELECT position,prompt_id,input,state,native_state,envelope_json,result_json FROM run_steps WHERE run_id=? ORDER BY position").all(first.runId))).toEqual([
     {position:0,prompt_id:prompt.id,input:prompt.text,state:"completed",native_state:"completed",envelope_json:null,result_json:null},
   ]);
@@ -486,7 +500,7 @@ test("positively reconciled interrupted submission permits a fresh receipt and n
   await f.until(() => f.client.prompts.length >= 2,"replacement native submission");
   expect(f.client.prompts[1]?.sessionID).not.toBe(prompt.sessionID);
   expect(f.client.scriptErrors).toEqual([]);
-},{configured:true,script:() => ({version:1,kind:"complete",reply:"Owned fixture outcome"})}),20000);
+},{configured:true,script:async () => "interrupted"}),20000);
 
 test("Stop interrupts represented active native work without treating its acknowledgement as settlement", async () => mediaApiFixture(async f => {
   seed(f);
@@ -499,18 +513,18 @@ test("Stop interrupts represented active native work without treating its acknow
   if (!prompt) throw new Error("Expected the owned submitted prompt");
   expect((await f.request(`/runs/${first.runId}/stop`, {method:"POST",headers:{"content-type":"application/json"},body:"{}"})).status).toBe(200);
   await f.stop();
-  f.client.interrupts.length = 0;
+  f.client.interrupts.clear();
   const db = new Database(f.dbPath), supervisor = historicalSupervisor(db, f);
   try {
     await supervisor.poll();
-    expect(f.client.interrupts).toEqual([prompt.sessionID]);
+    expect([...f.client.interrupts]).toEqual([prompt.sessionID]);
     expect(db.query("SELECT status,cancellation_state FROM runs WHERE id=?").get(first.runId))
       .toEqual({status:"interrupted",cancellation_state:"pending"});
     expect(db.query("SELECT envelope_json,result_json FROM run_steps WHERE run_id=?").get(first.runId))
       .toEqual({envelope_json:null,result_json:null});
     expect(f.client.prompts).toHaveLength(1);
   } finally { await supervisor.stop(); db.close(); }
-},{configured:true,script:() => ({version:1,kind:"complete",reply:"Owned fixture outcome"})}),20000);
+},{configured:true,script:async () => "interrupted"}),20000);
 
 async function historicalSettledWeave(f: MediaApiFixture, status: "failed" | "interrupted") {
   seed(f); f.client.holdOutput = true;
@@ -572,7 +586,7 @@ for (const status of ["failed", "interrupted"] as const) test(`supervisor re-ver
   expect(control(await body(replacement)).runId).not.toBe(first.runId);
   expect(f.client.prompts).toHaveLength(1);
   expect(preserved()).toEqual(before);
-}, { configured: true, script: () => ({ version: 1, kind: "complete", reply: "Unused" }) }), 20000);
+}, { configured: true, script: async () => "interrupted" }), 20000);
 
 for (const evidence of ["missing", "foreign", "active"] as const) test(`unverified settled weave remains blocked with ${evidence} native evidence`, async () => mediaApiFixture(async f => {
   const { first, prompt } = await historicalSettledWeave(f, "failed");
@@ -588,7 +602,7 @@ for (const evidence of ["missing", "foreign", "active"] as const) test(`unverifi
     const result = await adapter.cancel(first.runId, saved, { promptId: prompt.id, input: prompt.text }).then(value => value, () => "conflict");
     expect(["pending", "conflict"]).toContain(result);
     const historyReads = f.client.historyRequests.length;
-    const interrupts = f.client.interrupts.length;
+    const interrupts = new Set(f.client.interrupts);
     const cancellations = f.client.inboxCancellations.length;
     const preserved = f.graph();
     const responses = f.read(db => ["responses", "response_thoughts"].map(table => db.query(`SELECT rowid,* FROM ${table} ORDER BY rowid`).all()));
@@ -596,7 +610,7 @@ for (const evidence of ["missing", "foreign", "active"] as const) test(`unverifi
     expect(f.client.historyRequests.slice(historyReads)).toContain(prompt.sessionID);
     expect(f.client.inboxCancellations.slice(cancellations)).toEqual([]);
     // The existing cleanup may interrupt its own represented work (or an idle session), never foreign work.
-    const newInterrupts = f.client.interrupts.slice(interrupts);
+    const newInterrupts = [...f.client.interrupts].filter(id => !interrupts.has(id));
     if (evidence === "foreign") expect(newInterrupts).toEqual([]);
     else expect(newInterrupts.every(sessionID => sessionID === prompt.sessionID)).toBe(true);
     expect(f.graph()).toEqual(preserved);
@@ -604,14 +618,14 @@ for (const evidence of ["missing", "foreign", "active"] as const) test(`unverifi
     expect(f.read(db => ({ run: db.query("SELECT * FROM runs WHERE id=?").get(first.runId), steps: db.query("SELECT * FROM run_steps WHERE run_id=?").all(first.runId) }))).toEqual(before);
     expect(object((await body(await f.request(`${endpoint("root")}/by-key/fresh`))).eligibility)).toMatchObject({ eligible: false, reason: "work-unverified" });
     expect(f.client.prompts).toHaveLength(1);
-    if (evidence === "foreign") expect(f.client.interrupts).toEqual([]);
+    if (evidence === "foreign") expect(f.client.interrupts.size).toBe(0);
   } finally { await supervisor.stop(); db.close(); }
   await f.stop(); await f.start();
   const blocked = await f.request(endpoint("root"), command("fresh"));
   expect(blocked.status).toBe(409);
   expect((await body(blocked)).code).toBe("interpretation-unsettled");
   expect(f.client.prompts).toHaveLength(1);
-}, { configured: true, script: () => ({ version: 1, kind: "complete", reply: "Unused" }) }), 20000);
+}, { configured: true, script: async () => "interrupted" }), 20000);
 
 for (const sameKey of [true, false]) test(`simultaneous ${sameKey ? "same" : "different"}-key commands retain one durable admission`, async () => mediaApiFixture(async f => {
   seed(f);

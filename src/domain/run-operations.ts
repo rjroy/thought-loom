@@ -24,7 +24,7 @@ export interface StepReceipt { readonly operation: StepOperation; readonly resul
 export interface WeaveIntent { readonly subjectId: string; readonly triggerId: string }
 
 /** Shared authority for trusted operations and model dispatch; neither can choose another run's subject or contribution. */
-export function stepOperationScope(run: RunRecord, intent: WeaveIntent | null, operation: StepOperation, purpose: WeavePurpose = "ordinary"): { readonly subjectId: string | null; readonly refs: readonly string[] } {
+export function stepOperationScope(run: Pick<RunRecord,"kind" | "inputThoughtId">, intent: WeaveIntent | null, operation: StepOperation, purpose: WeavePurpose = "ordinary"): { readonly subjectId: string | null; readonly refs: readonly string[] } {
   if (run.kind !== "weave" && run.kind !== "evolve") throw new RunForbiddenError();
   if (run.kind === "weave" && !intent) throw new RunConflictError("Legacy weave subject is unknown");
   const subjectId = run.kind === "weave" ? intent?.subjectId ?? null : operation.type === "title-fill" ? run.inputThoughtId : null;

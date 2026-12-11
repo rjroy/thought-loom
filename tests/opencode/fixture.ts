@@ -105,19 +105,7 @@ try {
       holdSeen=true; await new Promise<void>(resolve=>{ releaseHeld=resolve; });
     }
     if (title) output='Fixture native title';
-    else if (job.context.job.kind==='export') {
-      if (job.context.job.request === 'fixture-malicious-export') output=request('interpretation',{text:'fixture forbidden interpretation',sourceIds:[]});
-      else if (job.context.job.request !== 'fixture-cobalt-report') throw new Error('Unexpected export job');
-      else if (last.kind==='job') output=request('search',{query:'cobalt'});
-      else if (last.request.capability==='search') {
-        const source=last.result.candidates.find((candidate: {kind:string,snippet:string})=>candidate.kind==='thought' && candidate.snippet.includes('cobalt thought source'));
-        if (!source) throw new Error('Expected active fixture search candidate');
-        output=request('readThought',{id:source.id});
-      } else if (last.request.capability==='readThought') {
-        if (!last.result.thought || !last.result.thought.text.includes('cobalt thought source')) throw new Error('Expected full fixture source');
-        output={version:1,kind:'report',markdown:'# Fixture report\n\nFixture explanation, not verified fact.',sourceThoughtIds:[last.result.thought.id]};
-      } else throw new Error('Unexpected export capability');
-    }
+    else if (job.context.job.kind==='export') throw new Error('Export must not dispatch without its private native integration');
     else if (job.context.job.kind==='weave' && (job.context.job.purpose==='connection-only' || job.context.job.purpose==='connection-review')) output=complete('No findings.');
     else if (job.context.job.kind==='weave' && job.context.job.purpose==='daily-review') output={version:1,kind:'review-complete',titleCheck:'complete',connectionCheck:'complete'};
     else if (job.context.job.kind==='weave') output=last.kind==='job' ? request('title-fill',{title:'Fixture generated title'}) : complete('No findings.');
@@ -221,27 +209,21 @@ try {
   assert.equal(simpleTree.status,200); assert(simpleTree.text.includes('fixture original cobalt thought source')); assert(simpleTree.text.includes('fixture question')); assert(!simpleTree.text.includes('fixture development')); assert.deepEqual(snapshot(),before);
   steps.push({op:'public search and simple export',prefix:prefix.data,typo:typo.data,simpleOne,simpleTree,weaveSummary,knowledgeUnchanged:true});
 
-  const admissionExport=await call('/exports/agentic','POST',{request:'fixture-cobalt-report'}); assert.equal(admissionExport.status,201); const exportId=admissionExport.data.run.id;
-  const exportView=await until('agentic export completed',async()=>{const r=await call(`/runs/${exportId}`); if(r.data.status==='failed'||r.data.status==='interrupted')throw new Error(`agentic export ${r.data.status}`); return r.data.status==='completed'?r.data:null;}) as RunView;
-  assert.deepEqual(exportView.confirmedThoughtIds,[]); assert.equal(exportView.responseId,null);
-  const report=await markdown(`/exports/agentic/${exportId}`); assert.equal(report.status,200); assert.match(report.contentType??'',/^text\/markdown/); assert(report.text.startsWith('# Fixture report\n\nFixture explanation, not verified fact.')); assert(report.text.includes('## Sources')); assert(report.text.includes(rootId)); assert(report.text.includes('Fixture generated title')); assert(report.text.includes('thought author: user')); assert(report.text.includes('kind: captured-original')); assert(!report.text.includes(hiddenId)); assert(!report.text.includes('cobalt thought rejected fixture secret'));
-  const exportDb=new Database(appConfig.dbPath,{readonly:true}); let exportSteps:{envelope_json:string,result_json:string|null}[]; let artifact:{sources_json:string}|null;
-  try {exportSteps=exportDb.query('SELECT envelope_json,result_json FROM run_steps WHERE run_id=? ORDER BY position').all(exportId) as typeof exportSteps; artifact=exportDb.query('SELECT sources_json FROM export_reports WHERE run_id=?').get(exportId) as typeof artifact;} finally {exportDb.close();}
-  assert.equal(exportSteps.length,3); const envelopes=exportSteps.map(row=>JSON.parse(row.envelope_json)); const searchResult=JSON.parse(exportSteps[0].result_json ?? 'null'); const readResult=JSON.parse(exportSteps[1].result_json ?? 'null');
-  assert.equal(envelopes[0].request.capability,'search'); assert.equal(envelopes[1].request.capability,'readThought'); assert.equal(envelopes[1].request.arguments.id,rootId); assert.equal(envelopes[2].kind,'report'); assert.deepEqual(envelopes[2].sourceThoughtIds,[rootId]); assert(searchResult.candidates.some((candidate:{id:string})=>candidate.id===rootId)); assert(!searchResult.candidates.some((candidate:{id:string})=>candidate.id===hiddenId)); assert.equal(readResult.thought.id,rootId); assert.equal(readResult.thought.text,'fixture original cobalt thought source');
-  assert(artifact); assert.deepEqual(JSON.parse(artifact.sources_json),[{id:rootId,title:'Fixture generated title',author:'user',kind:'captured-original'}]);
-  assert.equal((await markdown(`/exports/agentic/${exportId}`,'GET',undefined,agentToken)).status,403);
+  // The separate 2.4.5 Export acceptance exercises native tools and a cited download.
+  // This 2.2.5 fixture deliberately has no private Export plugin.
+  const admissionExport=await call('/exports/agentic','POST',{request:'fixture-cobalt-report'});
+  assert.equal(admissionExport.status,503);
+  assert.deepEqual(admissionExport.data,{error:'Agentic Export requires a configured native OpenCode integration'});
   assert.equal((await markdown('/exports/agentic','POST',{request:'fixture unauthorized'},agentToken)).status,403);
+  const exportDb=new Database(appConfig.dbPath,{readonly:true});
+  try {
+    assert.deepEqual(exportDb.query("SELECT id FROM runs WHERE kind='export'").all(),[]);
+    assert.deepEqual(exportDb.query('SELECT run_id FROM export_reports').all(),[]);
+  } finally {exportDb.close();}
+  assert(!nativeCalls.some(call=>JSON.stringify(call).includes('fixture-cobalt-report')));
+  assert(!providerRequests.some(request=>JSON.stringify(request).includes('fixture-cobalt-report')));
   assert.deepEqual(snapshot(),before);
-  steps.push({op:'agentic report search read and download',run:exportView,report,exportSteps,hiddenExcluded:true,knowledgeUnchanged:true});
-
-  const malicious=await call('/exports/agentic','POST',{request:'fixture-malicious-export'}); assert.equal(malicious.status,201); const maliciousId=malicious.data.run.id;
-  const failed=await until('malicious export rejected',async()=>{const r=await call(`/runs/${maliciousId}`); if(r.data.status==='completed')throw new Error('Malicious export completed'); return r.data.status==='failed'?r.data:null;}) as RunView;
-  assert.deepEqual(failed.confirmedThoughtIds,[]); assert.equal(failed.responseId,null); assert.equal((await markdown(`/exports/agentic/${maliciousId}`)).status,409);
-  const maliciousDb=new Database(appConfig.dbPath,{readonly:true}); let maliciousSteps:{envelope_json:string|null}[];
-  try { maliciousSteps=maliciousDb.query('SELECT envelope_json FROM run_steps WHERE run_id=? ORDER BY position').all(maliciousId) as typeof maliciousSteps; assert.equal(maliciousDb.query('SELECT run_id FROM export_reports WHERE run_id=?').get(maliciousId),null); } finally {maliciousDb.close();}
-  assert(maliciousSteps.some(row=>row.envelope_json && JSON.parse(row.envelope_json).request?.capability==='interpretation')); assert.deepEqual(snapshot(),before);
-  steps.push({op:'agentic malicious knowledge write rejected',run:failed,maliciousSteps,downloadStatus:409,knowledgeUnchanged:true});
+  steps.push({op:'agentic export unavailable without native integration',status:admissionExport.status,knowledgeUnchanged:true});
   result.result='PASS';
 } catch(e) { result.error = e instanceof Error ? `${e.name}: ${e.message}` : String(e); }
 finally {

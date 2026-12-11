@@ -29,7 +29,8 @@ export async function reconcileSearchCancellation(client: PublicClient, identity
     const cursors = new Set<string>();
     let cursor: string | undefined;
     do {
-      const page = await call("message.list",() => client.history({sessionID:binding.sessionId,order:"asc",...(cursor === undefined ? {} : {cursor})}));
+      const page = await call("message.list",() => client.history({sessionID:binding.sessionId,order:"asc",
+         ...(identity.manifest.version === 2 ? {exportTools:true} : {}),...(cursor === undefined ? {} : {cursor})}));
       for (const message of page.data) messages.push(message);
       cursor = page.cursor.next;
       if (cursor !== undefined && (typeof cursor !== "string" || !cursor || cursors.has(cursor))) throw new AgentBindingError("Search native history cursor differs");
@@ -53,7 +54,7 @@ export async function reconcileSearchCancellation(client: PublicClient, identity
     if (!facts.inactive) {
       const fresh = await observe();
       // Queued IDs or an active flag alone cannot identify the active input. Already-terminal users do not identify new work either.
-      if (fresh.whollyOwned && fresh.admissions.length === authorizedCount && fresh.prompts.length < authorizedCount && !fresh.inactive) {
+      if (fresh.whollyOwned && fresh.admissions.length === authorizedCount && fresh.terminalBoundaryCount < authorizedCount && !fresh.inactive) {
         await call("session.interrupt",async () => { await client.interrupt({sessionID:binding.sessionId}); });
       }
     }

@@ -1,16 +1,15 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { OpenCodeAdapter } from "../src/agent/opencode-adapter";
-import { RunWorker, type ScreeningPair } from "../src/agent/worker";
+import type { ScreeningPair } from "../src/agent/worker";
 import { RunService } from "../src/domain/run";
-import { ScriptedClient } from "./agentic-search-capability-fixture";
 import { bounded } from "./fixtures/media-files";
-import { mediaPathFixture, pathBinding, pathComplete, pathRequest, type MediaPathFixture } from "./fixtures/media-path-worker";
+import { mediaPathFixture, type MediaPathFixture } from "./fixtures/media-path-worker";
 import { connectionDiscoveryIntent, resolveWeavePurpose } from "../src/domain/weave-scheduling";
-import { RunFenceError, RunForbiddenError } from "../src/domain/run";
+import { RunFenceError } from "../src/domain/run";
 import { SqliteReinterpretations } from "../src/storage/reinterpretation";
 import { SqliteRunRepository } from "../src/storage/run";
-import { SqliteCapabilityDispatcher } from "../src/storage/capability";
+import { nativeCompletion, nativeTool, nativeWorkflowWorker, ownedWorkflowService } from "./fixtures/native-workflow-worker";
+import type { NativeWorkflowTestScript } from "./fixtures/evolve-native-client";
 
 type Owner = {id:string;status:string;triggerId:string};
 function owners(db: Database, subjectId:string): Owner[] {
@@ -27,46 +26,52 @@ function oneOwner(db: Database, subjectId:string): Owner {
   expect(resolveWeavePurpose("ai-interpretation",owner.triggerId,null)).toBe("connection-only");
   return owner;
 }
-function screenedWorker(f: MediaPathFixture, script: (index:number,input:string) => object) {
-  const pairs: ScreeningPair[] = [], client = new ScriptedClient(script);
-  const instance = new RunWorker({db:f.db,...f.sources,bindingFor:run => pathBinding(run,f.directory),
+function nativeScreenedWorker(f: MediaPathFixture, script: NativeWorkflowTestScript) {
+  const pairs: ScreeningPair[] = [];
+  return {...nativeWorkflowWorker(f.db,f.sources,f.directory,script,{
     mediaPath:async sourceId => { if (sourceId !== f.source.mediaSource.id) throw new Error("Unexpected source"); return f.path; },
-    connectionScreening:{identity:"owned-creation-judge",async judge(pair) { pairs.push(pair); return pair.thoughtB.id === f.subjectId ? 0.6 : 0.1; }},
-    native:bindings => new OpenCodeAdapter(client,bindings,bindings.assertActive.bind(bindings),f.sources.logger)});
-  return {instance,client,pairs};
+    screening:{identity:"owned-creation-judge",async judge(pair) { pairs.push(pair); return pair.thoughtB.id === f.subjectId ? 0.6 : 0.1; }},
+  }),pairs};
 }
 
 test("each sibling interpretation has one connection-only owner and replay creates no recursive work or public reply", async () => mediaPathFixture(async f => {
   const run = f.ops.admitWeave("user",{subjectId:f.subjectId,triggerId:"sibling-discovery"});
-  const w = f.worker(index => index === 0 ? pathRequest("interpretation",{text:"First owned interpretation",sourceIds:[]}) :
-    index === 1 ? pathRequest("interpretation",{text:"Second owned interpretation",sourceIds:[]}) : pathComplete("Parent weave complete"));
+  const w = f.nativeWorker(async turn => {
+    await nativeTool(turn,"thoughtloom_title_fill",{title:"Owned source"});
+    const args = {text:"First owned interpretation",sourceIds:[]};
+    const first = await turn.call("thoughtloom_interpretation",args);
+    expect(first.status).toBe(200);
+    const replay = w.instance.workflowToolBroker.invoke({sessionId:turn.input.sessionID,promptId:turn.input.id,requestId:"request-2",
+      messageId:`${turn.input.id}-tool-2`,toolCallId:"call-2",tool:"thoughtloom_interpretation",arguments:args},ownedWorkflowService,() => {});
+    expect(replay).toBe(first.content);
+    await nativeTool(turn,"thoughtloom_interpretation",{text:"Second owned interpretation",sourceIds:[]});
+    await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"Parent weave complete"});
+  });
   await f.until(w.instance,run.id,() => issued(f.db,run.id).length === 2);
   const ids = issued(f.db,run.id);
   expect(ids).toHaveLength(2);
   const discovery = ids.map(id => oneOwner(f.db,id));
   expect(new Set(discovery.map(item => item.id)).size).toBe(2);
-  const current = f.steps.steps(run.id).at(-1);
-  if (!current || current.envelope?.kind !== "request") throw new Error("Expected committed interpretation request");
-  const replay = f.capabilities.dispatch({runId:run.id,generation:f.run(run.id).generation},current.promptId,current.envelope.request);
-  expect(replay.type).toBe("interpretation");
   expect(ids.map(id => owners(f.db,id).map(owner => owner.id))).toEqual(discovery.map(owner => [owner.id]));
   await f.finish(w.instance,run.id);
   const originalThoughts = f.db.query("SELECT id FROM thoughts ORDER BY rowid").all();
   for (const owner of discovery) {
-    const child = f.worker(() => pathComplete("No connection warranted"));
+    let capabilities: readonly string[] = [];
+    const child = f.nativeWorker(async turn => {
+      capabilities = turn.tools;
+      await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"No connection warranted"});
+    });
     await f.finish(child.instance,owner.id);
     expect(f.run(owner.id).status).toBe("completed");
     const initial = child.client.prompts[0];
     if (!initial) throw new Error("Expected discovery prompt");
-    const prompt = JSON.parse(initial.text) as {capabilities:{capability:string}[]};
-    const capabilities = prompt.capabilities.map(item => item.capability);
-    expect(capabilities).toContain("connection");
-    expect(capabilities).toContain("readThought");
-    expect(capabilities).not.toContain("interpretation");
-    expect(capabilities).not.toContain("development");
-    expect(capabilities).not.toContain("title-fill");
+    expect(capabilities).toContain("thoughtloom_connection");
+    expect(capabilities).toContain("thoughtloom_read_thought");
+    expect(capabilities).not.toContain("thoughtloom_interpretation");
+    expect(capabilities).not.toContain("thoughtloom_development");
+    expect(capabilities).not.toContain("thoughtloom_title_fill");
     expect(f.runs.reply(owner.id)).toBeNull();
-    expect(f.steps.steps(owner.id).at(-1)?.envelope).toEqual({version:1,kind:"complete",reply:"No connection warranted"});
+    expect(child.client.receipts.at(-1)?.tool).toBe("thoughtloom_complete_weave");
   }
   await w.instance.tick(run.id);
   expect(ids.map(id => owners(f.db,id).map(owner => owner.id))).toEqual(discovery.map(owner => [owner.id]));
@@ -75,24 +80,29 @@ test("each sibling interpretation has one connection-only owner and replay creat
 
 test("generated thought, receipt, issued result and discovery owner roll back together on admission failure", async () => mediaPathFixture(async f => {
   const run = f.ops.admitWeave("user",{subjectId:f.subjectId,triggerId:"discovery-rollback"});
-  const w = f.worker(() => pathRequest("interpretation",{text:"Owned atomic interpretation",sourceIds:[]}));
-  await f.until(w.instance,run.id,() => f.steps.steps(run.id).at(-1)?.envelope?.kind === "request");
-  const step = f.steps.steps(run.id).at(-1);
-  if (!step || step.envelope?.kind !== "request") throw new Error("Expected interpretation request");
+  f.titles.setUser("user",f.subjectId,"Owned subject");
   const before = f.db.query("SELECT id FROM thoughts ORDER BY rowid").all();
   f.db.exec(`CREATE TRIGGER owned_discovery_fault BEFORE INSERT ON runs
     WHEN NEW.weave_trigger_id LIKE 'connection-discovery:%' BEGIN SELECT RAISE(ABORT,'owned discovery admission fault'); END;`);
-  const claim = {runId:run.id,generation:f.run(run.id).generation};
-  try {
-    expect(() => f.capabilities.dispatch(claim,step.promptId,step.envelope?.kind === "request" ? step.envelope.request : null)).toThrow("owned discovery admission fault");
+  const w = f.nativeWorker(async turn => {
+    const failure = await turn.call("thoughtloom_interpretation",{text:"Owned atomic interpretation",sourceIds:[]});
+    expect(failure.status).toBe(500);
     expect(f.db.query("SELECT id FROM thoughts ORDER BY rowid").all()).toEqual(before);
     expect(issued(f.db,run.id)).toEqual([]);
-    expect(f.ops.stepReceipt(run.id,step.promptId)).toBeNull();
-    expect(f.steps.steps(run.id).at(-1)?.result).toBeNull();
-  } finally { f.db.exec("DROP TRIGGER owned_discovery_fault"); }
-  const result = f.capabilities.dispatch(claim,step.promptId,step.envelope.request);
-  if (result.type !== "interpretation") throw new Error("Expected interpretation");
-  oneOwner(f.db,result.thought.id);
+    expect(f.db.query("SELECT * FROM run_operation_receipts WHERE run_id=?").all(run.id)).toEqual([]);
+    expect(f.db.query("SELECT * FROM native_workflow_tool_receipts WHERE run_id=?").all(run.id)).toEqual([]);
+    f.db.exec("DROP TRIGGER owned_discovery_fault");
+    await nativeTool(turn,"thoughtloom_interpretation",{text:"Owned atomic interpretation",sourceIds:[]});
+    await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"Complete"});
+  });
+  try {
+    await f.finish(w.instance,run.id);
+    expect(f.run(run.id).status).toBe("completed");
+    expect(w.client.scriptErrors).toEqual([]);
+    const child = issued(f.db,run.id)[0];
+    if (!child) throw new Error("Expected interpretation");
+    oneOwner(f.db,child);
+  } finally { f.db.exec("DROP TRIGGER IF EXISTS owned_discovery_fault"); }
 },null));
 
 test("Evolve contribution, original run and discovery owner roll back together on admission failure", async () => mediaPathFixture(async f => {
@@ -123,17 +133,23 @@ test("connection-only Weaver creates a warranted fixed-subject connection from n
   const admission = f.admissions.admit("user","evolve",{parentId:f.subjectId,text:"Owned connection subject"});
   const contribution = admission.contribution; if (!contribution) throw new Error("Expected contribution");
   const owner = oneOwner(f.db,contribution.id);
-  const w = screenedWorker(f,index => index === 0 ? pathRequest("connection",{fromId:contribution.id,toId:f.subjectId,category:"extends",explanation:"Owned conceptual explanation",sourceIds:[f.subjectId]}) : pathComplete("One warranted connection"));
+  const args = {fromId:contribution.id,toId:f.subjectId,category:"extends",explanation:"Owned conceptual explanation",sourceIds:[f.subjectId]};
+  let connectionId = "";
+  const w = nativeScreenedWorker(f,async turn => {
+    const result = await turn.call("thoughtloom_connection",args);
+    expect(result.status).toBe(200);
+    const decoded = JSON.parse(result.content ?? "null") as {type:string;status:string;connection:{id:string}};
+    expect(decoded).toMatchObject({type:"connection",status:"created",connection:args});
+    connectionId = decoded.connection.id;
+    expect(w.instance.workflowToolBroker.invoke({sessionId:turn.input.sessionID,promptId:turn.input.id,requestId:"request-1",
+      messageId:`${turn.input.id}-tool-1`,toolCallId:"call-1",tool:"thoughtloom_connection",arguments:args},ownedWorkflowService,() => {})).toBe(result.content);
+    await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"One warranted connection"});
+  });
   const responses = f.db.query("SELECT id FROM responses ORDER BY rowid").all();
   try {
     await f.until(w.instance,owner.id,() => f.db.query("SELECT 1 FROM connections").get() !== null);
-    const step = f.steps.steps(owner.id).at(-1);
-    if (!step || step.envelope?.kind !== "request") throw new Error("Expected connection receipt");
-    const result = f.capabilities.dispatch({runId:owner.id,generation:f.run(owner.id).generation},step.promptId,step.envelope.request);
-    expect(result.type).toBe("connection");
-    if (result.type !== "connection" || result.status !== "created") throw new Error("Expected created connection");
-    expect(result.connection).toMatchObject({fromId:contribution.id,toId:f.subjectId,category:"extends",proposedBy:"ai",explanation:"Owned conceptual explanation",sourceIds:[f.subjectId]});
-    expect(f.db.query("SELECT id FROM connections").all()).toEqual([{id:result.connection.id}]);
+    expect(f.store.getConnection(connectionId)).toMatchObject({...args,proposedBy:"ai"});
+    expect(f.db.query("SELECT id FROM connections").all()).toEqual([{id:connectionId}]);
     expect(f.db.query("SELECT full_read FROM run_context WHERE run_id=? AND kind='thought' AND ref_id=?").get(owner.id,f.subjectId)).toEqual({full_read:1});
     await f.finish(w.instance,owner.id);
     expect(f.run(owner.id).status).toBe("completed"); expect(f.runs.reply(owner.id)).toBeNull();
@@ -142,22 +158,24 @@ test("connection-only Weaver creates a warranted fixed-subject connection from n
   } finally { w.instance.pause(); await w.instance.drain(); }
 }));
 
-test.each(["interpretation","development","title-fill"] as const)("connection-only denies %s effects and cached result replay", async capability => mediaPathFixture(async f => {
+test.each(["interpretation","development","title-fill"] as const)("connection-only denies repeated %s tool calls without effects", async capability => mediaPathFixture(async f => {
   const admission = f.admissions.admit("user","evolve",{parentId:f.subjectId,text:"Owned authority contribution"});
   if (!admission.contribution) throw new Error("Expected contribution");
   const owner = oneOwner(f.db,admission.contribution.id);
   const args = capability === "title-fill" ? {title:"Forbidden title"} : capability === "development" ?
     {parentId:admission.contribution.id,text:"Forbidden development",sourceIds:[]} : {text:"Forbidden interpretation",sourceIds:[]};
-  const w = f.worker(() => pathRequest(capability,args));
-  await f.until(w.instance,owner.id,() => f.steps.steps(owner.id).at(-1)?.envelope?.kind === "request");
-  const step = f.steps.steps(owner.id).at(-1);
-  if (!step || step.envelope?.kind !== "request") throw new Error("Expected forbidden request");
-  const claim = {runId:owner.id,generation:f.run(owner.id).generation};
   const before = f.db.query("SELECT id FROM thoughts ORDER BY rowid").all();
-  expect(() => f.capabilities.dispatch(claim,step.promptId,step.envelope?.kind === "request" ? step.envelope.request : null)).toThrow(RunForbiddenError);
-  f.db.run("UPDATE run_steps SET result_json=? WHERE run_id=? AND prompt_id=?",[JSON.stringify({type:capability,status:"unchanged"}),owner.id,step.promptId]);
-  expect(() => f.capabilities.dispatch(claim,step.promptId,step.envelope?.kind === "request" ? step.envelope.request : null)).toThrow(RunForbiddenError);
-  expect(() => f.ops.completeWeave(claim,step.promptId)).toThrow(RunForbiddenError);
+  const tool = `thoughtloom_${capability.replaceAll("-","_")}`;
+  const w = f.nativeWorker(async turn => {
+    expect(turn.tools).not.toContain(tool);
+    expect((await turn.call(tool,args)).status).toBe(403);
+    expect((await turn.call(tool,args)).status).toBe(403);
+    expect(f.db.query("SELECT * FROM native_workflow_tool_receipts WHERE run_id=?").all(owner.id)).toEqual([]);
+    await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"No changes"});
+  });
+  await f.finish(w.instance,owner.id);
+  expect(f.run(owner.id).status).toBe("completed");
+  expect(w.client.scriptErrors).toEqual([]);
   expect(f.db.query("SELECT id FROM thoughts ORDER BY rowid").all()).toEqual(before);
   expect(f.store.getThought(admission.contribution.id)?.title).toBeNull();
   expect(f.runs.reply(owner.id)).toBeNull();
@@ -172,21 +190,35 @@ test("connection-only cannot connect unrelated endpoints or act as interpretatio
   const explicit = interpretations.admit(subjectId,"parallel-interpretation").snapshot.run;
   if (!explicit) throw new Error("Expected independent interpretation");
   expect(f.runs.claim(explicit.id).runId).toBe(explicit.id);
-  const w = f.worker(() => pathRequest("connection",{fromId:f.subjectId,toId:f.source.id,category:"related",explanation:"Unrelated to fixed subject",sourceIds:[]}));
-  await f.until(w.instance,owner.id,() => f.steps.steps(owner.id).at(-1)?.envelope?.kind === "request");
-  const step = f.steps.steps(owner.id).at(-1);
-  if (!step || step.envelope?.kind !== "request") throw new Error("Expected connection request");
-  expect(() => f.ops.executeStep({runId:owner.id,generation:f.run(owner.id).generation},step.promptId,{type:"connection",fromId:f.subjectId,toId:f.source.id,category:"related",explanation:"Unrelated to fixed subject",sourceIds:[]})).toThrow(RunForbiddenError);
-  expect(f.db.query("SELECT id FROM connections").all()).toEqual([]);
-  f.runs.stop(owner.id);
-  expect(() => interpretations.prepareRetirement(subjectId,owner.id)).toThrow();
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const w = f.nativeWorker(async turn => {
+    const result = await nativeTool(turn,"thoughtloom_connection",{fromId:f.subjectId,toId:f.source.id,category:"related",explanation:"Unrelated to fixed subject",sourceIds:[]});
+    expect(result).toMatchObject({ok:false});
+    entered.resolve(); await release.promise;
+    return "interrupted";
+  });
+  let flight: Promise<void> = Promise.resolve();
+  for (let i=0;i<12;i++) {
+    flight = w.instance.tick(owner.id);
+    if (await Promise.race([entered.promise.then(() => true),flight.then(() => false)])) break;
+  }
+  try {
+    await bounded(entered.promise,"unrelated connection refusal");
+    expect(f.db.query("SELECT id FROM connections").all()).toEqual([]);
+    f.runs.stop(owner.id);
+    expect(() => interpretations.prepareRetirement(subjectId,owner.id)).toThrow();
+  } finally { release.resolve(); await bounded(flight,"unrelated connection cleanup"); }
+  expect(w.client.scriptErrors).toEqual([]);
 }));
 
 test("all generated text creation owners screen exhaustively, including siblings and reinterpretation, without duplicate follow-up screening", async () => mediaPathFixture(async f => {
   const admission = f.admissions.admit("user","evolve",{parentId:f.subjectId,text:"Owned screened contribution"});
   if (!admission.contribution) throw new Error("Expected contribution");
   f.titles.setUser("user",admission.contribution.id,"Screened contribution");
-  const evolve = f.worker(index => index < 2 ? pathRequest("development",{parentId:admission.contribution?.id,text:`Owned generated development ${index}`,sourceIds:[]}) : pathComplete("Owned discussion"));
+  const evolve = f.nativeWorker(async turn => {
+    for (let index=0;index<2;index++) await nativeTool(turn,"thoughtloom_development",{parentId:admission.contribution?.id,text:`Owned generated development ${index}`,sourceIds:[]});
+    await nativeCompletion(turn,"thoughtloom_complete_evolve",{reply:"Owned discussion"});
+  });
   await f.finish(evolve.instance,admission.run.id);
   const developments = issued(f.db,admission.run.id), latest = developments.at(-1);
   if (!latest) throw new Error("Expected developments");
@@ -194,10 +226,16 @@ test("all generated text creation owners screen exhaustively, including siblings
   if (!ordinary) throw new Error("Expected ordinary latest-development follow-up");
   f.titles.setUser("user",latest,"Latest development");
   f.titles.setUser("user",f.source.id,"Source label");
-  const followup = screenedWorker(f,index => index < 2 ? pathRequest("interpretation",{text:`Owned sibling interpretation ${index}`,sourceIds:[]}) : pathComplete("Owned follow-up"));
+  const followup = nativeScreenedWorker(f,async turn => {
+    for (let index=0;index<2;index++) await nativeTool(turn,"thoughtloom_interpretation",{text:`Owned sibling interpretation ${index}`,sourceIds:[]});
+    await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"Owned follow-up"});
+  });
   const reinterpretations = new SqliteReinterpretations(f.db,f.sources), reinterpretation = reinterpretations.admit(f.source.id,"new-owned-source").snapshot.run;
   if (!reinterpretation) throw new Error("Expected reinterpretation run");
-  const media = screenedWorker(f,index => index === 0 ? pathRequest("interpretation",{text:"Owned fresh source interpretation",sourceIds:[]}) : pathComplete("Owned source outcome"));
+  const media = nativeScreenedWorker(f,async turn => {
+    await nativeTool(turn,"thoughtloom_interpretation",{text:"Owned fresh source interpretation",sourceIds:[]});
+    await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"Owned source outcome"});
+  });
   const workers = [followup,media];
   try {
     await f.finish(followup.instance,ordinary.id); await f.finish(media.instance,reinterpretation.id);
@@ -211,7 +249,7 @@ test("all generated text creation owners screen exhaustively, including siblings
       const discovery = owners(f.db,subjectId).filter(owner => resolveWeavePurpose("developing-idea",owner.triggerId,null) === "connection-only");
       expect(discovery).toHaveLength(1);
       const owner = discovery[0]; if (!owner) throw new Error("Expected creation owner");
-      const w = screenedWorker(f,() => pathComplete("No useful connection")); workers.push(w);
+      const w = nativeScreenedWorker(f,turn => nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"No useful connection"})); workers.push(w);
       await f.finish(w.instance,owner.id);
       expect(f.run(owner.id).status).toBe("completed");
       expect(w.pairs.map(pair => pair.thoughtB.id).sort()).toEqual(textIds.filter(id => id !== subjectId));
@@ -230,45 +268,75 @@ test("all generated text creation owners screen exhaustively, including siblings
 test("creation receipt replay and Evolve Stop use durable origins on a reopened database connection", async () => mediaPathFixture(async f => {
   const admission = f.admissions.admit("user","evolve",{parentId:f.subjectId,text:"Owned restart contribution"});
   if (!admission.contribution) throw new Error("Expected contribution");
-  const w = f.worker(() => pathRequest("development",{parentId:admission.contribution?.id,text:"Owned restart development",sourceIds:[]}));
-  await f.until(w.instance,admission.run.id,() => issued(f.db,admission.run.id).length === 1);
-  w.instance.pause(); await w.instance.drain();
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const args = {parentId:admission.contribution.id,text:"Owned restart development",sourceIds:[]};
+  let content: string | null = null;
+  const w = f.nativeWorker(async turn => {
+    const result = await turn.call("thoughtloom_development",args);
+    expect(result.status).toBe(200); content = result.content;
+    entered.resolve(); await release.promise;
+    return "interrupted";
+  });
+  let flight: Promise<void> = Promise.resolve();
+  for (let i=0;i<12;i++) {
+    flight = w.instance.tick(admission.run.id);
+    if (await Promise.race([entered.promise.then(() => true),flight.then(() => false)])) break;
+  }
+  await bounded(entered.promise,"restart development receipt");
   const child = issued(f.db,admission.run.id)[0]; if (!child) throw new Error("Expected development");
   const ownerIds = [oneOwner(f.db,admission.contribution.id).id,oneOwner(f.db,child).id];
   const reopened = new Database(f.db.filename);
   try {
-    const runs = new SqliteRunRepository(reopened,f.sources), step = f.steps.steps(admission.run.id).at(-1);
-    if (!step || step.envelope?.kind !== "request") throw new Error("Expected replayable request");
-    const result = new SqliteCapabilityDispatcher(reopened,f.sources).dispatch({runId:admission.run.id,generation:f.run(admission.run.id).generation},step.promptId,step.envelope.request);
-    expect(result.type).toBe("development");
+    const runs = new SqliteRunRepository(reopened,f.sources), prompt = w.client.prompts[0];
+    if (!prompt) throw new Error("Expected replayable native prompt");
+    const replay = nativeWorkflowWorker(reopened,f.sources,f.directory,async () => {});
+    expect(replay.instance.workflowToolBroker.invoke({sessionId:prompt.sessionID,promptId:prompt.id,requestId:"request-1",
+      messageId:`${prompt.id}-tool-1`,toolCallId:"call-1",tool:"thoughtloom_development",arguments:args},ownedWorkflowService,() => {})).toBe(content);
     expect([oneOwner(reopened,admission.contribution.id).id,oneOwner(reopened,child).id]).toEqual(ownerIds);
     runs.stop(admission.run.id);
     expect(ownerIds.map(id => runs.get(id)?.status)).toEqual(["interrupted","interrupted"]);
-  } finally { reopened.close(); }
+  } finally { reopened.close(); release.resolve(); await bounded(flight,"restart workflow cleanup"); }
 }));
 
 test("Evolve Stop fences a held discovery native result before it can create a connection", async () => mediaPathFixture(async f => {
   const admission = f.admissions.admit("user","evolve",{parentId:f.subjectId,text:"Owned native-stop contribution"});
   if (!admission.contribution) throw new Error("Expected contribution");
-  const owner = oneOwner(f.db,admission.contribution.id), w = f.worker(() => pathRequest("connection",{fromId:admission.contribution?.id,toId:f.subjectId,category:"related",explanation:"Late proposed link",sourceIds:[]}));
-  await f.until(w.instance,owner.id,() => w.client.prompts.length === 1);
+  const owner = oneOwner(f.db,admission.contribution.id);
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-  w.client.beforeHistory = async () => { entered.resolve(); await release.promise; };
-  const flight = w.instance.tick(owner.id);
+  const w = f.nativeWorker(async () => {
+    entered.resolve(); await release.promise;
+    return "interrupted";
+  });
+  let flight: Promise<void> = Promise.resolve();
+  for (let i=0;i<12;i++) {
+    flight = w.instance.tick(owner.id);
+    const reached = await Promise.race([entered.promise.then(() => true),flight.then(() => false)]);
+    if (reached) break;
+  }
   try {
-    await bounded(entered.promise,"held discovery observation");
-    f.runs.stop(admission.run.id); w.client.beforeHistory = undefined; release.resolve();
-    await bounded(flight,"fenced discovery observation");
+    await bounded(entered.promise,"held discovery callback");
+    f.runs.stop(admission.run.id);
+    const prompt = w.client.prompts[0];
+    if (!prompt) throw new Error("Expected protected discovery prompt");
+    expect(w.instance.workflowToolBroker.authorize({sessionId:prompt.sessionID,promptId:prompt.id,requestId:"late-request",results:[]},
+      "http://127.0.0.1:44991",() => {})).toBe(false);
+    release.resolve();
+    await bounded(flight,"fenced discovery callback");
     expect(f.run(owner.id).status).toBe("interrupted");
     expect(f.db.query("SELECT id FROM connections").all()).toEqual([]);
     expect(f.steps.steps(owner.id).at(-1)?.envelope).toBeNull();
     expect(f.runs.reply(owner.id)).toBeNull();
-  } finally { w.client.beforeHistory = undefined; release.resolve(); await bounded(flight,"native observation cleanup"); }
+    expect(w.client.scriptErrors).toEqual([]);
+  } finally { release.resolve(); await bounded(flight,"native callback cleanup"); }
 }));
 
 test("a media interpretation gets its own discovery owner, not the source descriptor", async () => mediaPathFixture(async f => {
   const run = f.ops.admitWeave("user",{subjectId:f.source.id,triggerId:`media-import:${f.source.mediaSource.id}`});
-  const w = f.worker(index => index === 0 ? pathRequest("interpretation",{text:"Owned searchable image interpretation",sourceIds:[]}) : pathComplete("Source summarized"));
+  const w = f.nativeWorker(async turn => {
+    await nativeTool(turn,"thoughtloom_title_fill",{title:"Owned source"});
+    await nativeTool(turn,"thoughtloom_interpretation",{text:"Owned searchable image interpretation",sourceIds:[]});
+    await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"Source summarized"});
+  });
   await f.until(w.instance,run.id,() => issued(f.db,run.id).length === 1);
   const childId = issued(f.db,run.id)[0];
   if (!childId) throw new Error("Expected the committed media interpretation");
@@ -294,7 +362,10 @@ test("Evolve contribution and every development acquire independent discovery ow
   const contribution = admission.contribution;
   if (!contribution) throw new Error("Expected a contribution");
   f.titles.setUser("user",contribution.id,"Owned contribution");
-  const w = f.worker(index => index < 2 ? pathRequest("development",{parentId:contribution.id,text:`Owned development ${index}`,sourceIds:[]}) : pathComplete("Conversation complete"));
+  const w = f.nativeWorker(async turn => {
+    for (let index=0;index<2;index++) await nativeTool(turn,"thoughtloom_development",{parentId:contribution.id,text:`Owned development ${index}`,sourceIds:[]});
+    await nativeCompletion(turn,"thoughtloom_complete_evolve",{reply:"Conversation complete"});
+  });
   await f.until(w.instance,admission.run.id,() => issued(f.db,admission.run.id).length === 2);
   const developments = issued(f.db,admission.run.id);
   expect(developments).toHaveLength(2);
@@ -313,17 +384,27 @@ test("Stop on Evolve interrupts related discovery and fences a held local judgme
   const admission = f.admissions.admit("user","evolve",{parentId:f.subjectId,text:"Owned stoppable contribution"});
   const contribution = admission.contribution;
   if (!contribution) throw new Error("Expected a contribution");
-  const evolve = f.worker(index => index === 0 ? pathRequest("development",{parentId:contribution.id,text:"Owned saved development",sourceIds:[]}) : pathComplete("unused"));
-  await f.until(evolve.instance,admission.run.id,() => issued(f.db,admission.run.id).length === 1);
+  const evolveEntered = Promise.withResolvers<void>(), evolveRelease = Promise.withResolvers<void>();
+  const evolve = f.nativeWorker(async turn => {
+    await nativeTool(turn,"thoughtloom_development",{parentId:contribution.id,text:"Owned saved development",sourceIds:[]});
+    evolveEntered.resolve(); await evolveRelease.promise;
+    return "interrupted";
+  });
+  let evolveFlight: Promise<void> = Promise.resolve();
+  for (let i=0;i<12;i++) {
+    evolveFlight = evolve.instance.tick(admission.run.id);
+    const reached = await Promise.race([evolveEntered.promise.then(() => true),evolveFlight.then(() => false)]);
+    if (reached) break;
+  }
+  await bounded(evolveEntered.promise,"development receipt");
   const development = issued(f.db,admission.run.id)[0];
   if (!development) throw new Error("Expected the saved development");
   const contributionOwner = oneOwner(f.db,contribution.id), developmentOwner = oneOwner(f.db,development);
   f.store.saveConnection({id:"prior-connection",fromId:contribution.id,toId:f.subjectId,category:"related",proposedBy:"ai",explanation:"Already saved",sourceIds:[]});
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-  const client = new ScriptedClient(() => pathComplete("unused"));
-  const discovery = new RunWorker({db:f.db,...f.sources,bindingFor:run => pathBinding(run,f.directory),
-    connectionScreening:{identity:"owned-stop-screen",async judge() { entered.resolve(); await release.promise; return 1; }},
-    native:bindings => new OpenCodeAdapter(client,bindings,bindings.assertActive.bind(bindings),f.sources.logger)});
+  const {instance:discovery,client} = nativeWorkflowWorker(f.db,f.sources,f.directory,
+    turn => nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"unused"}),
+    {screening:{identity:"owned-stop-screen",async judge() { entered.resolve(); await release.promise; return 1; }}});
   const flight = discovery.tick(contributionOwner.id);
   try {
     await bounded(entered.promise,"discovery screening entry");
@@ -337,5 +418,9 @@ test("Stop on Evolve interrupts related discovery and fences a held local judgme
     expect(client.prompts).toEqual([]);
     expect(f.runs.reply(contributionOwner.id)).toBeNull();
     expect(f.store.getConnection("prior-connection")).toMatchObject({id:"prior-connection",proposedBy:"ai"});
-  } finally { release.resolve(); await bounded(flight,"discovery cleanup"); discovery.pause(); await discovery.drain(); }
+  } finally {
+    release.resolve(); evolveRelease.resolve();
+    await bounded(flight,"discovery cleanup"); await bounded(evolveFlight,"Evolve cleanup");
+    discovery.pause(); await discovery.drain();
+  }
 }));

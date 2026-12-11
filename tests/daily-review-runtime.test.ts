@@ -7,19 +7,27 @@ import { TitleService } from "../src/domain/title";
 import { SqliteTitleRepository } from "../src/storage/title";
 import { ExecutionOwnerHeldError, ExecutionOwnerLease } from "../src/storage/execution-owner";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
-import { ScriptedClient, config as agent } from "./agentic-search-capability-fixture";
+import { config as agent } from "./agentic-search-capability-fixture";
+import { EvolveNativeClient, type NativeWorkflowTestScript } from "./fixtures/evolve-native-client";
+import { nativeCompletion } from "./fixtures/native-workflow-worker";
 
 const credentials = {user:"owned-user-01234567890123456789012345",ai:"owned-agent-0123456789012345678901234"};
-const reviewComplete = {version:1,kind:"review-complete",titleCheck:"complete",connectionCheck:"complete"};
+const token = "owned-daily-runtime-callback-token-012345";
+const completeReview: NativeWorkflowTestScript = turn => nativeCompletion(turn,"thoughtloom_complete_weave",
+  {titleCheck:"complete",connectionCheck:"complete"});
 const initialTime = "2031-01-01T12:00:00.000Z";
 type Review = {runId:string;thoughtId:string;completedAt:string|null;status:string};
 
-async function fixture(options: {configured:boolean;unavailable?:boolean;count?:number;pretitleOthers?:boolean;script?:(index:number,input:string) => object;client?:ScriptedClient},
-  action:(f:{path:string;clock:{now:string};client:ScriptedClient;calls:{resolve:number;clients:number};read:<T>(fn:(db:Database) => T) => T;pulse:() => void;stop:() => Promise<void>}) => Promise<void>): Promise<void> {
+async function fixture(options: {configured:boolean;unavailable?:boolean;count?:number;pretitleOthers?:boolean;script?:NativeWorkflowTestScript},
+  action:(f:{path:string;clock:{now:string};client:EvolveNativeClient;calls:{resolve:number;clients:number};read:<T>(fn:(db:Database) => T) => T;pulse:() => void;stop:() => Promise<void>}) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join("/tmp/opencode","daily-runtime-")), path = join(dir,"owned.sqlite");
   const clock = {now:initialTime};
   let daemon: RunningDaemon | undefined, callback: (() => void) | undefined;
-  const client = options.client ?? new ScriptedClient(options.script ?? (() => reviewComplete));
+  const client = new EvolveNativeClient((path,body) => {
+    if (!daemon) throw new Error("Owned daemon unavailable");
+    return fetch(new URL(`/internal/opencode/v1${path}`,daemon.url),{method:"POST",
+      headers:{authorization:`Bearer ${token}`,"content-type":"application/json"},body:JSON.stringify(body)});
+  },options.script ?? completeReview);
   const calls = {resolve:0,clients:0};
   try {
     const db = new Database(path);
@@ -32,7 +40,7 @@ async function fixture(options: {configured:boolean;unavailable?:boolean;count?:
     const deps: RuntimeDependencies = {now:() => clock.now,logSink:() => {},
       resolveAgentService:async () => { calls.resolve++; if (options.unavailable) throw new Error("owned unavailable"); return {url:"http://127.0.0.1:44991"}; },
       createPublicClient:() => { calls.clients++; return client; },startTimer:poll => { callback = poll; return () => {}; }};
-    daemon = await startDaemon({dbPath:path,port:0,credentials,...(options.configured ? {agent} : {})},() => {},deps);
+    daemon = await startDaemon({dbPath:path,port:0,credentials,...(options.configured ? {agent:{...agent,exportTools:{callbackToken:token}}} : {})},() => {},deps);
     const read = <T>(fn:(db:Database) => T): T => { const db = new Database(path); try { return fn(db); } finally { db.close(); } };
     await action({path,clock,client,calls,read,pulse:() => { if (!callback) throw new Error("Expected the owned polling callback"); callback(); },
       stop:async () => { if (daemon) { await daemon.stop(); daemon = undefined; } }});
@@ -87,16 +95,12 @@ test("unavailable agent preserves today's queued identities across polls and adm
 
 test("real connection review completes with the shared clock while a concurrent user title remains intact", async () => {
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-  const client = new ScriptedClient((index,input) => {
-  if (index === 0) {
-    const prompt = JSON.parse(input) as {context:{job:{purpose:string}}};
+  await fixture({configured:true,script:async turn => {
+    const prompt = JSON.parse(turn.input.text) as {context:{job:{purpose:string}}};
     expect(prompt.context.job.purpose).toBe("connection-review");
-  }
-  return {version:1,kind:"complete",reply:"No connection"};
-  });
-  let held = true;
-  client.beforePrompt = async () => { if (held) { held = false; entered.resolve(); await release.promise; } };
-  await fixture({configured:true,client},async f => {
+    entered.resolve(); await release.promise;
+    await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"No connection"});
+  }},async f => {
     try {
       let active = false; void entered.promise.then(() => { active = true; });
       await until(() => active,f.pulse);
@@ -116,9 +120,12 @@ test("real connection review completes with the shared clock while a concurrent 
 
 test("daemon shutdown joins a held daily prompt and seals stale timer callbacks", async () => {
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-  const client = new ScriptedClient(() => reviewComplete);
-  client.beforePrompt = async () => { entered.resolve(); await release.promise; };
-  await fixture({configured:true,client},async f => {
+  await fixture({configured:true,script:async turn => {
+    entered.resolve(); await release.promise;
+    // Shutdown fences the late callback; no completion is published.
+    await turn.call("thoughtloom_complete_weave",{titleCheck:"complete",connectionCheck:"complete"},true);
+    return "interrupted";
+  }},async f => {
   let stopping: Promise<void> | undefined;
   try {
     let active = false; void entered.promise.then(() => { active = true; });

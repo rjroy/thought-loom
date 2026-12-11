@@ -1,16 +1,18 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { OpenCodeAdapter } from "../src/agent/opencode-adapter";
 import { RunWorker, type ConnectionScreeningPort } from "../src/agent/worker";
 import { SqliteStore } from "../src/storage/sqlite";
-import { ScriptedClient } from "./agentic-search-capability-fixture";
 import { bounded } from "./fixtures/media-files";
-import { pathBinding, pathComplete } from "./fixtures/media-path-worker";
 import { dailyReviewFixture, type DailyReviewFixture } from "./fixtures/daily-review";
+import { nativeCompletion, nativeTool, nativeWorkflowWorker } from "./fixtures/native-workflow-worker";
 
-function makeWorker(f: DailyReviewFixture, client: ScriptedClient, screening: ConnectionScreeningPort, db = f.db) {
-  return new RunWorker({db,...f.sources,connectionScreening:screening,bindingFor:run => pathBinding(run,f.dir),
-    native:bindings => new OpenCodeAdapter(client,bindings,bindings.assertActive.bind(bindings),f.sources.logger)});
+function makeWorker(f: DailyReviewFixture, screening: ConnectionScreeningPort, db = f.db) {
+  return nativeWorkflowWorker(db,f.sources,f.dir,async turn => {
+    if (turn.tools.includes("thoughtloom_title_fill")) await nativeTool(turn,"thoughtloom_title_fill",{title:"Owned title"});
+    const job = (JSON.parse(turn.input.text) as {context:{job:{purpose:string}}}).context.job;
+    await nativeCompletion(turn,"thoughtloom_complete_weave",job.purpose === "daily-review"
+      ? {titleCheck:"complete",connectionCheck:"complete"} : {reply:"No findings"});
+  },{screening});
 }
 
 async function finish(w: RunWorker, f: DailyReviewFixture, id: string) {
@@ -47,8 +49,8 @@ test.each(["creation", "daily"] as const)("%s screening excludes visible connect
     id = batch.runIds[0];
     expect(f.ops.weaveIntent(id)?.subjectId).toBe("a");
   }
-  const calls:string[] = [], client = new ScriptedClient(() => pathComplete("No findings"));
-  const w = makeWorker(f,client,{identity:"owned-exclusion",async judge(pair) { calls.push(pair.thoughtB.id); return pair.thoughtB.id === "negative" ? 0.1 : 0.9; }});
+  const calls:string[] = [];
+  const {instance:w,client} = makeWorker(f,{identity:"owned-exclusion",async judge(pair) { calls.push(pair.thoughtB.id); return pair.thoughtB.id === "negative" ? 0.1 : 0.9; }});
   try {
     await finish(w,f,id);
     const input = client.prompts[0]?.text ?? "";
@@ -65,8 +67,7 @@ test.each(["creation", "daily"] as const)("%s screening excludes visible connect
 test("a connection created during screening suppresses the in-flight nomination without fallback", async () => dailyReviewFixture(async f => {
   const id = subjectWithOwner(f); f.seed("candidate");
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-  const client = new ScriptedClient(() => pathComplete("No findings"));
-  const w = makeWorker(f,client,{identity:"owned-live-race",async judge(pair) {
+  const {instance:w,client} = makeWorker(f,{identity:"owned-live-race",async judge(pair) {
     if (pair.thoughtB.id === "candidate") { entered.resolve(); await release.promise; }
     return 0.9;
   }});
@@ -77,15 +78,15 @@ test("a connection created during screening suppresses the in-flight nomination 
     release.resolve(); await flight; await finish(w,f,id);
     const prompt = JSON.parse(client.prompts[0]?.text ?? "null") as {nominations?:{id:string}[];instructions:string[]};
     expect(prompt.nominations?.map(item => item.id)).toEqual(["root"]);
-    expect(prompt.instructions.join(" ")).toContain("Continue searching beyond");
+    expect(prompt.instructions.join(" ")).toContain("continue searching beyond the nominations");
   } finally { release.resolve(); await flight; w.pause(); await w.drain(); }
 }));
 
 test("a connection created during a held judgment is not nominated or rejudged after reopening", async () => dailyReviewFixture(async f => {
   const id = subjectWithOwner(f); f.seed("candidate");
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-  const calls:string[] = [], firstClient = new ScriptedClient(() => pathComplete("No findings"));
-  const first = makeWorker(f,firstClient,{identity:"owned-race",async judge(pair) {
+  const calls:string[] = [];
+  const {instance:first} = makeWorker(f,{identity:"owned-race",async judge(pair) {
     calls.push(pair.thoughtB.id);
     if (pair.thoughtB.id === "candidate") { entered.resolve(); await release.promise; }
     return 0.9;
@@ -95,15 +96,15 @@ test("a connection created during a held judgment is not nominated or rejudged a
     await bounded(entered.promise,"held candidate judgment");
     f.store.saveConnection({id:"concurrent-edge",fromId:"candidate",toId:"a",category:"supports",proposedBy:"user",explanation:"Concurrent owned link",sourceIds:[]});
     first.pause(); release.resolve(); await flight; await first.drain();
-    const reopened = new Database(f.path), client = new ScriptedClient(() => pathComplete("No findings")), resumedCalls:string[] = [];
-    const resumed = makeWorker(f,client,{identity:"owned-race",async judge(pair) { resumedCalls.push(pair.thoughtB.id); return 0.9; }},reopened);
+    const reopened = new Database(f.path), resumedCalls:string[] = [];
+    const {instance:resumed,client} = makeWorker(f,{identity:"owned-race",async judge(pair) { resumedCalls.push(pair.thoughtB.id); return 0.9; }},reopened);
     try {
       await finish(resumed,f,id);
       expect(calls.filter(value => value === "candidate")).toHaveLength(1);
       expect(resumedCalls).not.toContain("candidate");
       const prompt = JSON.parse(client.prompts[0]?.text ?? "null") as {nominations?:{id:string}[];instructions:string[]};
       expect(prompt.nominations?.map(item => item.id)).toEqual(["root"]);
-      expect(prompt.instructions.join(" ")).toContain("Continue searching beyond");
+      expect(prompt.instructions.join(" ")).toContain("continue searching beyond the nominations");
     } finally { resumed.pause(); await resumed.drain(); reopened.close(); }
   } finally { release.resolve(); await flight; first.pause(); await first.drain(); }
 }));

@@ -12,6 +12,7 @@ import { RejectionService } from "../src/domain/rejection";
 import { SqliteRejectionRepository } from "../src/storage/rejection";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
 import { createLogger } from "../src/logging";
+import { searchFixtureIds } from "./fixtures/managed-session-id";
 
 // Decoded native history only: the real adapter and worker own all persisted work.
 export class ScriptedClient implements PublicClient {
@@ -121,7 +122,7 @@ export function setup(db: Database, store: SqliteStore, id: () => string, reques
     store.saveThought({ id: thoughtId, text, title: null, titleAuthor: null, author: "user", kind: "captured-original", createdAt: now(), origin: "fixture", parentId: null, sourceIds: [] });
   }
   new RejectionService(new SqliteRejectionRepository(db, logger)).rejectThought("user", "hidden");
-  const sessions = store.searchSessions({ id, now, logger }), session = sessions.create("user", "session", {}).session;
+  const sessions = store.searchSessions({ id:searchFixtureIds(id), now, logger }), session = sessions.create("user", "session", {}).session;
   const control = store.searchInvestigation().findThoughts({ query: "cobalt", authors: [], kinds: [], from: null, until: null, sort: "oldest", limit: 25, cursor: null });
   expect(control.type).toBe("page");
   if (control.type !== "page") throw new Error("fixture corpus unexpectedly changed");

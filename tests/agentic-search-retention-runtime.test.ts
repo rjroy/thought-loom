@@ -10,24 +10,26 @@ import { ExecutionOwnerLease } from "../src/storage/execution-owner";
 import { parseSearchCleanupManifest } from "../src/storage/search-cleanup-manifest";
 import { SqliteRunRepository } from "../src/storage/run";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
-import { ScriptedClient, candidateFromSuccessor, config, discovery, find, knowledge, logger, now, request, setup } from "./agentic-search-capability-fixture";
+import { knowledge, logger, now, setup } from "./agentic-search-capability-fixture";
+import { NativeSearchClient, nativeDiscovery, nativeReply, nativeSearchConfig, nativeSearchService, seedLegacySearchAdmission } from "./agentic-search-native-client";
 
 async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try { return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out`)),4000); })]); }
   finally { if (timer) clearTimeout(timer); }
 }
-async function fixture(script: (index:number,input:string) => object,
-  action: (db:Database,store:SqliteStore,worker:ConfiguredRunWorker,client:ScriptedClient,id:() => string,lease:ExecutionOwnerLease) => Promise<void>): Promise<void> {
+async function fixture(script: ConstructorParameters<typeof NativeSearchClient>[0],
+  action: (db:Database,store:SqliteStore,worker:ConfiguredRunWorker,client:NativeSearchClient,id:() => string,lease:ExecutionOwnerLease) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join("/tmp/opencode","owned-retention-runtime-")), path = join(dir,"owned.sqlite");
   const lease = await ExecutionOwnerLease.acquire(path,logger), db = new Database(path);
   let worker: ConfiguredRunWorker | undefined;
   try {
     migrate(db,logger); lease.register(db); let sequence = 0;
     const id = () => `fixture${String(++sequence).padStart(24,"0")}`;
-    const store = new SqliteStore(db), client = new ScriptedClient(script);
-    worker = new ConfiguredRunWorker({ db,config,id,now,logger,executionOwner:lease,
-      resolve: async () => ({ url:"http://127.0.0.1:44991" }),client:() => client });
+    const store = new SqliteStore(db), client = new NativeSearchClient(script);
+    worker = new ConfiguredRunWorker({ db,config:nativeSearchConfig,id,now,logger,executionOwner:lease,
+      resolve: async () => ({ url:nativeSearchService }),client:() => client });
+    client.connect(worker);
     await action(db,store,worker,client,id,lease);
   } finally {
     if (worker) { worker.pause(); await bounded(worker.drain(),"owned worker drain"); }
@@ -46,7 +48,8 @@ async function poll(worker: ConfiguredRunWorker, runId: string, done: () => bool
 }
 function rows(db: Database, runId: string, sessionId: string): unknown {
   return [
-    ...["search_sessions","search_turns","search_messages","search_discoveries","search_content_dependencies","search_composer_contexts","search_composer_dependencies","search_native_cleanup","runs","run_steps","run_context","agent_bindings","run_operation_receipts","run_issued_thoughts","run_replies"]
+    ...["search_sessions","search_turns","search_messages","search_discoveries","search_content_dependencies","search_composer_contexts","search_composer_dependencies","search_native_cleanup","runs","run_steps","run_context","agent_bindings","run_operation_receipts","run_issued_thoughts","run_replies",
+      "search_discovery_native_origins","native_workflow_tool_receipts","native_workflow_tool_requests","native_workflow_tool_runs"]
       .map(table => db.query(`SELECT rowid,* FROM ${table} ORDER BY rowid`).all()),
     db.query("SELECT status,generation,cancellation_state FROM runs WHERE id=?").get(runId),
     db.query("SELECT id,title,deleted_at,revision FROM search_sessions WHERE id=?").get(sessionId),
@@ -55,17 +58,10 @@ function rows(db: Database, runId: string, sessionId: string): unknown {
 function control(db:Database,runId:string): { status:string } | null { return db.query("SELECT status FROM runs WHERE id=?").get(runId) as { status:string } | null; }
 
 test("an explicitly configured controller purges a completed bound session, while the ordinary repository still refuses", async () => {
-  let candidate = "";
-  await fixture((index,input) => {
-    if (index === 0) return find();
-    if (index === 1) { candidate = candidateFromSuccessor(input); return request("readThought",{ id:candidate }); }
-    if (index === 2) return discovery(candidate);
-    if (index === 3) return { version:1,kind:"search-reply",reply:"PRIVATE-RETAINED-REPLY",disposition:"done",sourceThoughtIds:[candidate] };
-    throw new Error("unexpected extra prompt");
-  },async (db,store,worker,client,id,lease) => {
+  await fixture(nativeDiscovery("PRIVATE-RETAINED-REPLY"),async (db,store,worker,client,id,lease) => {
     const { runId,session,sessions } = setup(db,store,id), library = knowledge(db);
     await poll(worker,runId,() => control(db,runId)?.status === "completed");
-    expect(control(db,runId)?.status).toBe("completed"); expect(client.prompts).toHaveLength(4);
+    expect(control(db,runId)?.status).toBe("completed"); expect(client.prompts).toHaveLength(1);
     expect(db.query("SELECT count(*) AS n FROM search_discoveries WHERE session_id=?").get(session.id)).toEqual({ n:1 });
     expect(db.query("SELECT execution_owner_id FROM agent_bindings WHERE run_id=?").get(runId)).toEqual({ execution_owner_id:lease.id });
     const before = rows(db,runId,session.id);
@@ -81,18 +77,19 @@ test("an explicitly configured controller purges a completed bound session, whil
     for (const table of ["search_turns","search_messages","search_discoveries","search_content_dependencies","search_composer_contexts"]) {
       expect(db.query(`SELECT count(*) AS n FROM ${table} WHERE session_id=?`).get(session.id)).toEqual({ n:0 });
     }
-    for (const table of ["runs","run_steps","run_context","agent_bindings","run_operation_receipts","run_issued_thoughts","run_replies"]) {
+    for (const table of ["runs","run_steps","run_context","agent_bindings","run_operation_receipts","run_issued_thoughts","run_replies",
+      "search_discovery_native_origins","native_workflow_tool_receipts","native_workflow_tool_requests","native_workflow_tool_runs"]) {
       const column = table === "runs" ? "id" : "run_id";
       expect(db.query(`SELECT count(*) AS n FROM ${table} WHERE ${column}=?`).get(runId)).toEqual({ n:0 });
     }
     expect(db.query("SELECT count(*) AS n FROM search_composer_dependencies").get()).toEqual({ n:0 });
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-    expect(knowledge(db)).toEqual(library); expect(client.prompts).toHaveLength(4);
+    expect(knowledge(db)).toEqual(library); expect(client.prompts).toHaveLength(1);
   });
 });
 
 test("Delete returns while an authorized native admission is held, retaining only cleanup metadata", async () => {
-  await fixture(() => ({ version:1,kind:"search-reply",reply:"LATE-PRIVATE-OUTPUT",disposition:"done",sourceThoughtIds:[] }),async (db,store,worker,client,id,lease) => {
+  await fixture(nativeReply("LATE-PRIVATE-OUTPUT"),async (db,store,worker,client,id,lease) => {
     const { runId,session,sessions } = setup(db,store,id), library = knowledge(db);
     let enter = () => {}, release = () => {}, released = false;
     const reached = new Promise<void>(resolve => { enter = resolve; }), gate = new Promise<void>(resolve => { release = () => { released = true; resolve(); }; });
@@ -148,7 +145,7 @@ test("Delete returns while an authorized native admission is held, retaining onl
 });
 
 test("retention rolls back the whole delete when a fault fires after the cleanup snapshot", async () => {
-  await fixture(() => ({ version:1,kind:"search-reply",reply:"PRIVATE-OUTPUT",disposition:"done",sourceThoughtIds:[] }),async (db,store,worker,client,id) => {
+  await fixture(nativeReply("PRIVATE-OUTPUT"),async (db,store,worker,client,id) => {
     const { runId,session,sessions } = setup(db,store,id); client.holdOutput = true;
     await poll(worker,runId,() => client.prompts.length === 1);
     expect(client.prompts).toHaveLength(1);
@@ -173,7 +170,7 @@ test("retention rolls back the whole delete when a fault fires after the cleanup
 });
 
 test("retention rejects wrong connection, forged controller and nested transaction without scheduling work", async () => {
-  await fixture(() => ({ version:1,kind:"search-reply",reply:"unused",disposition:"done",sourceThoughtIds:[] }),async (db,store,worker,client,id) => {
+  await fixture(nativeReply("unused"),async (db,store,worker,client,id) => {
     const { runId,session } = setup(db,store,id), before = rows(db,runId,session.id);
     const owner = worker.searchRetention(); if (!owner) throw new Error("missing real retention controller");
     const second = new Database(db.filename);
@@ -191,7 +188,7 @@ test("retention rejects wrong connection, forged controller and nested transacti
 });
 
 test("Delete joins already-started native setup without authorizing a new prompt", async () => {
-  await fixture(() => ({ version:1,kind:"search-reply",reply:"unused",disposition:"done",sourceThoughtIds:[] }),async (db,store,worker,client,id) => {
+  await fixture(nativeReply("unused"),async (db,store,worker,client,id) => {
     const { runId,session } = setup(db,store,id), library = knowledge(db);
     let enter = () => {}, release = () => {};
     const reached = new Promise<void>(resolve => { enter = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
@@ -222,7 +219,7 @@ test("Delete joins already-started native setup without authorizing a new prompt
 });
 
 test("Delete during held Stop cleanup reuses the sealed snapshot and does not resurrect local content", async () => {
-  await fixture(() => ({ version:1,kind:"search-reply",reply:"PRIVATE-HELD-REPLY",disposition:"done",sourceThoughtIds:[] }),async (db,store,worker,client,id) => {
+  await fixture(nativeReply("PRIVATE-HELD-REPLY"),async (db,store,worker,client,id) => {
     const { runId,session } = setup(db,store,id), library = knowledge(db);
     client.dropNextAck = true;
     await poll(worker,runId,() => client.prompts.length === 1);
@@ -252,20 +249,13 @@ test("Delete during held Stop cleanup reuses the sealed snapshot and does not re
 });
 
 test("unqualified historical submission stays pending after Delete without guessed native cleanup", async () => {
-  await fixture(() => ({ version:1,kind:"search-reply",reply:"PRIVATE-UNQUALIFIED",disposition:"done",sourceThoughtIds:[] }),async (db,store,worker,client,id) => {
+  await fixture(nativeReply("unused"),async (db,store,worker,client,id) => {
     const { runId,session } = setup(db,store,id), library = knowledge(db);
-    // An actual isolated worker without a lease represents earlier unqualified
-    // ownership; it is paused and drained before the lease-owned worker acts.
-    const old = new ConfiguredRunWorker({ db,config,id,now,logger,resolve:async () => ({url:"http://127.0.0.1:44991"}),client:() => client });
-    try {
-      client.dropNextAck = true;
-      await poll(old,runId,() => client.prompts.length === 1);
-      expect(client.prompts).toHaveLength(1);
-      expect(db.query("SELECT execution_owner_id FROM agent_bindings WHERE run_id=?").get(runId)).toEqual({ execution_owner_id:null });
-      const step = db.query("SELECT submit_owner FROM run_steps WHERE run_id=?").get(runId) as { submit_owner:string };
-      expect(step.submit_owner).toBeTruthy();
-      expect(db.query("SELECT id FROM execution_owners WHERE id=?").get(step.submit_owner)).toBeNull();
-    } finally { old.pause(); await bounded(old.drain(),"unqualified old worker drain"); }
+    // A retained predecessor predates qualified setup; current workers never dispatch new envelopes.
+    seedLegacySearchAdmission(db,runId,client,"unqualified-predecessor",null);
+    expect(client.prompts).toHaveLength(1);
+    expect(db.query("SELECT execution_owner_id FROM agent_bindings WHERE run_id=?").get(runId)).toEqual({ execution_owner_id:null });
+    expect(db.query("SELECT id FROM execution_owners WHERE id='unqualified-predecessor'").get()).toBeNull();
     client.historyMode = "empty";
     const retention = retainedSessions(store,worker,{ id,now,logger });
     retention.delete("user",session.id);
@@ -279,7 +269,7 @@ test("unqualified historical submission stays pending after Delete without guess
 });
 
 test("a coalesced wake processes a small purged backlog without synchronous Delete fanout", async () => {
-  await fixture(() => ({ version:1,kind:"search-reply",reply:"PRIVATE-BACKLOG",disposition:"done",sourceThoughtIds:[] }),async (db,store,worker,client,id) => {
+  await fixture(nativeReply("PRIVATE-BACKLOG"),async (db,store,worker,client,id) => {
     const first = setup(db,store,id), library = knowledge(db);
     const runs = [{ runId:first.runId,sessionId:first.session.id }];
     for (let i=0;i<2;i++) {

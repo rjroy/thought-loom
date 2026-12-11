@@ -1,33 +1,57 @@
 import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { MarkdownImportWorker } from "../src/agent/import-worker";
-import type { ImportObservation, PersistedPrompt } from "../src/agent/opencode-adapter";
+import type { AgentBinding, ImportObservation, PersistedPrompt } from "../src/agent/opencode-adapter";
+import { allowsNativeTools } from "../src/agent/binding";
+import { initialWorkerPrompt } from "../src/agent/worker-prompts";
+import { exportToolAgent, exportToolPermissions } from "../src/domain/export-tools";
 import { SearchService } from "../src/domain/search";
 import { SqliteAgentBindings } from "../src/storage/agent-binding";
 import { SqliteMediaAdmissions } from "../src/storage/media-admission";
 import { SqliteSearchRepository } from "../src/storage/search";
 import { SqliteAgentInstructions } from "../src/storage/agent-instructions";
+import { SqliteExportTools } from "../src/storage/export-tools";
+import { SqliteRunWorkerState } from "../src/storage/run-worker";
 import { bounded } from "./fixtures/media-files";
-import { mediaPathFixture, pathBinding, pathComplete, pathRequest, promptStrings } from "./fixtures/media-path-worker";
+import { mediaPathFixture, pathBinding, promptStrings, type MediaPathFixture } from "./fixtures/media-path-worker";
+import type { NativeWorkflowTestTurn } from "./fixtures/evolve-native-client";
+import { nativeCompletion, nativeTool } from "./fixtures/native-workflow-worker";
+
+const weave = (turn: NativeWorkflowTestTurn, reply: string) => nativeCompletion(turn,"thoughtloom_complete_weave",{reply});
+const evolve = (turn: NativeWorkflowTestTurn, reply: string) => nativeCompletion(turn,"thoughtloom_complete_evolve",{reply});
+async function interpret(turn: NativeWorkflowTestTurn, text: string, reply: string) {
+  expect(await nativeTool(turn,"thoughtloom_interpretation",{text,sourceIds:[]})).toMatchObject({type:"interpretation"});
+  await weave(turn,reply);
+}
+function expectInterpretationReceipt(f: MediaPathFixture, runId: string, id: string) {
+  const receipt = f.db.query<{result:string;format:string},[string]>(`SELECT r.result_json AS result,r.format
+    FROM run_operation_receipts r JOIN native_workflow_tool_receipts n ON n.run_id=r.run_id AND n.operation_id=r.operation_id
+    WHERE r.run_id=? AND n.tool='thoughtloom_interpretation' AND n.disposition='accepted'`).get(runId);
+  expect(receipt?.format).toBe("native");
+  expect(JSON.parse(receipt?.result ?? "null")).toMatchObject({type:"interpretation",thought:{id}});
+  expect(f.steps.steps(runId)).toEqual([expect.objectContaining({state:"completed",envelope:null,result:null})]);
+}
 
 test("normal Weaver reopens a retained source by its shared absolute file path", async () => mediaPathFixture(async f => {
   f.titles.setUser("user",f.subjectId,"Comparison");
   const run = f.ops.admitWeave("user",{subjectId:f.subjectId,triggerId:"compare-retained-source"});
-  const w = f.worker(index => index === 0 ? pathRequest("readThought",{id:f.source.id}) : pathComplete("Compared the source."));
-  await f.until(w.instance,run.id,() => w.client.prompts.length === 2);
+  const w = f.nativeWorker(async turn => {
+    expect(await nativeTool(turn,"thoughtloom_read_thought",{id:f.source.id})).toMatchObject({
+      thought:{mediaSource:{name:f.source.mediaSource.name}},originals:[{thoughtId:f.source.id,path:f.path}],
+    });
+    await weave(turn,"Compared the source.");
+  });
+  await f.finish(w.instance,run.id);
   expect(w.client.scriptErrors).toEqual([]);
-  const initial = w.client.prompts[0], reopened = w.client.prompts[1];
-  if (!initial || !reopened) throw new Error("Expected normal initial and scoped-read continuation prompts");
+  expect(w.client.prompts).toHaveLength(1);
+  const initial = w.client.prompts[0];
+  if (!initial) throw new Error("Expected one native prompt");
   expect(initial.text).toContain(f.subjectId);
-  expect(reopened.text).toContain(f.source.mediaSource.name);
   expect(f.capabilities.fullReadWitnesses(run.id)).toContainEqual({kind:"thought",id:f.source.id});
   expect(Array.from(await readFile(f.path))).toEqual(Array.from(f.bytes));
-  // The normal completed read and continuation exist before checking the model's file access instructions.
-  expect(promptStrings(reopened.text).some(text => text.includes(f.path))).toBe(true);
   expect(f.requestedSources).toEqual([f.source.mediaSource.id]);
-  expect(promptStrings(reopened.text).join(" ")).toMatch(/(?:open|read|inspect).*(?:file|original)|(?:file|original).*(?:open|read|inspect)/i);
+  expect(promptStrings(initial.text).join(" ")).toMatch(/(?:open|read|inspect).*(?:file|original)|(?:file|original).*(?:open|read|inspect)/i);
   expect(promptStrings(initial.text).some(text => text.includes(f.path))).toBe(false);
-  await f.finish(w.instance,run.id);
   expect(f.run(run.id).status).toBe("completed");
 }));
 
@@ -35,7 +59,7 @@ test("initial media weaving requests a summary and publishes its searchable inte
   f.titles.setUser("user",f.source.id,"Image label");
   const run = f.ops.admitWeave("user",{subjectId:f.source.id,triggerId:`media-import:${f.source.mediaSource.id}`});
   const summary = "Chromatic fixture summary: a red region beside a blue region.";
-  const w = f.worker(index => index === 0 ? pathRequest("interpretation",{text:summary,sourceIds:[]}) : pathComplete("Saved the source summary."));
+  const w = f.nativeWorker(turn => interpret(turn,summary,"Saved the source summary."));
   await f.finish(w.instance,run.id);
   expect(w.client.scriptErrors).toEqual([]);
   expect(f.run(run.id).status).toBe("completed");
@@ -53,9 +77,7 @@ test("initial media weaving requests a summary and publishes its searchable inte
   const child = children[0];
   if (!child) throw new Error("Expected the saved interpretation child");
   expect(child).toMatchObject({author:"ai",kind:"ai-interpretation",text:summary,parentId:f.source.id});
-  const step = f.steps.steps(run.id)[0];
-  if (!step) throw new Error("Expected the completed interpretation request");
-  expect(f.ops.stepReceipt(run.id,step.promptId)).toMatchObject({result:{type:"interpretation",thought:{id:child.id}}});
+  expectInterpretationReceipt(f,run.id,child.id);
   expect(new SearchService(new SqliteSearchRepository(f.db)).search({actor:"user",mode:"normal"},"chromatic"))
     .toContainEqual(expect.objectContaining({kind:"thought",id:child.id}));
   expect(f.runs.reply(run.id)).toMatchObject({text:"Saved the source summary.",state:"complete"});
@@ -65,7 +87,7 @@ test("initial media weaving requests a summary and publishes its searchable inte
 
 test("saved media interpretation with no title fails without losing the model outcome", async () => mediaPathFixture(async f => {
   const run = f.ops.admitWeave("user",{subjectId:f.source.id,triggerId:`media-import:${f.source.mediaSource.id}`});
-  const w = f.worker(index => index === 0 ? pathRequest("interpretation",{text:"Owned source interpretation",sourceIds:[]}) : pathComplete("Source interpreted."));
+  const w = f.nativeWorker(turn => interpret(turn,"Owned source interpretation","Source interpreted."));
   await f.finish(w.instance,run.id);
   expect(f.run(run.id).status).toBe("failed");
   expect(f.store.getThought(f.source.id)?.title).toBeNull();
@@ -75,22 +97,20 @@ test("saved media interpretation with no title fails without losing the model ou
 },null));
 
 test("failed source weaving retries the retained original through the normal worker", async () => mediaPathFixture(async f => {
-  let time = Date.parse(f.source.createdAt);
-  f.sources.now = () => new Date(time).toISOString();
   const media = new SqliteMediaAdmissions(f.db,f.sources), sourceId = f.source.mediaSource.id;
   const metadata = f.db.query("SELECT rowid,* FROM media_sources ORDER BY rowid").all();
   const first = f.ops.admitWeave("user",{subjectId:f.source.id,triggerId:`media-import:${sourceId}`});
-  const failed = f.worker(() => pathComplete("The original could not be understood."));
-  let holdEvidence = true, heldReads = 0;
-  failed.client.historyPage = async input => {
-    if (holdEvidence && f.run(first.id).status === "failed") { heldReads++; return {data:[],cursor:{}}; }
-    return {data:failed.client.messages.get(input.sessionID) ?? [],cursor:{}};
-  };
+  const failed = f.nativeWorker(turn => weave(turn,"The original could not be understood."));
+  failed.client.holdOutput = true;
+  await f.until(failed.instance,first.id,() => failed.client.hasHeldOutput(first.id));
+  expect(f.runs.reply(first.id)).toBeNull();
+  expect(() => media.retry("user",sourceId,"retained-retry")).toThrow("Previous source processing is still active or unresolved");
+  expect(f.db.query("SELECT id FROM runs WHERE weave_subject_id=?").all(f.source.id)).toEqual([{id:first.id}]);
+  failed.client.holdOutput = false;
   await f.finish(failed.instance,first.id);
   expect(failed.client.scriptErrors).toEqual([]);
   expect(f.run(first.id).status).toBe("failed");
-  expect(heldReads).toBeGreaterThan(0);
-  expect(f.steps.cancellation(first.id)).toBe("pending");
+  expect(f.steps.cancellation(first.id)).toBe("settled"); // A verified terminal failure needs no additional remote interruption.
   expect(failed.client.prompts).toHaveLength(1);
   const initial = failed.client.prompts[0], failureReply = f.runs.reply(first.id);
   if (!initial || !failureReply) throw new Error("Expected the failed source prompt and retained limitation reply");
@@ -99,18 +119,7 @@ test("failed source weaving retries the retained original through the normal wor
   expect(f.rejection.listThoughts({actor:"user",mode:"normal"}).filter(thought => thought.parentId === f.source.id)).toEqual([]);
   expect(f.store.getThought(f.source.id)).toEqual(f.source);
   expect(Array.from(await readFile(f.path))).toEqual(Array.from(f.bytes));
-  expect(() => media.retry("user",sourceId,"retained-retry")).toThrow("Previous source processing is still active or unresolved");
-  expect(f.db.query("SELECT id FROM runs WHERE weave_subject_id=?").all(f.source.id)).toEqual([{id:first.id}]);
-
-  holdEvidence = false;
-  time += 60_000; // Pass the bounded retry delay using the worker's owned clock.
-  await bounded(failed.instance.tick(first.id),"normal failed-source cancellation");
-  expect(failed.client.inboxCancellations).toEqual([]); // The fixture's admitted prompt was never queued in its inbox.
-  expect(failed.client.interrupts.length).toBeGreaterThan(0);
-  expect(failed.client.interrupts.every(sessionId => sessionId === initial.sessionID)).toBe(true);
-  expect(f.steps.cancellation(first.id)).toBe("settled");
-  expect(f.run(first.id).status).toBe("failed");
-  expect(failed.client.prompts).toHaveLength(1);
+  expect(failed.client.interrupts.size).toBe(0);
 
   const retry = media.retry("user",sourceId,"retained-retry");
   f.titles.setUser("user",f.source.id,"Image label");
@@ -119,21 +128,21 @@ test("failed source weaving retries the retained original through the normal wor
   expect(media.retry("user",sourceId,"retained-retry")).toEqual(retry);
   expect(() => media.retry("user",sourceId,"concurrent-retry")).toThrow("Previous source processing is still active or unresolved");
   const summary = "The retained image contains a red region beside a blue region.";
-  const retried = f.worker(index => index === 0 ? pathRequest("interpretation",{text:summary,sourceIds:[]}) : pathComplete("Saved the retained source summary."));
+  const retried = f.nativeWorker(turn => interpret(turn,summary,"Saved the retained source summary."));
   await f.finish(retried.instance,retry.id);
   expect(retried.client.scriptErrors).toEqual([]);
   expect(f.run(retry.id).status).toBe("completed");
-  expect(retried.client.prompts).toHaveLength(2);
+  expect(retried.client.prompts).toHaveLength(1);
   const retryInitial = retried.client.prompts[0];
   if (!retryInitial) throw new Error("Expected the retry's normal initial prompt");
   expect(promptStrings(retryInitial.text)).toContain(f.path);
   expect(f.requestedSources).toEqual([sourceId,sourceId]);
   const children = f.rejection.listThoughts({actor:"user",mode:"normal"}).filter(thought => thought.parentId === f.source.id);
   expect(children).toHaveLength(1);
-  const child = children[0], step = f.steps.steps(retry.id)[0];
-  if (!child || !step) throw new Error("Expected the retry's canonical interpretation and request");
+  const child = children[0];
+  if (!child) throw new Error("Expected the retry's canonical interpretation");
   expect(child).toMatchObject({author:"ai",kind:"ai-interpretation",text:summary,parentId:f.source.id});
-  expect(f.ops.stepReceipt(retry.id,step.promptId)).toMatchObject({result:{type:"interpretation",thought:{id:child.id}}});
+  expectInterpretationReceipt(f,retry.id,child.id);
   expect(f.runs.reply(retry.id)).toMatchObject({text:"Saved the retained source summary.",state:"complete",thoughtIds:[f.source.id,child.id]});
   expect(f.runs.reply(first.id)).toEqual(failureReply);
 
@@ -142,7 +151,7 @@ test("failed source weaving retries the retained original through the normal wor
   await bounded(failed.instance.tick(first.id),"settled failed-source replay");
   await bounded(retried.instance.tick(retry.id),"completed source retry replay");
   expect(failed.client.prompts).toHaveLength(1);
-  expect(retried.client.prompts).toHaveLength(2);
+  expect(retried.client.prompts).toHaveLength(1);
   expect(f.db.query("SELECT id FROM runs WHERE weave_subject_id=? ORDER BY rowid").all(f.source.id)).toEqual([{id:first.id},{id:retry.id}]);
   expect(f.db.query("SELECT rowid,* FROM media_sources ORDER BY rowid").all()).toEqual(metadata);
   expect(f.store.getThought(f.source.id)).toEqual({...f.source,title:"Image label",titleAuthor:"user"});
@@ -154,7 +163,7 @@ test("Evolve receives the eligible ancestor's original path and exact user clari
   const admission = f.admissions.admit("user","evolve",{parentId:f.source.id,text:"Explain the color contrast."});
   if (!admission.contribution) throw new Error("Expected contribution");
   f.titles.setUser("user",admission.contribution.id,"Color contrast");
-  const w = f.worker(() => pathComplete("The recorded original informed this reply."));
+  const w = f.nativeWorker(turn => evolve(turn,"The recorded original informed this reply."));
   await f.finish(w.instance,admission.run.id);
   expect(f.run(admission.run.id).status).toBe("completed");
   const initial = w.client.prompts[0];
@@ -173,45 +182,53 @@ test("Evolve can reopen an independently read eligible supporting original witho
   const admission = f.admissions.admit("user","evolve",{parentId:f.subjectId,text:"Use the retained source as a comparison."});
   if (!admission.contribution) throw new Error("Expected contribution");
   f.titles.setUser("user",admission.contribution.id,"Source comparison");
-  const w = f.worker(index => index === 0 ? pathRequest("readThought",{id:f.source.id}) : pathComplete("Compared the supporting original."));
-  await f.until(w.instance,admission.run.id,() => w.client.prompts.length === 2);
-  const initial = w.client.prompts[0], next = w.client.prompts[1];
-  if (!initial || !next) throw new Error("Expected the scoped supporting-source continuation");
+  const w = f.nativeWorker(async turn => {
+    expect(await nativeTool(turn,"thoughtloom_read_thought",{id:f.source.id})).toMatchObject({originals:[{thoughtId:f.source.id,path:f.path}]});
+    await evolve(turn,"Compared the supporting original.");
+  });
+  await f.finish(w.instance,admission.run.id);
+  expect(w.client.prompts).toHaveLength(1);
+  const initial = w.client.prompts[0];
+  if (!initial) throw new Error("Expected the native supporting-source prompt");
   expect(promptStrings(initial.text).some(text => text.includes(f.path))).toBe(false);
-  expect(promptStrings(next.text).some(text => text.includes(f.path))).toBe(true);
   expect(f.requestedSources).toEqual([f.source.mediaSource.id]);
   expect(JSON.stringify(f.store.getThought(f.source.id))).not.toContain(f.directory);
   expect(f.capabilities.fullReadWitnesses(admission.run.id)).toContainEqual({kind:"thought",id:f.source.id});
-  await f.finish(w.instance,admission.run.id);
   expect(f.run(admission.run.id).status).toBe("completed");
 }));
 
 test("rejecting then restoring a source fences a held scoped path read and its late publication", async () => mediaPathFixture(async f => {
   const run = f.ops.admitWeave("user",{subjectId:f.subjectId,triggerId:"held-source-read"});
-  const w = f.worker(index => index === 0 ? pathRequest("readThought",{id:f.source.id}) :
-    pathRequest("interpretation",{text:"A late result must not be saved",sourceIds:[f.source.id]}));
-  await f.until(w.instance,run.id,() => {
-    const step = f.steps.steps(run.id).at(-1);
-    return step?.state === "completed" && step.envelope?.kind === "request";
+  const w = f.nativeWorker(async turn => {
+    const read = await turn.call("thoughtloom_read_thought",{id:f.source.id},true);
+    expect(read).toEqual({status:403,content:null});
+    return "interrupted";
   });
+  await f.until(w.instance,run.id,() => f.steps.steps(run.id)[0]?.input !== null);
   const hold = f.holdPath(), before = f.run(run.id);
   let flight: Promise<void> | undefined;
   try {
     let boundary = "tick-completed";
-    // A committed descriptor may be processed on its own tick before resolving the path.
-    for (let tick = 0; tick < 3 && boundary !== "path-entered"; tick++) {
+    for (let tick = 0; tick < 8 && boundary !== "path-entered"; tick++) {
       flight = w.instance.tick(run.id);
       boundary = await bounded(Promise.race([hold.entered.then(() => "path-entered"),flight.then(() => "tick-completed")]),"scoped path read entry");
     }
     expect(boundary).toBe("path-entered");
     if (!flight) throw new Error("Expected the actual worker's held path read");
-    expect(f.capabilities.fullReadWitnesses(run.id)).toContainEqual({kind:"thought",id:f.source.id});
+    // Before returning file access, track the source against rejection but do not witness a full read.
+    expect(f.db.query("SELECT full_read FROM run_context WHERE run_id=? AND kind='thought' AND ref_id=?").get(run.id,f.source.id))
+      .toEqual({full_read:0});
     f.rejection.rejectThought("user",f.source.id);
     expect(f.run(run.id)).toMatchObject({status:"interrupted",generation:before.generation + 1});
     f.rejection.restoreThought("user",f.source.id);
     hold.release();
     await bounded(flight,"revoked shared-file callback");
     await w.instance.tick(run.id);
+    expect(w.client.scriptErrors).toEqual([]);
+    expect(w.client.receipts).toEqual([]);
+    expect(f.db.query(`SELECT disposition,content FROM native_workflow_tool_receipts
+      WHERE run_id=? AND tool='thoughtloom_read_thought'`).all(run.id)).toEqual([{disposition:"refused-no-effect",content:null}]);
+    expect(f.capabilities.fullReadWitnesses(run.id)).not.toContainEqual({kind:"thought",id:f.source.id});
     expect(f.run(run.id).status).toBe("interrupted");
     expect(w.client.prompts).toHaveLength(1);
     expect(f.runs.reply(run.id)).toBeNull();
@@ -222,28 +239,41 @@ test("rejecting then restoring a source fences a held scoped path read and its l
 
 test("Search Export and Markdown segmentation receive no original path or native file access", async () => mediaPathFixture(async f => {
   const exported = f.exports.admit("user",{request:"Describe the recorded source metadata."});
-  const exportWorker = f.worker(index => index === 0 ? pathRequest("readThought",{id:f.source.id}) :
-    {version:1,kind:"report",markdown:"Only the recorded descriptor is available.",sourceThoughtIds:[]});
-  await f.finish(exportWorker.instance,exported.id);
-  expect(f.run(exported.id).status).toBe("completed");
+  const claim = f.runs.claim(exported.id), bindings = new SqliteAgentBindings(f.db);
+  const binding: AgentBinding = {...pathBinding(exported,"/tmp/opencode/guarded-media-export"),exportAgent:exportToolAgent,permissions:exportToolPermissions};
+  const {input,promptId} = new SqliteRunWorkerState(f.db,f.sources).prepareInitial(claim,context => initialWorkerPrompt(context,binding));
+  if (input === null) throw new Error("Expected a prepared native Export prompt");
+  expect(input).not.toContain(f.directory);
+  bindings.bind(exported.id,binding,claim);
+  bindings.acknowledgeExportProtection(claim);
+  bindings.assertActive(claim,{promptId,input},"submit");
+  const tools = new SqliteExportTools(f.db,f.sources.logger), key = {sessionId:exported.sessionId,promptId,requestId:"descriptor-request"}, guard = () => {};
+  expect(tools.authorize({...key,results:[]},binding.serviceUrl,guard)).toBe(true);
+  const descriptorRead = tools.invoke({...key,messageId:"descriptor-message",toolCallId:"descriptor-call",
+    tool:"thoughtloom_read_thought",arguments:{id:f.source.id}},binding.serviceUrl,guard);
+  expect(descriptorRead).toContain(f.source.mediaSource.name);
+  expect(descriptorRead).not.toContain(f.directory);
+  expect(bindings.get(exported.id)?.permissions).toEqual(exportToolPermissions);
 
   const sessions = f.store.searchSessions(f.sources), session = sessions.create("user","path-search",{}).session;
   const composer = sessions.openComposer("user",session.id);
   const turn = sessions.admitTurn("user",session.id,"path-turn",{text:"Read the source metadata.",startingThoughtIds:[f.source.id],
     requestClock:{at:f.sources.now(),timeZone:"UTC"},composerId:composer.composerId,contextToken:composer.contextToken});
-  const searchWorker = f.worker(index => index === 0 ? pathRequest("readThought",{id:f.source.id}) :
-    {version:1,kind:"search-reply",reply:"Read the descriptor only.",disposition:"done",sourceThoughtIds:[]});
+  const searchWorker = f.nativeWorker(async turn => {
+    const descriptor = await nativeTool(turn,"thoughtloom_read_thought",{id:f.source.id});
+    expect(JSON.stringify(descriptor)).toContain(f.source.mediaSource.name);
+    expect(JSON.stringify(descriptor)).not.toContain(f.directory);
+    expect(await nativeTool(turn,"thoughtloom_submit_search_reply",{reply:"Read the descriptor only.",disposition:"done",sourceThoughtIds:[]}))
+      .toMatchObject({ok:true,status:"staged"});
+  });
   await f.finish(searchWorker.instance,turn.run.id);
   expect(f.run(turn.run.id).status).toBe("completed");
-  for (const [run,worker] of [[exported,exportWorker],[turn.run,searchWorker]] as const) {
-    expect(worker.client.scriptErrors).toEqual([]);
-    expect(worker.client.prompts).toHaveLength(2);
-    const descriptor = worker.client.prompts[1];
-    if (!descriptor) throw new Error("Expected an actual restricted descriptor-read continuation");
-    expect(descriptor.text).toContain(f.source.mediaSource.name);
-    for (const prompt of worker.client.prompts) expect(prompt.text).not.toContain(f.directory);
-    expect(new SqliteAgentBindings(f.db).get(run.id)?.permissions).toEqual([{action:"*",resource:"*",effect:"deny"}]);
-  }
+  expect(searchWorker.client.scriptErrors).toEqual([]);
+  expect(searchWorker.client.prompts).toHaveLength(1);
+  for (const prompt of searchWorker.client.prompts) expect(prompt.text).not.toContain(f.directory);
+  const searchBinding = bindings.get(turn.run.id);
+  expect(searchBinding?.permissions[0]).toEqual({action:"*",resource:"*",effect:"deny"});
+  expect(searchBinding && allowsNativeTools(searchBinding)).toBe(false);
 
   const batch = f.imports.createBatch("user","path-segmentation");
   const file = f.imports.admitFile("user",batch.id,"markdown-file","note.md",new TextEncoder().encode("A test-owned paragraph.\n\nAnother paragraph."));
@@ -273,7 +303,7 @@ test("Search Export and Markdown segmentation receive no original path or native
 for (const trigger of ["media-import", "reinterpret"] as const) test(`${trigger} weaving uses the Weaver guidance`, async () => mediaPathFixture(async f => {
   new SqliteAgentInstructions(f.db).save({weaver:"MEDIA-WEAVER-GUIDANCE",evolve:"EVOLVE-GUIDANCE",search:"SEARCH-GUIDANCE",export:"EXPORT-GUIDANCE",revision:0});
   const run = f.ops.admitWeave("user",{subjectId:f.source.id,triggerId:trigger === "reinterpret" ? "reinterpret:owned-test" : `media-import:${f.source.mediaSource.id}`});
-  const w = f.worker(() => pathComplete("owned result"));
+  const w = f.nativeWorker(turn => weave(turn,"owned result"));
   const entries = new Map<string,string>();
   w.client.instructionList = async () => [...entries].map(([key,value]) => ({key,value}));
   w.client.instructionPut = async input => { if (typeof input.value !== "string") throw new Error("Expected text guidance"); entries.set(input.key,input.value); };
@@ -283,7 +313,11 @@ for (const trigger of ["media-import", "reinterpret"] as const) test(`${trigger}
   w.client.prompt = async input => { atPrompt = [...entries.values()]; return prompt(input); };
   await f.until(w.instance,run.id,() => w.client.prompts.length === 1);
   expect(atPrompt).toEqual(["MEDIA-WEAVER-GUIDANCE"]);
-  expect(w.client.sessions.get(w.client.prompts[0]?.sessionID ?? "")?.permissions).toEqual([{action:"*",resource:"*",effect:"allow"}]);
+  const session = w.client.sessions.get(w.client.prompts[0]?.sessionID ?? "");
+  expect(session?.permissions[0]).toEqual({action:"*",resource:"*",effect:"allow"});
+  const binding = new SqliteAgentBindings(f.db).get(run.id);
+  expect(session?.permissions).toEqual(binding?.permissions);
+  expect(binding && allowsNativeTools(binding)).toBe(true);
 },null));
 
 test("Markdown segmentation does not receive any saved agent guidance", async () => mediaPathFixture(async f => {
@@ -311,11 +345,15 @@ test("clearing a media title schedules title-only work without reopening or resu
   f.titles.setUser("user",f.source.id,null);
   const invitation = f.db.query<{id:string},[string]>("SELECT id FROM runs WHERE kind='weave' AND weave_subject_id=? ORDER BY rowid DESC LIMIT 1").get(f.source.id);
   if (!invitation) throw new Error("Expected the normal title-clear invitation");
-  const w = f.worker(index => index === 0 ? pathRequest("title-fill",{title:"Two colored regions"}) : pathComplete("Regenerated the title only."));
+  const w = f.nativeWorker(async turn => {
+    expect(turn.tools).toEqual(["thoughtloom_complete_weave","thoughtloom_title_fill"]);
+    expect(await nativeTool(turn,"thoughtloom_title_fill",{title:"Two colored regions"})).toMatchObject({status:"filled"});
+    await weave(turn,"Regenerated the title only.");
+  });
   await f.finish(w.instance,invitation.id);
   expect(f.run(invitation.id).status).toBe("completed");
   expect(f.store.getThought(f.source.id)).toMatchObject({title:"Two colored regions",titleAuthor:"ai"});
-  expect(w.client.prompts).toHaveLength(2);
+  expect(w.client.prompts).toHaveLength(1);
   for (const prompt of w.client.prompts) expect(prompt.text).not.toContain(f.directory);
   expect(f.requestedSources).toEqual([]);
   expect(f.rejection.listThoughts({actor:"user",mode:"normal"}).filter(thought => thought.parentId === f.source.id)).toEqual([]);

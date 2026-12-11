@@ -12,6 +12,8 @@ import { assertConnectionOperationRecord, parseConnectionOperationResult, parseS
 import { parseEnvelope, protocolJson } from "../domain/run-protocol";
 import { localStopReceipt } from "../domain/local-work-stop";
 import { validateEvolveBytes, validateEvolveRecords } from "./evolve-records";
+import { validateExportToolBytes } from "./export-tool-records";
+import { validateNativeWorkflowBytes } from "./native-workflow-tool-records";
 
 export interface CapturedTable { readonly shape: TableShape; readonly rows: readonly RawRow[] }
 export interface SqlSnapshot {
@@ -39,6 +41,11 @@ function polymorphic(db: Database, table: string, kind: string, id: string): voi
 export function validateRecords(db: Database): void {
   check(db.query<{ integrity_check: string }, []>("PRAGMA main.integrity_check(1)").get()?.integrity_check === "ok", "inconsistent-source");
   noRows(db, "PRAGMA main.foreign_key_check");
+  noRows(db,`SELECT 1 FROM main.agent_bindings b WHERE NOT EXISTS(SELECT 1 FROM main.native_session_ownership o
+    WHERE o.installation_id=coalesce(b.installation_id,'') AND o.session_id=b.session_id) LIMIT 1`);
+  noRows(db,`SELECT 1 FROM main.search_native_cleanup c WHERE json_type(c.binding_json,'$.sessionId')='text' AND NOT EXISTS(
+    SELECT 1 FROM main.native_session_ownership o WHERE o.session_id=json_extract(c.binding_json,'$.sessionId')
+      AND o.installation_id=coalesce(json_extract(c.prompt_manifest_json,'$.installationId'),'')) LIMIT 1`);
   noRows(db,`SELECT 1 FROM main.runs d LEFT JOIN main.thoughts t ON t.id=d.weave_subject_id
     WHERE d.kind='weave' AND substr(d.weave_trigger_id,1,${connectionDiscoveryPrefix.length})='${connectionDiscoveryPrefix}' AND (
       t.kind='media-original' OR NOT EXISTS(SELECT 1 FROM main.runs origin
@@ -136,6 +143,26 @@ export function validateRecords(db: Database): void {
     t.open_slot IS NOT (r.status IN ('queued','submitting','running','uncertain')) OR
     NOT EXISTS(SELECT 1 FROM main.search_messages m WHERE m.run_id=t.run_id AND m.role='user') LIMIT 1`);
   noRows(db, `SELECT 1 FROM main.search_discoveries d JOIN main.run_steps s ON s.prompt_id=d.added_prompt_id WHERE s.run_id!=d.added_run_id LIMIT 1`);
+  noRows(db,`SELECT 1 FROM main.search_discovery_native_origins o JOIN main.search_discoveries d ON d.id=o.discovery_id
+    LEFT JOIN main.native_workflow_tool_receipts c ON c.operation_id=o.operation_id
+    LEFT JOIN main.native_workflow_tool_runs n ON n.run_id=o.run_id LEFT JOIN main.runs r ON r.id=o.run_id
+    WHERE o.run_id IS NOT d.added_run_id OR o.prompt_id IS NOT d.added_prompt_id OR r.prompt_id IS NOT o.prompt_id
+      OR r.kind IS NOT 'search' OR n.agent IS NOT 'thoughtloom-search' OR c.run_id IS NOT o.run_id
+      OR c.tool IS NOT 'thoughtloom_add_discovery' OR c.disposition IS NOT 'accepted'
+      OR json_extract(c.arguments_json,'$.thoughtId') IS NOT d.thought_id OR json_extract(c.arguments_json,'$.why') IS NOT d.why
+      OR json(json_extract(c.arguments_json,'$.evidenceThoughtIds')) IS NOT json(d.evidence_json)
+      OR json_extract(c.content,'$.type') IS NOT 'discovery-add' OR json_extract(c.content,'$.outcome') IS NOT 'added'
+      OR json_extract(c.content,'$.entryId') IS NOT d.id LIMIT 1`);
+  noRows(db,`SELECT 1 FROM main.native_workflow_tool_receipts c
+    WHERE c.tool='thoughtloom_add_discovery' AND c.disposition='accepted' AND json_extract(c.content,'$.outcome')='added'
+      AND NOT EXISTS(SELECT 1 FROM main.search_discovery_native_origins o WHERE o.operation_id=c.operation_id) LIMIT 1`);
+  noRows(db,`SELECT 1 FROM main.search_discoveries d LEFT JOIN main.search_discovery_native_origins o ON o.discovery_id=d.id
+     LEFT JOIN main.search_discovery_session_origins a ON a.discovery_id=d.id
+     CROSS JOIN main.run_steps s ON s.prompt_id=d.added_prompt_id WHERE o.discovery_id IS NULL AND a.discovery_id IS NULL AND
+      (EXISTS(SELECT 1 FROM main.native_workflow_tool_runs n WHERE n.run_id=d.added_run_id)
+       OR json_extract(s.envelope_json,'$.request.capability') IS NOT 'addDiscovery'
+       OR json_extract(s.result_json,'$.entryId') IS NOT d.id
+       OR json_extract(s.result_json,'$.outcome') IS NOT 'added') LIMIT 1`);
   validateEvolveRecords(db,noRows);
 }
 
@@ -223,6 +250,8 @@ function validateConnectionReceipts(snapshot: SqlSnapshot): void {
   const context = new Map(table(snapshot,"run_context").rows.map(row => [
     JSON.stringify([text(row,"run_id"),text(row,"kind"),text(row,"ref_id")]),integer(row,"full_read") === 1n,
   ]));
+  const pairedOperations = new Set((snapshot.tables.find(entry => entry.shape.name === "native_session_actions")?.rows ?? [])
+    .filter(row => text(row,"tool") === "thoughtloom_connection").map(row => key(text(row,"run_id"),text(row,"operation_id"))));
   const object = (input: unknown): Record<string,unknown> | null =>
     typeof input === "object" && input !== null && !Array.isArray(input) ? Object.fromEntries(Object.entries(input)) : null;
   const json = (row: RawRow, column: string): unknown => {
@@ -230,18 +259,22 @@ function validateConnectionReceipts(snapshot: SqlSnapshot): void {
     try { return JSON.parse(text(row,column)); } catch { return null; }
   };
   for (const receipt of table(snapshot,"run_operation_receipts").rows) {
-    if (text(receipt,"format") !== "step") continue;
-    const runId = text(receipt,"run_id"), step = steps.get(key(runId,text(receipt,"operation_id")));
+    const runId = text(receipt,"run_id"), identity = key(runId,text(receipt,"operation_id"));
+    const paired = pairedOperations.has(identity), step = steps.get(identity);
+    if (text(receipt,"format") !== "step" && !paired) continue;
     const operationValue = json(receipt,"operation_json"), resultValue = json(receipt,"result_json");
     const request = step ? object(object(json(step,"envelope_json"))?.request) : null;
     // Do not reinterpret unrelated historical receipt payloads (including pre-media interpretations).
     if (object(operationValue)?.type !== "connection" && object(resultValue)?.type !== "connection" && request?.capability !== "connection") continue;
     try {
       const operation = parseStepOperation(operationValue);
-      check(operation.type === "connection" && receipt.values.thought_id.storage === "null" && step !== undefined,"inconsistent-source");
+      check(operation.type === "connection" && receipt.values.thought_id.storage === "null" && (paired || step !== undefined),"inconsistent-source");
       const result = parseConnectionOperationResult(operation,resultValue);
-      check(protocolJson(parseEnvelope(text(step,"envelope_json"))) === protocolJson(stepOperationEnvelope(operation)),"inconsistent-source");
-      if (step.values.result_json.storage !== "null") check(protocolJson(json(step,"result_json")) === protocolJson(resultValue),"inconsistent-source");
+      if (paired) check(result.status !== undefined,"inconsistent-source");
+      else {
+        check(step !== undefined && protocolJson(parseEnvelope(text(step,"envelope_json"))) === protocolJson(stepOperationEnvelope(operation)),"inconsistent-source");
+        if (step.values.result_json.storage !== "null") check(protocolJson(json(step,"result_json")) === protocolJson(resultValue),"inconsistent-source");
+      }
       if (result.status !== "not-created") {
         const row = connections.get(result.connection.id);
         check(row !== undefined,"inconsistent-source");
@@ -276,6 +309,10 @@ function validateDailyReviews(snapshot: SqlSnapshot): void {
   }
   const runs = new Map(table(snapshot,"runs").rows.map(row => [text(row,"id"),row]));
   const steps = new Map<string,RawRow[]>(), receipts = new Map<string,RawRow[]>();
+  const nativeRuns = new Set((snapshot.tables.find(row => row.shape.name === "native_workflow_tool_runs")?.rows ?? []).map(row => text(row,"run_id")));
+  const staged = new Map([...(snapshot.tables.find(row => row.shape.name === "native_workflow_tool_receipts")?.rows ?? []),
+    ...(snapshot.tables.find(row => row.shape.name === "native_session_actions")?.rows ?? [])]
+    .filter(row => row.values.publication_json.storage === "text").map(row => [text(row,"run_id"),row]));
   for (const row of table(snapshot,"run_steps").rows) {
     const id = text(row,"run_id"), list = steps.get(id) ?? []; list.push(row); steps.set(id,list);
   }
@@ -318,14 +355,16 @@ function validateDailyReviews(snapshot: SqlSnapshot): void {
         if (position < history.length-1) check(text(step,"state") === "processed" && step.values.result_json.storage !== "null","inconsistent-source");
       }
       for (const receipt of retainedReceipts) {
-        check(text(receipt,"format") === "step","inconsistent-source");
+        check(text(receipt,"format") === (nativeRuns.has(id) ? "native" : "step"),"inconsistent-source");
         const operation = parseStepOperation(JSON.parse(text(receipt,"operation_json"))); assertWeaveCapability(purpose === "daily-review" ? "daily-review" : "connection-review",operation.type);
         if (operation.type === "connection") check(operation.fromId === subjectId || operation.toId === subjectId,"inconsistent-source");
       }
       if (item.values.completed_at.storage !== "null") {
-        const at = text(item,"completed_at"), last = history.at(-1);
+        const at = text(item,"completed_at"), last = history.at(-1), candidate = staged.get(id);
         check(dailyReviewInstant(at) === at && text(run,"status") === "completed" && last !== undefined && text(last,"state") === "completed" &&
-          parseEnvelope(text(last,"envelope_json")).kind === (purpose === "daily-review" ? "review-complete" : "complete"),"inconsistent-source");
+          (nativeRuns.has(id) ? candidate !== undefined && text(candidate,"tool") === "thoughtloom_complete_weave" &&
+            parseEnvelope(text(candidate,"publication_json")).kind === (purpose === "daily-review" ? "review-complete" : "complete") :
+            parseEnvelope(text(last,"envelope_json")).kind === (purpose === "daily-review" ? "review-complete" : "complete")),"inconsistent-source");
       } else check(text(run,"status") !== "completed","inconsistent-source");
     }
     // A review-only envelope cannot be laundered into an ordinary or unowned historical run.
@@ -375,15 +414,19 @@ function validateDailyReviews(snapshot: SqlSnapshot): void {
           if (!uneffected) assertWeaveCapability("title-only",parseCapabilityRequest(envelope.request).capability);
         } else check(envelope.kind === "complete" && position === history.length-1,"inconsistent-source");
         if (position < history.length-1) check(text(step,"state") === "processed" && step.values.result_json.storage !== "null","inconsistent-source");
-      }
-      for (const receipt of receipts.get(id) ?? []) {
-        check(text(receipt,"format") === "step","inconsistent-source");
-        assertWeaveCapability("title-only",parseStepOperation(JSON.parse(text(receipt,"operation_json"))).type);
-      }
-      if (text(run,"status") === "completed") {
-        const last = history.at(-1);
-        check(last !== undefined && text(last,"state") === "completed" && last.values.envelope_json.storage === "text" && parseEnvelope(text(last,"envelope_json")).kind === "complete","inconsistent-source");
-      }
+       }
+       for (const receipt of receipts.get(id) ?? []) {
+         check(text(receipt,"format") === (nativeRuns.has(id) ? "native" : "step"),"inconsistent-source");
+         assertWeaveCapability("title-only",parseStepOperation(JSON.parse(text(receipt,"operation_json"))).type);
+       }
+       if (text(run,"status") === "completed") {
+         const last = history.at(-1), candidate = staged.get(id);
+         // The native validator checks the selected journal and terminal prompt; legacy history still requires its own envelope.
+         check(last !== undefined && text(last,"state") === "completed" && (nativeRuns.has(id)
+           ? candidate !== undefined && text(candidate,"tool") === "thoughtloom_complete_weave" &&
+             parseEnvelope(text(candidate,"publication_json")).kind === "complete"
+           : last.values.envelope_json.storage === "text" && parseEnvelope(text(last,"envelope_json")).kind === "complete"),"inconsistent-source");
+       }
     }
   } catch { check(false,"inconsistent-source"); }
 }
@@ -440,6 +483,8 @@ function validateLocalWorkStops(snapshot:SqlSnapshot):void {
 /** Shared content checks. Capture calls these only after releasing its live source transaction/connection. */
 export function validateBytes(snapshot: SqlSnapshot, schema?: import("./schema").BackupAppSchema): void {
   validateEvolveBytes(snapshot,schema,{text,integer,table});
+  validateExportToolBytes(snapshot,{text,integer,table});
+  validateNativeWorkflowBytes(snapshot,{text,bytes,integer,table});
   validateApplicationIntegers(snapshot);
   validateLocalWorkStops(snapshot);
   validateConnectionReceipts(snapshot);

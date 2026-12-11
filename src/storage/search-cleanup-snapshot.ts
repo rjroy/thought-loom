@@ -1,9 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { normalizeBinding } from "../agent/binding";
 import { protocolJson, type StepState } from "../domain/run-protocol";
 import type { NativeState } from "../domain/run";
 import { encodeSearchCleanupManifest, parseSearchCleanupManifest, searchCleanupFocus, SearchCleanupJournalError, type SearchCleanupPrompt } from "./search-cleanup-manifest";
+import { nativeWorkflowReceiptIdentities } from "./native-workflow-tools";
+import { readAgentBinding } from "./run-record";
 
 export interface SearchCleanupSnapshot {
   readonly runId: string;
@@ -27,11 +28,7 @@ interface OwnerRow {
   readonly deletedAt: string | null;
   readonly openSlot: number;
   readonly setupOwnerId: string | null;
-  readonly serviceUrl: string;
-  readonly directory: string;
-  readonly model: string;
-  readonly permissions: string;
-  readonly protocolVersion: number;
+  readonly installationId: string | null;
 }
 interface StepRow {
   readonly position: number;
@@ -53,15 +50,14 @@ export function readSearchCleanupSnapshot(db: Database, runId: string): SearchCl
   try {
     const row = db.query(`SELECT t.session_id AS sessionId,r.session_id AS nativeSessionId,r.generation,r.status,
       r.cancellation_state AS cancellation,s.deleted_at AS deletedAt,t.open_slot AS openSlot,
-      b.execution_owner_id AS setupOwnerId,b.service_url AS serviceUrl,b.directory,b.model_json AS model,
-      b.permissions_json AS permissions,b.protocol_version AS protocolVersion
+        b.execution_owner_id AS setupOwnerId,b.installation_id AS installationId
       FROM runs r JOIN search_turns t ON t.run_id=r.id JOIN search_sessions s ON s.id=t.session_id
       JOIN agent_bindings b ON b.run_id=r.id AND b.session_id=r.session_id
       WHERE r.id=? AND r.kind='search'`).get(runId) as OwnerRow | null;
     if (!row || row.openSlot !== 0 || !["completed","interrupted","failed"].includes(row.status) ||
       (row.deletedAt === null && row.cancellation !== "pending")) throw new SearchCleanupJournalError();
-    const binding = normalizeBinding({sessionId:row.nativeSessionId,serviceUrl:row.serviceUrl,location:{directory:row.directory},
-      model:JSON.parse(row.model),permissions:JSON.parse(row.permissions),protocolVersion:row.protocolVersion});
+    const binding = readAgentBinding(db,runId);
+    if (!binding) throw new SearchCleanupJournalError();
     // A long turn retains all metadata, not an array of all private input bodies while hashing them.
     const rows = db.query<StepRow,[string]>(`SELECT position,prompt_id AS promptId,input,submit_owner AS submitOwnerId,state,native_state AS nativeState,
       envelope_json IS NOT NULL AS hasEnvelope,result_json IS NOT NULL AS hasResult FROM run_steps WHERE run_id=? ORDER BY position`).iterate(runId);
@@ -72,8 +68,11 @@ export function readSearchCleanupSnapshot(db: Database, runId: string): SearchCl
         submitOwnerId:step.submitOwnerId,authorization:step.state === "prepared" ? "never-authorized" :
           step.submitOwnerId === null ? "unattributed" : "authorized-uncertain",state:step.state,nativeState:step.nativeState});
     }
-    const promptManifestJson = encodeSearchCleanupManifest({version:1,runId,searchSessionId:row.sessionId,nativeSessionId:row.nativeSessionId,
-      fencedGeneration:row.generation,setupOwnerId:row.setupOwnerId,steps});
+    const common = {runId,searchSessionId:row.sessionId,nativeSessionId:row.nativeSessionId,
+      fencedGeneration:row.generation,setupOwnerId:row.setupOwnerId,steps};
+    const promptManifestJson = encodeSearchCleanupManifest(row.installationId !== null ? {...common,version:3,installationId:row.installationId} :
+      binding.workflowAgent === undefined ? {...common,version:1} :
+      {...common,version:2,receiptIdentities:nativeWorkflowReceiptIdentities(db,runId)});
     const manifest = parseSearchCleanupManifest(promptManifestJson), focus = searchCleanupFocus(manifest);
     return Object.freeze({runId,sessionId:row.sessionId,bindingJson:protocolJson(binding),lastPromptId:focus.promptId,
       submitOwner:focus.submitOwnerId,promptSha256:focus.inputSha256 === null ? null : new Uint8Array(Buffer.from(focus.inputSha256,"hex")),

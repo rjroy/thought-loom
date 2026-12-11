@@ -2,37 +2,29 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { OpenCodeAdapter } from "../src/agent/opencode-adapter";
 import { RunWorker } from "../src/agent/worker";
 import { captureBackup } from "../src/backup/capture";
 import { recoverRestoreStage, stageRestoreSnapshot } from "../src/backup/restore-staging";
-import { ScriptedClient } from "./agentic-search-capability-fixture";
 import { dailyReviewFixture, type DailyReviewFixture } from "./fixtures/daily-review";
 import { pathBinding } from "./fixtures/media-path-worker";
 
-async function pendingDeniedRequest(f: DailyReviewFixture): Promise<string> {
+function pendingDeniedRequest(f: DailyReviewFixture): string {
   f.seed("subject");
   const batch = f.admit();
   if (batch.kind !== "admitted" || !batch.runIds[0]) throw new Error("Expected daily review admission");
   const id = batch.runIds[0];
-  const client = new ScriptedClient(() => ({version:1,kind:"request",request:{capability:"interpretation",arguments:{text:"Forbidden owned output",sourceIds:[]}}}));
-  const worker = new RunWorker({db:f.db,...f.sources,bindingFor:run => pathBinding(run,f.dir),
-    native:bindings => new OpenCodeAdapter(client,bindings,bindings.assertActive.bind(bindings),f.sources.logger)});
-  try {
-    for (let i=0;i<30 && f.steps.steps(id).at(-1)?.envelope?.kind !== "request";i++) await worker.tick(id);
-    const step = f.steps.steps(id).at(-1);
-    expect(f.run(id).status).toBe("uncertain");
-    expect(step).toMatchObject({state:"completed",envelope:{kind:"request",request:{capability:"interpretation"}},result:null});
-    expect(f.ops.stepReceipt(id,step?.promptId ?? "missing")).toBeNull();
-    expect(f.reviews.lastReviewedAt("subject")).toBeNull();
-    expect(f.db.query("SELECT id FROM thoughts WHERE parent_id='subject'").all()).toEqual([]);
-    expect(client.prompts).toHaveLength(1);
-    return id;
-  } finally { worker.pause(); await worker.drain(); }
+  const {promptId} = f.seedHistoricalRequest(id,pathBinding(f.run(id),f.dir),
+    {capability:"interpretation",arguments:{text:"Forbidden owned output",sourceIds:[]}});
+  expect(f.run(id).status).toBe("uncertain");
+  expect(f.steps.steps(id).at(-1)).toMatchObject({state:"completed",envelope:{kind:"request",request:{capability:"interpretation"}},result:null});
+  expect(f.ops.stepReceipt(id,promptId)).toBeNull();
+  expect(f.reviews.lastReviewedAt("subject")).toBeNull();
+  expect(f.db.query("SELECT id FROM thoughts WHERE parent_id='subject'").all()).toEqual([]);
+  return id;
 }
 
 test("backup preserves an active pre-dispatch daily request and recovery fences its execution", async () => dailyReviewFixture(async f => {
-  const id = await pendingDeniedRequest(f);
+  const id = pendingDeniedRequest(f);
   const originalStep = f.db.query("SELECT prompt_id,input,envelope_json,result_json FROM run_steps WHERE run_id=? ORDER BY position DESC LIMIT 1").get(id);
   const originalSession = f.run(id).sessionId;
   const output = join(f.dir,"backup"), staging = join(f.dir,"staging");
@@ -59,14 +51,14 @@ test("backup preserves an active pre-dispatch daily request and recovery fences 
 }),45000);
 
 test("backup rejects a fabricated result on an active denied daily request", async () => dailyReviewFixture(async f => {
-  const id = await pendingDeniedRequest(f), output = join(f.dir,"backup");
+  const id = pendingDeniedRequest(f), output = join(f.dir,"backup");
   f.db.run("UPDATE run_steps SET result_json=? WHERE run_id=?",[JSON.stringify({type:"interpretation",thought:"fabricated"}),id]);
   await mkdir(output,{mode:0o700});
   await expect(captureBackup({databasePath:f.path,mediaDirectory:f.media,outputDirectory:output,logger:f.sources.logger})).rejects.toMatchObject({code:"inconsistent-source"});
 }),45000);
 
 test("backup rejects a mismatched allowed-operation receipt on an active denied daily request", async () => dailyReviewFixture(async f => {
-  const id = await pendingDeniedRequest(f), output = join(f.dir,"backup"), step = f.steps.steps(id).at(-1);
+  const id = pendingDeniedRequest(f), output = join(f.dir,"backup"), step = f.steps.steps(id).at(-1);
   if (!step) throw new Error("Expected retained final request");
   f.db.run(`INSERT INTO run_operation_receipts(run_id,operation_id,operation_json,thought_id,result_json,format)
     VALUES (?,?,?,NULL,?,'step')`,[id,step.promptId,JSON.stringify({type:"title-fill",title:"Fabricated title"}),

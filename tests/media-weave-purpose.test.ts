@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { capabilityResultPrompt } from "../src/agent/worker-prompts";
+import { capabilityResultPrompt } from "./fixtures/legacy-worker-prompts";
 import { readCapabilityResult, type CapabilityRequest, type ReadCapabilityRequest } from "../src/domain/capability";
 import { RejectionService } from "../src/domain/rejection";
 import { RunFenceError, RunForbiddenError } from "../src/domain/run";
@@ -9,6 +9,8 @@ import type { TextThought } from "../src/domain/thought";
 import { record } from "../src/domain/validation";
 import { SqliteRejectionRepository } from "../src/storage/rejection";
 import { mediaThought, mediaTime } from "./fixtures/media-source";
+import { mediaPathFixture } from "./fixtures/media-path-worker";
+import { nativeCompletion, nativeTool } from "./fixtures/native-workflow-worker";
 import { asyncMediaWeaveFixture, bindMediaReplay, mediaNeighbor, mediaReplayWorker, mediaWeaveFixture, prepareMediaRun,
   retainForbiddenMediaSuccessor, seedMediaRelations, startMediaTitleClear,
   mediaChildWeaveFixture,
@@ -89,20 +91,42 @@ describe("persisted media weave purpose", () => {
     expect(f.db.query("SELECT id FROM thoughts WHERE parent_id=?").all(mediaThought.id)).toEqual([{ id: "existing-media-child" }]);
   }));
 
-  test("a media title-only weave and an interpretation may both reach native submission", async () => asyncMediaWeaveFixture(async f => {
-    const title = startMediaTitleClear(f);
-    bindMediaReplay(f, title);
-    const run = f.ops.admitWeave("user", { subjectId: mediaThought.id, triggerId: "reinterpret:parallel-title" });
-    const reinterpretation = prepareMediaRun(f, run);
-    bindMediaReplay(f, reinterpretation);
-    const replay = mediaReplayWorker(f);
-    try {
-      for (let tick = 0; tick < 8 && replay.submitted.length < 2; tick++) {
-        await replay.worker.tick(title.run.id);
-        await replay.worker.tick(run.id);
+  test("a media title-only weave and an interpretation may both reach native submission", async () => mediaPathFixture(async f => {
+    f.titles.setUser("user",f.source.id,"A temporary user title");
+    f.titles.setUser("user",f.source.id,null);
+    const title = f.db.query<{id:string},[string]>(`SELECT id FROM runs WHERE weave_subject_id=? AND weave_trigger_id LIKE 'title-clear:%'`)
+      .get(f.source.id);
+    if (!title) throw new Error("Expected title-only invitation");
+    const run = f.ops.admitWeave("user",{subjectId:f.source.id,triggerId:"reinterpret:parallel-title"});
+    const {instance,client} = f.nativeWorker(async turn => {
+      if (turn.tools.includes("thoughtloom_interpretation")) {
+        expect(turn.input.text).toContain(f.path);
+        expect(await nativeTool(turn,"thoughtloom_interpretation",{text:"A fresh source interpretation.",sourceIds:[]}))
+          .toMatchObject({type:"interpretation"});
+      } else {
+        expect(turn.tools).toEqual(["thoughtloom_complete_weave","thoughtloom_title_fill"]);
+        expect(turn.input.text).not.toContain(f.path);
+        expect(await nativeTool(turn,"thoughtloom_title_fill",{title:"An independent title"})).toMatchObject({status:"filled"});
       }
-      expect(replay.submitted.map(prompt => prompt.promptId).sort()).toEqual([title.step.promptId, reinterpretation.step.promptId].sort());
-    } finally { replay.worker.pause(); await replay.worker.drain(); }
+      await nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"Finished the owned media task."});
+    });
+    client.holdOutput = true;
+    try {
+      for (let tick = 0; tick < 12 && !(client.hasHeldOutput(title.id) && client.hasHeldOutput(run.id)); tick++) {
+        await instance.tick(title.id);
+        await instance.tick(run.id);
+      }
+      expect(client.scriptErrors).toEqual([]);
+      expect(client.hasHeldOutput(title.id)).toBe(true);
+      expect(client.hasHeldOutput(run.id)).toBe(true);
+      expect(client.prompts.map(prompt => prompt.id).sort()).toEqual([f.run(title.id).promptId,run.promptId].sort());
+      expect(f.runs.reply(title.id)).toBeNull(); expect(f.runs.reply(run.id)).toBeNull();
+    } finally { client.holdOutput = false; }
+    await f.finish(instance,title.id);
+    await f.finish(instance,run.id);
+    expect(f.run(title.id).status).toBe("completed");
+    expect(f.run(run.id).status).toBe("completed");
+    expect(f.requestedSources).toEqual([f.source.mediaSource.id]);
   }));
 
   test("media title-clear cannot publish an interpretation", () => mediaWeaveFixture(f => {
@@ -268,7 +292,7 @@ describe("persisted media weave purpose", () => {
     } finally { replay.worker.pause(); await replay.worker.drain(); }
   }));
 
-  test("retained title-only title-fill successor resumes with its exact persisted input", async () => asyncMediaWeaveFixture(async f => {
+  test("a retained legacy title-fill successor keeps its exact input and effect without native replay", async () => asyncMediaWeaveFixture(async f => {
     const prepared = startMediaTitleClear(f);
     const binding = bindMediaReplay(f, prepared);
     const fill: CapabilityRequest = { capability: "title-fill", arguments: { title: "A retained valid title fill" } };
@@ -291,10 +315,12 @@ describe("persisted media weave purpose", () => {
     const replay = mediaReplayWorker(f);
     try {
       expect(await reachMediaSubmission(replay, prepared.run.id)).toEqual([]);
-      expect(replay.ensured).toEqual([binding.sessionId]);
-      expect(replay.submitted).toEqual([{ promptId: next.promptId, input: nextInput }]);
-      expect(replay.received).toEqual([{ boundary: "submit", prompt: { promptId: next.promptId, input: nextInput } }]);
+      expect(replay.ensured).toEqual([]);
+      expect(replay.submitted).toEqual([]);
+      expect(replay.received).toEqual([]);
       expect(immutableHistory()).toEqual(before);
+      expect(f.runs.get(prepared.run.id)).toMatchObject({status:"queued",promptId:next.promptId,sessionId:binding.sessionId});
+      expect(f.db.query("SELECT 1 FROM native_workflow_tool_runs WHERE run_id=?").get(prepared.run.id)).toBeNull();
       expect(f.ops.stepReceipt(prepared.run.id, prepared.step.promptId)).toEqual({ operation: { type: "title-fill", title: "A retained valid title fill" }, result });
       expect(f.store.getThought(mediaThought.id)).toMatchObject({ title: "A retained valid title fill", titleAuthor: "ai" });
     } finally { replay.worker.pause(); await replay.worker.drain(); }

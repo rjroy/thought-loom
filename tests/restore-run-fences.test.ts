@@ -24,6 +24,8 @@ const now = () => "2030-01-02T03:04:05.000Z";
 const logger = createLogger("verbose", () => {});
 const agent: AgentConfig = { service: { url: "http://127.0.0.1:44991" }, directory: "/tmp/opencode/owned-restore-agent",
   model: { providerID: "fixture", id: "fixture" }, effort: { quick: null, standard: null, thorough: null } };
+const guardedAgent: AgentConfig = {...agent,exportTools:{callbackToken:"owned-restore-callback",
+  directory:"/tmp/opencode/owned-restore-guarded",model:{providerID:"guarded-fixture",id:"fixture"}}};
 const binding = (run: RunRecord): AgentBinding => ({ sessionId: run.sessionId, serviceUrl: "http://127.0.0.1:44991",
   location: { directory: "/tmp/opencode/owned-restore-agent" }, model: { providerID: "fixture", id: "fixture" },
   permissions: [{ action: "*", resource: "*", effect: "allow" }], protocolVersion: 1 });
@@ -120,7 +122,7 @@ test("a fence blocks cached capability replay and new capability or legacy write
 test("configured direct tick does not resolve a service for a fenced queued run, while a fresh run still resolves", async () => fixture(async f => {
   const historical = f.admit("resolve-fenced"), fresh = f.admit("resolve-fresh"); f.fence(historical.id);
   let resolutions = 0, clients = 0;
-  const worker = new ConfiguredRunWorker({ db: f.db, ...f.sources, config: agent,
+  const worker = new ConfiguredRunWorker({ db: f.db, ...f.sources, config: guardedAgent,
     async resolve() { resolutions++; throw new Error("owned resolver tripwire"); },
     client() { clients++; throw new Error("owned client tripwire"); } });
   try {
@@ -263,7 +265,7 @@ test("a leading-BOM alias of a valid claim cannot replay cached reads or write r
 test("a leading-BOM alias cannot trigger configured service discovery for fenced history", async () => fixture(async f => {
   const historical = f.admit("alias-resolve"), fresh = f.admit("alias-resolve-control"); f.fence(historical.id);
   let resolutions = 0, clients = 0;
-  const worker = new ConfiguredRunWorker({ db: f.db, ...f.sources, config: agent,
+  const worker = new ConfiguredRunWorker({ db: f.db, ...f.sources, config: guardedAgent,
     async resolve() { resolutions++; throw new Error("owned resolver tripwire"); },
     client() { clients++; throw new Error("owned client tripwire"); } });
   try {

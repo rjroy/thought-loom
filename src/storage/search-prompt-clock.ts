@@ -6,6 +6,7 @@ import { searchRecordTime } from "../domain/agentic-search";
 import { readSearchClientClockObservation, readSearchClockContext, readSearchClockSample, selectSearchClockContext, type SearchClockContext,
   type SearchClockDependencies, type SearchClockOwner, type SearchClockSample } from "../domain/search-time";
 import { record } from "../domain/validation";
+import { nativeSearchClockIssueTable } from "./native-workflow-tools-schema";
 import { requireSearchExecutionOwner } from "./search-run-authority";
 
 interface ClockOwner { readonly owner: SearchClockOwner; readonly anchor: SearchClockSample }
@@ -17,7 +18,9 @@ interface ClockState {
   readonly monotonicBase: number;
   readonly lastBoundaryWall: number;
   readonly lastMonotonic: number;
+  readonly issuedRequestId: string | null;
 }
+interface IssuedClock { readonly requestId: string; readonly clockJson: string }
 export interface PreparedSearchClock {
   readonly context: SearchClockContext | null;
   /** Cache only after SQL persistence succeeds. A later SQL/current-prompt mismatch also discards it. */
@@ -47,6 +50,13 @@ export function retainedSearchSuccessorClock(db: Database, run: RunRecord, step:
   return Object.hasOwn(input,"clockContext") ? ownedContext(input.clockContext,clockOwner(db,run).anchor) : undefined;
 }
 
+/** Existing leases never resample. A missing issue is an ordinary authorization with no clock attachment. */
+export function retainedNativeSearchClock(db: Database, run: RunRecord, requestId: string): SearchClockContext | null {
+  const issue = db.query<{clockJson: string},[string,string]>(`SELECT clock_context_json AS clockJson FROM ${nativeSearchClockIssueTable}
+    WHERE run_id=? AND request_id=?`).get(run.id,requestId);
+  return issue === null ? null : ownedContext(JSON.parse(issue.clockJson),clockOwner(db,run).anchor);
+}
+
 /** Only known clock paths are extracted. This cold read never loads retained prompt/query/native prose. */
 function mostRecentClock(db: Database, runId: string, through: number, anchor: SearchClockSample): SearchClockContext {
   const path = "CASE WHEN position=0 THEN '$.context.job.clockContext' ELSE '$.clockContext' END";
@@ -70,7 +80,7 @@ export class SqliteSearchPromptClock {
   private remember(runId: string, state: ClockState): void {
     this.states.delete(runId);
     this.states.set(runId,state);
-    // Eviction changes only the elapsed-time source to retained daemon timestamps, never prompt identity or SQL state.
+    // Eviction drops the monotonic baseline, not the retained attachment or request identity.
     if (this.states.size > 128) {
       const oldest = this.states.keys().next().value;
       if (oldest !== undefined) this.states.delete(oldest);
@@ -87,19 +97,36 @@ export class SqliteSearchPromptClock {
       return { clock: data.clock, daemonObservedAt: data.daemonObservedAt };
     } catch { throw new RunConflictError("Invalid search clock observation"); }
   }
+  private stateFor(owner: SearchClockOwner, promptId: string): ClockState | undefined {
+    const state = this.states.get(owner.runId);
+    if (state?.owner.generation === owner.generation && state.owner.nativeSessionId === owner.nativeSessionId &&
+      state.owner.searchSessionId === owner.searchSessionId && state.currentPromptId === promptId) return state;
+  }
   /** Called only for a new, normal initial/successor input inside its existing claim/context transaction. */
   prepare(run: RunRecord, current: RunStep, nextPromptId: string): PreparedSearchClock {
+    return this.prepareBoundary(run,current,nextPromptId);
+  }
+  /** A new native request lease can carry context separately from the already immutable initial input. */
+  prepareNativeBoundary(run: RunRecord, current: RunStep, requestId: string): PreparedSearchClock {
+    if (current.position !== 0 || current.input === null) throw new RunConflictError("Prepared native Search input required");
+    return this.prepareBoundary(run,current,current.promptId,requestId);
+  }
+  private prepareBoundary(run: RunRecord, current: RunStep, nextPromptId: string, requestId?: string): PreparedSearchClock {
     const { owner, anchor } = clockOwner(this.db,run);
     const daemonNow = searchRecordTime(this.now()), wall = Date.parse(daemonNow), monotonic = this.monotonicNow();
     if (!Number.isFinite(monotonic) || monotonic < 0) throw new RunConflictError("Invalid search monotonic clock");
     const fresh = current.position === 0 && current.input === null;
-    let previous = this.states.get(run.id);
-    if (previous && (previous.owner.generation !== owner.generation || previous.owner.nativeSessionId !== owner.nativeSessionId ||
-      previous.owner.searchSessionId !== owner.searchSessionId || previous.currentPromptId !== current.promptId)) previous = undefined;
+    // Wall time may go backwards. Use the last issued request in SQL order, not the greatest wall timestamp.
+    const issue = requestId === undefined ? null : this.db.query<IssuedClock,[string]>(`
+      SELECT request_id AS requestId,clock_context_json AS clockJson FROM ${nativeSearchClockIssueTable}
+      WHERE run_id=? ORDER BY issue_order DESC LIMIT 1`).get(run.id);
+    const issuedRequestId = issue?.requestId ?? null, cached = this.stateFor(owner,current.promptId);
+    let previous = cached?.issuedRequestId === issuedRequestId ? cached : undefined;
     if (!fresh && !previous) {
-      const context = mostRecentClock(this.db,run.id,current.position,anchor), attachedWall = Date.parse(context.observedNow.daemonNow);
+      const context = issue ? ownedContext(JSON.parse(issue.clockJson),anchor) : mostRecentClock(this.db,run.id,current.position,anchor);
+      const attachedWall = Date.parse(context.observedNow.daemonNow);
       previous = { owner, currentPromptId: current.promptId, context, elapsedAtBaseMs: Math.max(0,wall-attachedWall),
-        monotonicBase: monotonic, lastMonotonic: monotonic, lastBoundaryWall: attachedWall };
+        monotonicBase: monotonic, lastMonotonic: monotonic, lastBoundaryWall: attachedWall, issuedRequestId };
     }
     const retained = previous ? { clock: previous.context.observedNow.clock, daemonObservedAt: previous.context.observedNow.daemonObservedAt } : anchor;
     const backwards = previous !== undefined && (wall < previous.lastBoundaryWall || monotonic < previous.lastMonotonic);
@@ -112,7 +139,7 @@ export class SqliteSearchPromptClock {
     if (!context) throw new RunConflictError("Initial search clock attachment required");
     const state: ClockState = { owner, currentPromptId: nextPromptId, context,
       elapsedAtBaseMs: attached ? 0 : previous?.elapsedAtBaseMs ?? 0, monotonicBase: attached ? monotonic : previous?.monotonicBase ?? monotonic,
-      lastBoundaryWall: wall, lastMonotonic: monotonic };
+      lastBoundaryWall: wall, lastMonotonic: monotonic, issuedRequestId: attached ? requestId ?? null : issuedRequestId };
     return { context: attached, committed: () => this.remember(run.id,state) };
   }
 }

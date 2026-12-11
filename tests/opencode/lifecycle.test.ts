@@ -43,6 +43,7 @@ async function exercise(mode: "signal" | "failure" | "hang" | "normal", signal?:
     group = ready.pid;
     expect(alive(group)).toBe(true);
     expect(await readFile(join(root, "owned-state", "sentinel"), "utf8")).toBe("test-owned state");
+    if (mode === "normal") await writeFile(join(root, "normal-release"), "release");
     if (signal) child.kill(signal);
     expect((await nextEvent()).event).toBe("cleanup-start");
     // A second catchable termination during cleanup must join, not interrupt, the same cleanup.

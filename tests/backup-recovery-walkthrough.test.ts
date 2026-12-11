@@ -4,22 +4,44 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { PublicClient } from "../src/agent/opencode-adapter";
 import { validateBackupConfig } from "../src/backup/config";
 import type { GitInvocation, GitResult } from "../src/backup/git";
 import { runBackupAttempt } from "../src/backup/run";
 import { backupTableShapes } from "../src/backup/schema";
 import { startDaemon, type RunningDaemon } from "../src/daemon/runtime";
 import { createLogger, type LogRecord } from "../src/logging";
-import { ScriptedClient } from "./agentic-search-capability-fixture";
+import { EvolveNativeClient, type NativeWorkflowTestCallback } from "./fixtures/evolve-native-client";
+import { nativeCompletion, nativeTool } from "./fixtures/native-workflow-worker";
 import { mediaApiCredentials as credentials, object, receipt, text, upload } from "./fixtures/media-import-api";
 import { independentPng } from "./fixtures/media-rasters";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
+import { SqliteScheduledTitles } from "../src/storage/title-scheduling";
+import { SqliteRunRepository } from "../src/storage/run";
+import { SqliteRunWorkerState } from "../src/storage/run-worker";
 import { sealDailyReview, sealedReviewNow } from "./fixtures/seal-daily-review";
 
 const remote = "https://backup.invalid/owned/walkthrough.git";
 const clock = { at: "2030-01-01T12:00:00Z", timeZone: "UTC" };
+const callbackToken = "owned-backup-walkthrough-callback-secret";
 const agent = { service: { url: "http://127.0.0.1:44991" }, directory: "/tmp/opencode/owned-walkthrough-agent",
-  model: { providerID: "fixture", id: "fixture" }, effort: { quick: null, standard: null, thorough: null } };
+  model: { providerID: "fixture", id: "fixture" }, effort: { quick: null, standard: null, thorough: null },
+  exportTools:{callbackToken,directory:"/tmp/opencode/owned-walkthrough-guarded",model:{providerID:"guarded-fixture",id:"fixture"}} };
+
+class WalkthroughClient extends EvolveNativeClient {
+  readonly historyRequests: string[] = [];
+  readonly inboxCancellations: string[] = [];
+  historyUnavailable = false;
+  override async history(input: Parameters<PublicClient["history"]>[0]) {
+    this.historyRequests.push(input.sessionID);
+    if (this.historyUnavailable) throw new Error("Owned history outage");
+    return super.history(input);
+  }
+  override async cancelInbox(): Promise<never> {
+    this.inboxCancellations.push("unexpected");
+    return super.cancelInbox();
+  }
+}
 
 async function bounded<T>(promise: Promise<T>, label: string, ms = 12000): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -96,8 +118,17 @@ test("owned online Git revision restores through the standalone command without 
   let daemon: RunningDaemon | undefined, poll = () => {}, capturePid: number | undefined, gitPid: number | undefined;
   let first: ReturnType<typeof runBackupAttempt> | undefined, later: ReturnType<typeof runBackupAttempt> | undefined, offline = false;
   let restoredResolutions = 0, restoredFactories = 0;
-  const client = new ScriptedClient(() => ({ version: 1, kind: "search-reply", reply: "owned fake response", disposition: "done", sourceThoughtIds: [] }));
-  const restoredClient = new ScriptedClient(() => ({ version: 1, kind: "complete", reply: "fresh owned response" }));
+  const callback: NativeWorkflowTestCallback = (path,body) => {
+    if (!daemon) throw new Error("Owned daemon callback target is unavailable");
+    return fetch(new URL(`/internal/opencode/v1${path}`,daemon.url),{method:"POST",headers:{
+      authorization:`Bearer ${callbackToken}`,"content-type":"application/json",
+    },body:JSON.stringify(body),signal:AbortSignal.timeout(3000)});
+  };
+  const client = new WalkthroughClient(callback,async turn => {
+    expect(await nativeTool(turn,"thoughtloom_submit_search_reply",{reply:"owned fake response",disposition:"done",sourceThoughtIds:[]}))
+      .toMatchObject({ok:true});
+  });
+  const restoredClient = new WalkthroughClient(callback,async turn => nativeCompletion(turn,"thoughtloom_complete_weave",{reply:"fresh owned response"}));
   const git = async (...args: string[]): Promise<string> => {
     const result = await command(["git", ...args], dir, dir);
     if (result.exitCode !== 0) throw new Error(`Owned Git command failed: ${args[0]}`);
@@ -147,6 +178,16 @@ test("owned online Git revision restores through the standalone command without 
       new SqliteStore(seed).saveThought({ id: "review-seal-subject", text: "owned review seal subject", title: null,
         author: "user", kind: "captured-original", createdAt: "2030-01-01T00:00:00.000Z", origin: "fixture", parentId: null, sourceIds: [] });
       sealDailyReview(seed);
+      // Seal the separate daily title ledger too, so restored scans cannot admit new fixture work.
+      let sequence = 0;
+      const sources = { id: () => `owned-title-seal-${++sequence}`, now: () => sealedReviewNow };
+      const titles = new SqliteScheduledTitles(seed, sources).admitDueBatch(sealedReviewNow, true);
+      expect(titles.kind).toBe("admitted");
+      if (titles.kind !== "admitted") throw new Error("Expected owned title seal");
+      for (const runId of titles.runIds) {
+        new SqliteRunRepository(seed, sources).stop(runId);
+        expect(new SqliteRunWorkerState(seed, sources).settleUnsubmitted(runId)).toBe(true);
+      }
     } finally { seed.close(); }
 
     // Produce real rowless cleanup using the normal search worker and the owned decoded native client.
@@ -156,8 +197,12 @@ test("owned online Git revision restores through the standalone command without 
     const turn = await json(`/search-sessions/${sessionId}/turns`, { text: "owned cleanup question", requestClock: clock,
       startingThoughtIds: [], composerId: text(composer.composerId), contextToken: text(composer.contextToken) }, 201, "purged-turn");
     const cleanupRun = text(object(turn.run).id);
-    await waitFor(() => client.prompts.length > 0, "owned search submission");
-    client.historyMode = "outage";
+    await waitFor(() => read(source, db => db.query<{status:string},[string]>("SELECT status FROM runs WHERE id=?").get(cleanupRun)?.status === "uncertain"),
+      "owned Search submission with lost acknowledgement");
+    expect(client.prompts).toHaveLength(1);
+    expect(client.prompts.map(prompt => client.sessions.get(prompt.sessionID)?.metadata.runId)).toEqual([cleanupRun]);
+    expect(client.scriptErrors).toEqual([]);
+    client.historyUnavailable = true;
     expect((await request(`/search-sessions/${sessionId}`, { method: "DELETE" })).status).toBe(204);
     await waitFor(() => read(source, db => !!db.query("SELECT run_id FROM search_native_cleanup WHERE run_id=?").get(cleanupRun) &&
       !db.query("SELECT id FROM runs WHERE id=?").get(cleanupRun)), "rowless cleanup");
@@ -241,7 +286,7 @@ test("owned online Git revision restores through the standalone command without 
     expect(archived.map(item => item.path)).toEqual(original.map(item => item.path));
     for (let i = 0; i < archived.length; i++) expect(Array.from(archived[i]?.bytes ?? [])).toEqual(Array.from(original[i]?.bytes ?? []));
     const combined = archived.map(item => new TextDecoder().decode(item.bytes)).join("\n");
-    for (const secret of [credentials.user, credentials.ai, "native-service-only-sentinel"]) expect(combined).not.toContain(secret);
+    for (const secret of [credentials.user, credentials.ai, callbackToken, "native-service-only-sentinel"]) expect(combined).not.toContain(secret);
     expect(archived.some(item => item.path.includes(".env") || item.path.includes("owned-native-service-payload"))).toBe(false);
 
     const script = fileURLToPath(new URL("../scripts/restore.ts", import.meta.url));
@@ -280,7 +325,7 @@ test("owned online Git revision restores through the standalone command without 
       return supervisorPolls > 0 && importPolls > 0;
     }, "restored historical scans");
     expect(restoredResolutions).toBe(0); expect(restoredClient.prompts).toEqual([]); expect(restoredClient.sessions.size).toBe(0);
-    expect(restoredClient.historyRequests).toEqual([]); expect(restoredClient.interrupts).toEqual([]); expect(restoredClient.inboxCancellations).toEqual([]);
+    expect(restoredClient.historyRequests).toEqual([]); expect(restoredClient.interrupts.size).toBe(0); expect(restoredClient.inboxCancellations).toEqual([]);
     expect(historicalFacts(restoredPath, queued.id, cleanupRun, importFile)).toEqual(history);
     expect((await request(`/thoughts/${hidden}?scope=history`)).status).toBe(200);
     expect((await request(`/thoughts/${hidden}`, {}, "ai")).status).toBe(404);
@@ -297,10 +342,12 @@ test("owned online Git revision restores through the standalone command without 
     const freshRun = read(restoredPath, db => db.query<{ id: string }, [string]>("SELECT id FROM runs WHERE weave_subject_id=?").get(fresh));
     if (!freshRun) throw new Error("Missing fresh run");
     await waitFor(() => read(restoredPath, db => db.query<{ status: string }, [string]>("SELECT status FROM runs WHERE id=?").get(freshRun.id)?.status === "completed"), "fresh run completion");
+    expect(restoredClient.prompts).toHaveLength(1);
+    expect(restoredClient.scriptErrors).toEqual([]);
     expect([...restoredClient.sessions.values()].every(value => value.metadata.runId === freshRun.id)).toBe(true);
     expect(historicalFacts(restoredPath, queued.id, cleanupRun, importFile)).toEqual(history);
     const safeOutput = JSON.stringify(records) + restored.stdout + restored.stderr;
-    for (const secret of [credentials.user, credentials.ai, remote, "native-service-only-sentinel"]) expect(safeOutput).not.toContain(secret);
+    for (const secret of [credentials.user, credentials.ai, callbackToken, remote, "native-service-only-sentinel"]) expect(safeOutput).not.toContain(secret);
   } finally {
     controller.abort();
     if (capturePid !== undefined) { try { process.kill(capturePid, "SIGCONT"); } catch { /* Already exited. */ } }

@@ -6,6 +6,7 @@ import { check as checkCapture } from "./capture-files";
 import type { RawRow } from "./format";
 import type { CapturedTable, SqlSnapshot } from "./records";
 import type { BackupAppSchema } from "./schema";
+import { nativeIdeasSaveIndexBase } from "../storage/evolve-execution";
 
 export function validateEvolveRecords(db: Database, noRows: (db: Database, sql: string) => void): void {
   noRows(db,`SELECT 1 FROM evolve_sessions e WHERE e.continuation_id!=e.anchor_id AND NOT EXISTS(
@@ -50,13 +51,28 @@ export function validateEvolveBytes(snapshot: SqlSnapshot, schema: BackupAppSche
   if (!sessionTable && !turnTable) return;
   check(sessionTable && turnTable,"inconsistent-source");
   const modern = turnTable.shape.columns.includes("run_id");
-  check(schema === undefined || modern === (schema === "thoughtloom-logical-11"),"inconsistent-source");
+  check(schema === undefined || modern === ["thoughtloom-logical-11","thoughtloom-logical-12","thoughtloom-logical-13","thoughtloom-logical-14"].includes(schema),"inconsistent-source");
   const optional = (row:RawRow,column:string) => row.values[column]?.storage === "text" ? text(row,column) : null;
   const sessions = new Map(sessionTable.rows.map(row => [text(row,"id"),row]));
   const turns = new Map(turnTable.rows.map(row => [text(row,"id"),row]));
   const runs = new Map<string,RawRow>(), steps = new Map<string,RawRow[]>(), byPrompt = new Map<string,RawRow>();
   const saves = new Map<string,RawRow>(), savesByTurn = new Map<string,RawRow[]>();
   const thoughts = new Map<string,RawRow>(), history = new Map<string,Set<string>>();
+  const native = new Set((snapshot.tables.find(t => t.shape.name === "native_workflow_tool_runs")?.rows ?? [])
+    .filter(row => text(row,"agent") === "thoughtloom-ideas").map(row => text(row,"run_id")));
+  const nativeStages = new Map<string,RawRow>(), nativeSaves = new Map<string,RawRow>();
+  for (const row of snapshot.tables.find(t => t.shape.name === "native_workflow_tool_receipts")?.rows ?? []) {
+    const runId = text(row,"run_id");
+    if (!native.has(runId) || text(row,"disposition") !== "accepted") continue;
+    if (text(row,"tool") === "thoughtloom_submit_ideas_reply") nativeStages.set(runId,row);
+    if (text(row,"tool") === "thoughtloom_save_idea") nativeSaves.set(key(runId,String(integer(row,"ordinal"))),row);
+  }
+  for (const row of snapshot.tables.find(t => t.shape.name === "native_session_actions")?.rows ?? []) {
+    const runId = text(row,"run_id");
+    if (!native.has(runId)) continue;
+    if (text(row,"tool") === "thoughtloom_submit_ideas_reply") nativeStages.set(runId,row);
+    if (text(row,"tool") === "thoughtloom_save_idea") nativeSaves.set(key(runId,String(integer(row,"ordinal"))),row);
+  }
   if (modern) {
     for (const row of table(snapshot,"runs").rows) runs.set(text(row,"id"),row);
     for (const row of table(snapshot,"run_steps").rows) {
@@ -118,6 +134,9 @@ export function validateEvolveBytes(snapshot: SqlSnapshot, schema: BackupAppSche
         }
       }
       const actual = new Map<string,{thoughtId:string;speaker:string;encoded:string;stepPosition:bigint}>();
+      const nativeTurn = runId !== null && native.has(runId), nativeStage = runId === null ? undefined : nativeStages.get(runId);
+      const completedReply = last && reply !== null ? parseEnvelope(nativeTurn && nativeStage ? text(nativeStage,"publication_json") :
+        text(last,"envelope_json")) : null;
       for (const [position,receipt] of (savesByTurn.get(id) ?? []).toSorted((a,b) => Number(integer(a,"position")-integer(b,"position"))).entries()) {
         const thoughtId = text(receipt,"thought_id"), thought = thoughts.get(thoughtId), speaker = text(receipt,"speaker"),
           selected = text(receipt,"selected_by"), source = text(receipt,"source"), request = optional(receipt,"request_key"),
@@ -146,21 +165,31 @@ export function validateEvolveBytes(snapshot: SqlSnapshot, schema: BackupAppSche
         }
         const step = promptId === null ? undefined : byPrompt.get(promptId);
         check(selected === "ai" && request === null && step && runId !== null && text(step,"run_id") === runId,"inconsistent-source");
-        const index = Number(integer(receipt,"selection_index")), envelope = parseEnvelope(text(step,"envelope_json"));
+        const index = Number(integer(receipt,"selection_index"));
         const signature = key(speaker,source,parentId,passage,sourceTurnId);
         const encoded = protocolJson({receipt:{thoughtId,speaker,selectedBy:selected,source,start,text:passage,parentId,
           ...(sourceTurnId === null ? {} : {sourceTurnId})}});
         check(!actual.has(signature),"inconsistent-source");
-        if (envelope.kind === "request") {
-          check(envelope.request.capability === "saveIdea" && index === 0 && text(step,"state") === "processed","inconsistent-source");
-          const requested = ideasSaveRequest(envelope.request.arguments);
+        if (nativeTurn && index >= nativeIdeasSaveIndexBase) {
+          const partial = nativeSaves.get(key(runId,String(index-nativeIdeasSaveIndexBase)));
+          check(partial && step === first,"inconsistent-source");
+          const requested = ideasSaveRequest(JSON.parse(text(partial,"arguments_json")));
           check(signature === key(requested.speaker,requested.source,requested.parentId,requested.text,requested.sourceTurnId) &&
-            protocolJson(JSON.parse(text(step,"result_json"))) === encoded,"inconsistent-source");
+             text(partial,partial.values.result_json === undefined ? "content" : "result_json") === encoded,"inconsistent-source");
         } else {
-          check(envelope.kind === "ideas-reply" && step === last && reply === envelope.reply,"inconsistent-source");
-          const selection = envelope.selections[index];
-          check(selection && selection.speaker === speaker && selection.source === source && selection.text === passage &&
-            (selection.sourceTurnId ?? null) === sourceTurnId,"inconsistent-source");
+          const envelope = nativeTurn ? completedReply : parseEnvelope(text(step,"envelope_json"));
+          check(envelope,"inconsistent-source");
+          if (envelope.kind === "request") {
+            check(envelope.request.capability === "saveIdea" && index === 0 && text(step,"state") === "processed","inconsistent-source");
+            const requested = ideasSaveRequest(envelope.request.arguments);
+            check(signature === key(requested.speaker,requested.source,requested.parentId,requested.text,requested.sourceTurnId) &&
+              protocolJson(JSON.parse(text(step,"result_json"))) === encoded,"inconsistent-source");
+          } else {
+            check(envelope.kind === "ideas-reply" && step === last && reply === envelope.reply,"inconsistent-source");
+            const selection = envelope.selections[index];
+            check(selection && selection.speaker === speaker && selection.source === source && selection.text === passage &&
+              (selection.sourceTurnId ?? null) === sourceTurnId,"inconsistent-source");
+          }
         }
         check(parentId === parent || speaker === "ai" && [...actual.values()].some(value => value.speaker === "user" && value.thoughtId === parentId),"inconsistent-source");
         actual.set(signature,{thoughtId,speaker,encoded,stepPosition:integer(step,"position")});
@@ -168,7 +197,8 @@ export function validateEvolveBytes(snapshot: SqlSnapshot, schema: BackupAppSche
       if (reply !== null) {
         evolveReplyText(reply);
         check(last,"inconsistent-source");
-        const envelope = parseEnvelope(text(last,"envelope_json"));
+        const envelope = completedReply;
+        check(envelope,"inconsistent-source");
         check(envelope.kind === "ideas-reply" && envelope.reply === reply && text(last,"state") === "completed","inconsistent-source");
         const confirmed: {thoughtId:string;speaker:string}[] = [];
         for (const choice of envelope.selections) {

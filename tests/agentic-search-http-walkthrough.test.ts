@@ -4,7 +4,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { startDaemon, type RunningDaemon } from "../src/daemon/runtime";
 import type { SearchComposerView, SearchTurnControlView } from "../src/domain/agentic-search";
-import { ScriptedClient, request as capability } from "./agentic-search-capability-fixture";
+import { EvolveNativeClient } from "./fixtures/evolve-native-client";
+import { nativeSearchConfig } from "./agentic-search-native-client";
+import { searchToolNames } from "../src/storage/search-tool-actions";
 
 const credentials = { user: "owned-user-012345678901234567890123456789", ai: "owned-agent-01234567890123456789012345678" };
 const libraryTables = ["thoughts", "thought_titles", "thought_sources", "thought_source_seals", "connections", "connection_sources", "responses", "response_thoughts", "response_seals", "rejected_thoughts", "rejected_connections", "thought_search_fts", "response_search_fts"];
@@ -14,31 +16,40 @@ const clock = { at: "2030-01-01T00:00:00Z", timeZone: "UTC" };
 
 test("isolated HTTP search walkthrough with a deterministic decoded fake agent", async () => {
   const dir = await mkdtemp(join("/tmp/opencode", "search-http-walkthrough-")), path = join(dir, "owned.sqlite");
-  let daemon: RunningDaemon | undefined, poll = () => {}, turnNumber = 0, firstId = "", secondId = "", holdFinal = false, entered = false, release = () => {};
+  let daemon: RunningDaemon | undefined, poll = () => {}, turnNumber = 0, firstId = "", secondId = "", entered = false, release = () => {};
   const gate = new Promise<void>(resolve => { release = resolve; });
   const starts: { turn: number; sessionID: string; input: string }[] = [];
-  const client = new ScriptedClient((_index, input) => {
-    const value = JSON.parse(input) as { kind: string; context?: { job?: { kind?: string } }; request?: { capability: string }; result?: unknown };
-    if (value.kind === "job" && value.context?.job?.kind === "weave") return { version: 1, kind: "complete", reply: "No additional findings." };
-    if (value.kind === "job" && value.context?.job?.kind === "search") {
-      turnNumber++;
-      if (turnNumber >= 4) return { version: 1, kind: "search-reply", reply: "No additional findings.", disposition: "done", sourceThoughtIds: [] };
-      return capability("findThoughts", { query: "cobalt", authors: [], kinds: [], from: null, until: null, sort: "oldest", limit: 25, cursor: null });
+  const client = new EvolveNativeClient(async (endpoint, body) => {
+    if (!daemon) throw new Error("owned daemon unavailable");
+    return fetch(new URL(`/internal/opencode/v1${endpoint}`, daemon.url), {method:"POST",
+      headers:{authorization:`Bearer ${nativeSearchConfig.exportTools?.callbackToken}`,"content-type":"application/json"},
+      body:JSON.stringify(body),signal:AbortSignal.timeout(3000)});
+  }, async ({input,call}) => {
+    const agent = client.sessions.get(input.sessionID)?.agent;
+    const invoke = async (name: string, args: object) => {
+      const result = await call(name,args);
+      if (result.status !== 200 || result.content === null) throw new Error(`fixture tool ${name} failed: ${result.status}`);
+      return JSON.parse(result.content) as unknown;
+    };
+    if (agent === "thoughtloom-weaver") {
+      await invoke("thoughtloom_complete_weave",{reply:"No additional findings."});
+      return;
+    }
+    if (agent !== "thoughtloom-search") throw new Error("unexpected owned fake-agent role");
+    turnNumber++;
+    if (turnNumber >= 4) {
+      await invoke("thoughtloom_submit_search_reply",{reply:"No additional findings.",disposition:"done",sourceThoughtIds:[]});
+      return;
     }
     const target = turnNumber === 2 ? secondId : firstId;
-    if (value.request?.capability === "findThoughts") {
-      if (!JSON.stringify(value.result).includes(target)) throw new Error("expected owned eligible candidate");
-      return capability("readThought", { id: target });
-    }
-    if (value.request?.capability === "readThought") return capability("addDiscovery", { thoughtId: target, why: "Recorded evidence is relevant.", evidenceThoughtIds: [] });
-    if (value.request?.capability === "addDiscovery") {
-      if (turnNumber === 2) holdFinal = true;
-      return { version: 1, kind: "search-reply", reply: turnNumber === 1 ? "Which direction should I explore?" : "Recorded findings are ready.",
-        disposition: turnNumber === 1 ? "awaiting-user" : "done", sourceThoughtIds: [target] };
-    }
-    throw new Error("unexpected owned fake-agent protocol");
+    const page = await invoke("thoughtloom_find_thoughts", { query:"cobalt", authors:[], kinds:[], from:null, until:null, sort:"oldest", limit:25, cursor:null });
+    if (!JSON.stringify(page).includes(target)) throw new Error("expected owned eligible candidate");
+    await invoke("thoughtloom_read_thought",{id:target});
+    await invoke("thoughtloom_add_discovery",{thoughtId:target,why:"Recorded evidence is relevant.",evidenceThoughtIds:[]});
+    await invoke("thoughtloom_submit_search_reply",{reply:turnNumber === 1 ? "Which direction should I explore?" : "Recorded findings are ready.",
+      disposition:turnNumber === 1 ? "awaiting-user" : "done",sourceThoughtIds:[target]});
+    if (turnNumber === 2) { entered = true; await gate; }
   });
-  client.beforeHistory = async () => { if (holdFinal) { entered = true; await gate; } };
   function req(pathname: string, options: { method?: string; body?: object; key?: string } = {}) {
     if (!daemon) throw new Error("owned daemon unavailable");
     return fetch(new URL(pathname, daemon.url), { method: options.method ?? "GET", signal: AbortSignal.timeout(4000), headers: {
@@ -52,13 +63,10 @@ test("isolated HTTP search walkthrough with a deterministic decoded fake agent",
     if (!predicate()) throw new Error(`owned walkthrough ${label} not reached`);
   }
   const runStatus = (id: string) => read(path, db => (db.query("SELECT status FROM runs WHERE id=?").get(id) as { status: string } | null)?.status);
-  const promptStarts = () => client.prompts.filter(p => {
-    const value = JSON.parse(p.text) as { kind: string; context?: { job?: { kind?: string } } };
-    return value.kind === "job" && value.context?.job?.kind === "search";
-  });
+  const promptStarts = () => client.prompts.filter(p => client.sessions.get(p.sessionID)?.agent === "thoughtloom-search");
   try {
     daemon = await startDaemon({ dbPath: path, port: 0, credentials, agent: { service: { url: "http://127.0.0.1:44991" }, directory: dir,
-      model: { providerID: "owned-provider", id: "owned-model" }, effort: { quick: null, standard: null, thorough: null } } }, () => {}, {
+      model: { providerID: "owned-provider", id: "owned-model" }, effort: { quick: null, standard: null, thorough: null }, exportTools:nativeSearchConfig.exportTools } }, () => {}, {
       startTimer: callback => { poll = callback; return () => {}; }, resolveAgentService: async () => ({ url: "http://127.0.0.1:44991" }),
       createPublicClient: () => client, logSink: () => {},
     });
@@ -98,7 +106,7 @@ test("isolated HTTP search walkthrough with a deterministic decoded fake agent",
     await waitFor(() => entered, `held reply ${secondControl.run.id}`);
     const removed = await req(`/search-sessions/${session.id}/discoveries/${removedId}`, { method: "DELETE" });
     expect(removed.status).toBe(204); expect(removed.headers.get("search-session-revision")).toMatch(/^\d+$/);
-    holdFinal = false; release();
+    release();
     await waitFor(() => runStatus(secondControl.run.id) === "completed", `second run ${secondControl.run.id}`);
     const thirdDraft = await composer(session.id);
     const thirdMessages = await json<SearchComposerView>(await req(`/search-sessions/${session.id}/messages?composerId=${thirdDraft.composerId}`), 200);
@@ -120,7 +128,9 @@ test("isolated HTTP search walkthrough with a deterministic decoded fake agent",
     expect(new Set(starts.map(item => item.sessionID)).size).toBe(3);
     expect(starts[1]?.input).toContain("Explore the topic.");
     expect(starts[1]?.input).toContain("Which direction should I explore?");
-    for (const start of starts) expect(client.sessions.get(start.sessionID)?.permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
+    for (const start of starts) expect(client.sessions.get(start.sessionID)?.permissions).toEqual([
+      {action:"*",resource:"*",effect:"deny"}, ...[...searchToolNames].sort().map(action => ({action,resource:"*",effect:"allow" as const})),
+    ]);
     const rejection = await req(`/thoughts/${firstId}/reject`, { method: "POST", body: {} }); expect(rejection.status).toBe(204);
     const invalidated = await req(`/search-sessions/${session.id}/composer-contexts/${currentDraft.composerId}`);
     expect(invalidated.status).toBe(409);
@@ -148,5 +158,5 @@ test("isolated HTTP search walkthrough with a deterministic decoded fake agent",
     expect(read(path, library)).toEqual(beforeDelete);
     expect(client.scriptErrors).toEqual([]);
     console.log("walkthrough: local Delete preserved library and the other session; native cleanup remains pending");
-  } finally { holdFinal = false; release(); client.holdOutput = false; await daemon?.stop(); await rm(dir, { recursive: true, force: true }); }
+  } finally { release(); client.holdOutput = false; await daemon?.stop(); await rm(dir, { recursive: true, force: true }); }
 });

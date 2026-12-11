@@ -19,8 +19,14 @@ import { SqliteRunWorkerState } from "../src/storage/run-worker";
 import { SqliteAgentBindings } from "../src/storage/agent-binding";
 import { AgentService } from "../src/domain/agent";
 import { SqliteAgentRuns } from "../src/storage/agent";
+import { exportDigest, exportReportStagedContent, exportToolAgent, exportToolPermissions,
+  type ExportNativeOccurrence, type ExportResultWitness, type ExportToolName } from "../src/domain/export-tools";
+import { SqliteExportTools } from "../src/storage/export-tools";
+import { createLogger } from "../src/logging";
+import { seedLegacyExport } from "./fixtures/export-history";
 
 const now = () => "2032-01-01T00:00:00Z";
+const logger = createLogger("error",() => {});
 const native: NativeDispatcher = { submit: async () => {}, observe: async () => "running" };
 const envelope = (markdown: string, sourceThoughtIds: readonly string[]): ReportEnvelope => ({ version: 1, kind: "report", markdown, sourceThoughtIds });
 
@@ -62,18 +68,38 @@ function setup(db: Database) {
 function begin(f: ReturnType<typeof setup>) {
   const run = f.exports.admit("user", { request: "What connects these thoughts?" });
   const claim = f.service.claim(run.id);
-  f.steps.prepare(claim, { promptId: run.promptId, input: "test-owned export context" });
-  let promptId = run.promptId;
+  const prompt = {promptId:run.promptId,input:"test-owned export task"};
+  f.steps.prepare(claim,prompt);
+  const serviceUrl = "http://127.0.0.1:44999", guard = () => {};
+  const bindings = new SqliteAgentBindings(f.db);
+  bindings.bind(run.id,{sessionId:run.sessionId,serviceUrl,location:{directory:"/owned/workspace"},
+    model:{providerID:"fixture-provider",id:"fixture-model"},permissions:exportToolPermissions,protocolVersion:1,exportAgent:exportToolAgent},claim);
+  bindings.acknowledgeExportProtection(claim);
+  bindings.assertActive(claim,prompt,"submit");
+  bindings.assertActive(claim,prompt,"acknowledged");
+  const tools = new SqliteExportTools(f.db,logger), witnesses: ExportResultWitness[] = [], calls: ExportNativeOccurrence[] = [];
   let seq = 0;
-  const invoke = (capability: string, args: Record<string, unknown>) => {
-    const request = { capability, arguments: args };
-    f.steps.completeStep(claim, promptId, { version: 1, kind: "request", request });
-    const result = f.capabilities.dispatch(claim, promptId, request);
-    const next = { promptId: `${run.id}-next-${++seq}`, input: JSON.stringify(result) };
-    f.steps.advance(claim, promptId, result, next); promptId = next.promptId;
-    return result;
+  const invoke = (tool: ExportToolName, args: object) => {
+    seq++;
+    const key = {sessionId:run.sessionId,promptId:run.promptId,requestId:`request-${seq}`};
+    expect(tools.authorize({...key,results:witnesses},serviceUrl,guard)).toBe(true);
+    const occurrence = {messageId:`message-${seq}`,toolCallId:`call-${seq}`};
+    const content = tools.invoke({...key,...occurrence,tool,arguments:args},serviceUrl,guard);
+    if (content === null) throw new Error("Test-owned Export occurrence was refused by transport");
+    witnesses.push({...occurrence,contentSha256:exportDigest(content)});
+    calls.push({...occurrence,name:tool,state:"completed"});
+    return content;
   };
-  return { run, claim, invoke, complete(report: ReportEnvelope) { f.steps.completeStep(claim, promptId, report); return promptId; } };
+  return {run,claim,invoke,stage(markdown: string, sourceThoughtIds: readonly string[] = []) {
+    return invoke("thoughtloom_submit_report",{markdown,sourceThoughtIds});
+  }, settle() {
+    return tools.settle(claim,run.sessionId,serviceUrl,run.promptId,"succeeded",calls);
+  }, publish() {
+    expect(tools.settle(claim,run.sessionId,serviceUrl,run.promptId,"succeeded",calls)).toBe("completed");
+    const report = f.exports.report("user",run.id);
+    if (!report) throw new Error("Test-owned report did not publish");
+    return report;
+  }};
 }
 function knowledge(db: Database) {
   return ["thoughts", "thought_titles", "thought_sources", "thought_source_seals", "connections", "connection_sources", "rejected_thoughts", "rejected_connections", "responses", "response_thoughts", "response_seals"].map(table => [table, db.query(`SELECT * FROM ${table} ORDER BY rowid`).all()]);
@@ -85,7 +111,7 @@ test("export history is user-only, bounded, deterministic and survives reopening
   const c = f.exports.admit("user", { request: "Third question" });
   const weave = f.service.admit("user", "weave").run;
   // Generic legacy export admission has no recoverable user intent.
-  const legacy = f.service.admit("user", "export").run;
+  const legacy = seedLegacyExport(f.db,f.sources);
   const h = f.exports;
   expect(typeof h.list).toBe("function");
   expect(() => h.list("ai")).toThrow(RunForbiddenError);
@@ -114,17 +140,51 @@ test("export history is user-only, bounded, deterministic and survives reopening
   } finally { reopened.close(); }
 }));
 
-const ownedTables = ["runs", "export_intents", "export_reports", "run_steps", "run_context", "agent_bindings", "run_replies", "run_operation_receipts", "run_issued_thoughts"] as const;
+const ownedTables = ["runs", "export_intents", "export_reports", "run_steps", "run_context", "agent_bindings", "run_replies", "run_operation_receipts", "run_issued_thoughts",
+  "export_tool_runs","export_tool_requests","export_tool_receipts"] as const;
 function ownedRows(db: Database, id: string) {
   return ownedTables.map(table => [table, db.query(`SELECT * FROM ${table} WHERE ${table === "runs" ? "id" : "run_id"}=? ORDER BY rowid`).all(id)]);
 }
 
+test("a reserved native session remains owned after its completed export is deleted", () => {
+  const db = new Database(":memory:");
+  try {
+    migrate(db, logger);
+    const f = setup(db), tools = new SqliteExportTools(db, logger);
+    const serviceUrl = "http://127.0.0.1:44999", guard = () => {};
+    const pending = f.exports.admit("user", { request: "Synthetic pending reservation" });
+    const claim = f.service.claim(pending.id);
+    f.steps.prepare(claim, { promptId: pending.promptId, input: "synthetic pending input" });
+    new SqliteAgentBindings(db, logger).bind(pending.id, {
+      sessionId: pending.sessionId, serviceUrl, location: { directory: "/owned/workspace" },
+      model: { providerID: "fixture-provider", id: "fixture-model" }, permissions: exportToolPermissions,
+      protocolVersion: 1, exportAgent: exportToolAgent,
+    }, claim);
+    // No native create or acknowledgment occurred. The reserved ID is already managed.
+    expect(tools.hasSession(pending.sessionId)).toBe(true);
+    expect(tools.dispatch(pending.sessionId, serviceUrl, guard)).toEqual({ state: "prepared" });
+    expect(tools.dispatch(pending.sessionId, "http://127.0.0.1:44998", guard)).toEqual({ state: "inactive" });
+
+    const completed = begin(f);
+    completed.stage("Synthetic completed report.");
+    completed.publish();
+    expect(tools.dispatch(completed.run.sessionId, serviceUrl, guard)).toEqual({ state: "inactive" });
+    f.exports.delete("user", completed.run.id);
+    expect(f.exports.get("user", completed.run.id)).toBeNull();
+    expect(db.query("SELECT 1 FROM agent_bindings WHERE run_id=?").get(completed.run.id)).toBeNull();
+    // Existing recognition seam must not turn an owned session into "unbound"
+    // merely because its run and its private execution records were deleted.
+    expect(tools.hasSession(completed.run.sessionId)).toBe(true);
+    expect(tools.dispatch(completed.run.sessionId, serviceUrl, guard)).toEqual({ state: "inactive" });
+    expect(tools.dispatch("ses_never_owned", serviceUrl, guard)).toEqual({ state: "unbound" });
+  } finally { db.close(); }
+});
+
 test("deleting a completed export removes its local execution and report without changing knowledge or unrelated runs", () => fixture((f, path) => {
   const run = begin(f);
-  new SqliteAgentBindings(f.db).bind(run.run.id, { sessionId: run.run.sessionId, serviceUrl: "http://127.0.0.1:44999", location: { directory: "/owned/workspace" }, model: { providerID: "fixture-provider", id: "fixture-model" }, permissions: [{ action: "*", resource: "*", effect: "deny" }], protocolVersion: 1 }, run.claim);
-  run.invoke("readThought", { id: "human" });
-  const promptId = run.complete(envelope("Retained report body.", ["human"]));
-  const report = f.exports.finalize(run.claim, promptId);
+  run.invoke("thoughtloom_read_thought", { id: "human" });
+  expect(run.stage("Retained report body.",["human"])).toBe(exportReportStagedContent);
+  const report = run.publish();
   f.rejection.rejectThought("user", "human");
   const before = knowledge(f.db);
   const other = f.exports.admit("user", { request: "Unrelated export" });
@@ -132,7 +192,7 @@ test("deleting a completed export removes its local execution and report without
   const otherBefore = ownedRows(f.db, other.id), weaveBefore = ownedRows(f.db, weave.id);
   expect(f.db.query("SELECT 1 FROM agent_bindings WHERE run_id=?").get(run.run.id)).not.toBeNull();
   expect(f.db.query("SELECT 1 FROM run_context WHERE run_id=?").get(run.run.id)).not.toBeNull();
-  expect(f.db.query("SELECT 1 FROM run_steps WHERE run_id=? AND envelope_json LIKE '%Retained report body.%'").get(run.run.id)).not.toBeNull();
+  expect(f.db.query("SELECT 1 FROM export_tool_receipts WHERE run_id=? AND report_json LIKE '%Retained report body.%'").get(run.run.id)).not.toBeNull();
   const h = f.exports;
   expect(typeof h.get).toBe("function");
   expect(h.get("user", run.run.id)).toMatchObject({ id: run.run.id, request: "What connects these thoughts?", status: "completed", deletionState: "ready" });
@@ -149,7 +209,7 @@ test("deleting a completed export removes its local execution and report without
   expect(() => f.db.run("DELETE FROM run_steps WHERE run_id=?", [other.id])).toThrow(/immutable/i);
   expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   expect(knowledge(f.db)).toEqual(before);
-  expect(() => f.exports.finalize(run.claim, promptId)).toThrow();
+  expect(() => run.settle()).toThrow();
   expect(() => h.delete("user", run.run.id)).toThrow(RunNotFoundError);
   const reopened = new Database(path);
   try { migrate(reopened); for (const [, rows] of ownedRows(reopened, run.run.id)) expect(rows).toEqual([]); }
@@ -158,22 +218,22 @@ test("deleting a completed export removes its local execution and report without
 
 test("active and cancellation-pending exports cannot be deleted; settled Stop fences publication", () => fixture(f => {
   const run = begin(f);
-  const promptId = run.complete(envelope("Late report must not publish.", []));
+  expect(run.stage("Late report must not publish.")).toBe(exportReportStagedContent);
   const h = f.exports;
   expect(typeof h.delete).toBe("function");
   expect(() => h.delete("user", run.run.id)).toThrow(RunConflictError);
-  expect(h.get("user", run.run.id)).toMatchObject({ status: "uncertain", deletionState: "stop-required" });
+  expect(h.get("user", run.run.id)).toMatchObject({ status: "running", deletionState: "stop-required" });
   f.service.stop("user", run.run.id);
   expect(f.steps.cancellation(run.run.id)).toBe("pending");
   expect(h.get("user", run.run.id)).toMatchObject({ status: "interrupted", deletionState: "settling" });
   expect(() => h.delete("user", run.run.id)).toThrow(RunConflictError);
-  // A completed native envelope is not proof of unsubmitted work; settle through the existing journal boundary.
+  // A staged report is not proof of terminal native cancellation.
   f.steps.settleCancellation(run.run.id);
   expect(h.get("user", run.run.id)?.deletionState).toBe("ready");
   h.delete("user", run.run.id);
   expect(h.get("user", run.run.id)).toBeNull();
   for (const [, rows] of ownedRows(f.db, run.run.id)) expect(rows).toEqual([]);
-  expect(() => f.exports.finalize(run.claim, promptId)).toThrow();
+  expect(() => run.settle()).toThrow();
   expect(f.exports.report("user", run.run.id)).toBeNull();
 }));
 
@@ -190,7 +250,7 @@ test("unsubmitted Stop becomes deletable only after worker settlement", () => fi
 
 test("restored export Stop acknowledges local discard without changing historical execution or cancellation", () => fixture((f, path) => {
   const run = begin(f);
-  const promptId = run.complete(envelope("Historical unpublished report.", []));
+  expect(run.stage("Historical unpublished report.")).toBe(exportReportStagedContent);
   f.service.stop("user", run.run.id);
   expect(f.steps.cancellation(run.run.id)).toBe("pending");
   f.db.run("INSERT INTO restore_fences VALUES ('run',?,?,?,?)", [run.run.id, "a".repeat(64), now(), '{}']);
@@ -214,7 +274,7 @@ test("restored export Stop acknowledges local discard without changing historica
   for (const [, rows] of ownedRows(f.db, run.run.id)) expect(rows).toEqual([]);
   expect(f.db.query("SELECT * FROM restore_fences WHERE entity_kind='run' AND entity_id=?").get(run.run.id)).toBeNull();
   expect(knowledge(f.db)).toEqual(knowledgeBefore);
-  expect(() => f.exports.finalize(run.claim, promptId)).toThrow();
+  expect(() => run.settle()).toThrow();
   expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 }));
 
@@ -267,8 +327,8 @@ test("restored export deletion failure preserves local acknowledgement, executio
 
 test("failed execution deletion rolls back all export-owned rows together", () => fixture(f => {
   const run = begin(f);
-  const promptId = run.complete(envelope("Rollback report.", []));
-  const report = f.exports.finalize(run.claim, promptId);
+  expect(run.stage("Rollback report.")).toBe(exportReportStagedContent);
+  const report = run.publish();
   const before = ownedRows(f.db, run.run.id);
   const h = f.exports;
   expect(typeof h.delete).toBe("function");
@@ -279,7 +339,7 @@ test("failed execution deletion rolls back all export-owned rows together", () =
   expect(ownedRows(f.db, run.run.id)).toEqual(before);
 }));
 
-test("strict report envelopes accept only one complete typed report, never malformed or model authority", () => {
+test("the historical decoder can still read a retained report envelope, not authorize it", () => {
   const valid = envelope("# Findings\n\nExisting thinking.", ["human", "hypothesis"]);
   expect(parseEnvelope(JSON.stringify(valid))).toEqual(valid);
   expect(parseEnvelope(JSON.stringify(envelope("No relevant findings.", [])))).toEqual(envelope("No relevant findings.", []));
@@ -310,12 +370,12 @@ test("user admission persists immutable request and effort with standard default
 
 test("full-read citations finalize immutable Markdown and attribution without knowledge writes", () => fixture((f, path) => {
   const run = begin(f);
-  run.invoke("readThought", { id: "human" });
-  run.invoke("readThought", { id: "hypothesis" });
+  run.invoke("thoughtloom_read_thought", { id: "human" });
+  run.invoke("thoughtloom_read_thought", { id: "hypothesis" });
   f.titles.setUser("user", "human", "Current user title");
   const before = knowledge(f.db);
-  const promptId = run.complete(envelope("# Report\n\nA connection between recorded material.", ["human", "hypothesis"]));
-  const report = f.exports.finalize(run.claim, promptId);
+  expect(run.stage("# Report\n\nA connection between recorded material.",["human","hypothesis"])).toBe(exportReportStagedContent);
+  const report = run.publish();
   expect(report.runId).toBe(run.run.id);
   expect(report.markdown).toContain("A connection between recorded material.");
   expect(report.markdown).toContain("human"); expect(report.markdown).toContain("hypothesis");
@@ -327,7 +387,7 @@ test("full-read citations finalize immutable Markdown and attribution without kn
   expect(f.runs.reply(run.run.id)).toBeNull();
   expect(knowledge(f.db)).toEqual(before);
   expect(() => f.exports.report("ai", run.run.id)).toThrow(RunForbiddenError);
-  expect(() => f.exports.finalize(run.claim, promptId)).toThrow(RunFenceError);
+  expect(() => run.settle()).toThrow(RunFenceError);
   expect(() => f.db.run("UPDATE export_reports SET markdown='changed' WHERE run_id=?", [run.run.id])).toThrow(/immutable/i);
   expect(() => f.db.run("DELETE FROM export_reports WHERE run_id=?", [run.run.id])).toThrow(/immutable/i);
   expect(() => f.db.run("INSERT OR REPLACE INTO export_reports SELECT * FROM export_reports WHERE run_id=?", [run.run.id])).toThrow(/immutable/i);
@@ -336,10 +396,12 @@ test("full-read citations finalize immutable Markdown and attribution without kn
   finally { reopened.close(); }
 }));
 
-test("a report envelope cannot complete weave or Evolve runs", () => fixture(f => {
+test("a report envelope cannot complete weave, Evolve or Export runs", () => fixture(f => {
   const weave = f.service.admit("user", "weave").run;
   const evolve = f.service.admit("user", "evolve", { parentId: "human", text: "user question" }).run;
-  for (const run of [weave, evolve]) {
+  const exported = f.exports.admit("user",{request:"Native tools only"});
+  const historical = seedLegacyExport(f.db,f.sources,{request:"Never replay",effort:"standard"});
+  for (const run of [weave,evolve,exported,historical]) {
     const claim = f.service.claim(run.id);
     f.steps.prepare(claim, { promptId: run.promptId, input: "not an export" });
     expect(() => f.steps.completeStep(claim, run.promptId, envelope("Not a conversation reply.", []))).toThrow(RunForbiddenError);
@@ -349,64 +411,67 @@ test("a report envelope cannot complete weave or Evolve runs", () => fixture(f =
 
 test("search snippets do not authorize citations; unknown and rejected sources cannot be published", () => fixture(f => {
   const run = begin(f);
-  expect(run.invoke("search", { query: "cobalt" })).toMatchObject({ type: "search", candidates: [{ id: "human" }] });
-  const promptId = run.complete(envelope("Claim about a search candidate.", ["human"]));
-  expect(() => f.exports.finalize(run.claim, promptId)).toThrow(RunForbiddenError);
+  expect(JSON.parse(run.invoke("thoughtloom_search", { query: "cobalt" }))).toMatchObject({ type: "search", candidates: [{ id: "human" }] });
+  const refusal = '{"code":"citation_not_eligible","ok":false}';
+  expect(run.stage("Claim about a search candidate.",["human"])).toBe(refusal);
   expect(f.exports.report("user", run.run.id)).toBeNull();
   const unknown = begin(f);
-  const unknownPrompt = unknown.complete(envelope("Invented citation.", ["nonexistent"]));
-  expect(() => f.exports.finalize(unknown.claim, unknownPrompt)).toThrow(RunNotFoundError);
+  expect(unknown.stage("Invented citation.",["nonexistent"])).toBe(refusal);
   expect(f.exports.report("user", unknown.run.id)).toBeNull();
   const rejected = begin(f);
-  rejected.invoke("readThought", { id: "human" });
-  const rejectedPrompt = rejected.complete(envelope("A now rejected source.", ["human"]));
+  rejected.invoke("thoughtloom_read_thought", { id: "human" });
+  expect(rejected.stage("A now rejected source.",["human"])).toBe(exportReportStagedContent);
   f.rejection.rejectThought("user", "human");
-  expect(() => f.exports.finalize(rejected.claim, rejectedPrompt)).toThrow(RunFenceError);
+  expect(() => rejected.settle()).toThrow(RunFenceError);
   expect(f.exports.report("user", rejected.run.id)).toBeNull();
 }));
 
 test("shared-response exposure fences publication after any associated thought is rejected", () => fixture(f => {
   const run = begin(f);
-  expect(run.invoke("readResponse", { id: "shared" })).toMatchObject({ type: "response", response: { id: "shared" } });
-  const promptId = run.complete(envelope("No findings based on retained sources.", []));
+  expect(JSON.parse(run.invoke("thoughtloom_read_response", { id: "shared" }))).toMatchObject({ type: "response", response: { id: "shared" } });
+  expect(run.stage("No findings based on retained sources.")).toBe(exportReportStagedContent);
   f.rejection.rejectThought("user", "other");
-  expect(() => f.exports.finalize(run.claim, promptId)).toThrow(RunFenceError);
+  expect(() => run.settle()).toThrow(RunFenceError);
   expect(f.runs.get(run.run.id)?.status).toBe("interrupted");
   expect(f.exports.report("user", run.run.id)).toBeNull();
 }));
 
 test("fault after report and terminal state exist rolls both back; Stop fences a later publication", () => fixture(f => {
   const run = begin(f);
-  const promptId = run.complete(envelope("No relevant findings.", []));
+  expect(run.stage("No relevant findings.")).toBe(exportReportStagedContent);
   f.db.exec(`CREATE TRIGGER test_report_after_terminal AFTER INSERT ON export_reports
     WHEN EXISTS(SELECT 1 FROM runs WHERE id=NEW.run_id AND status='completed') BEGIN SELECT RAISE(ABORT,'test report after both'); END;
     CREATE TRIGGER test_terminal_after_report AFTER UPDATE OF status ON runs
     WHEN NEW.status='completed' AND EXISTS(SELECT 1 FROM export_reports WHERE run_id=NEW.id) BEGIN SELECT RAISE(ABORT,'test report after both'); END;`);
-  expect(() => f.exports.finalize(run.claim, promptId)).toThrow(/test report after both/);
+  expect(() => run.settle()).toThrow(/test report after both/);
   expect(f.exports.report("user", run.run.id)).toBeNull();
   expect(f.runs.get(run.run.id)?.status).not.toBe("completed");
   f.db.exec("DROP TRIGGER test_report_after_terminal; DROP TRIGGER test_terminal_after_report");
-  const report = f.exports.finalize(run.claim, promptId);
+  const report = run.publish();
   expect(report.sources).toEqual([]);
   expect(report.markdown).toContain("No relevant findings.");
   const stopped = begin(f);
-  const stoppedPrompt = stopped.complete(envelope("Must not publish.", []));
+  expect(stopped.stage("Must not publish.")).toBe(exportReportStagedContent);
   f.service.stop("user", stopped.run.id);
-  expect(() => f.exports.finalize(stopped.claim, stoppedPrompt)).toThrow(RunFenceError);
+  expect(() => stopped.settle()).toThrow(RunFenceError);
   expect(f.exports.report("user", stopped.run.id)).toBeNull();
 }));
 
 test("export dispatcher denies each model knowledge write and retains unchanged knowledge", () => fixture(f => {
   const before = knowledge(f.db);
+  const {run,claim} = begin(f);
+  const key = {sessionId:run.sessionId,promptId:run.promptId,requestId:"malicious-request"};
+  const tools = new SqliteExportTools(f.db,logger), serviceUrl = "http://127.0.0.1:44999", guard = () => {};
+  expect(tools.authorize({...key,results:[]},serviceUrl,guard)).toBe(true);
   for (const request of [
     { capability: "development", arguments: { parentId: "human", text: "forged", sourceIds: [] } },
     { capability: "interpretation", arguments: { text: "forged", sourceIds: [] } },
     { capability: "title-fill", arguments: { title: "forged" } },
     { capability: "connection", arguments: { fromId: "human", toId: "other", category: "related", explanation: "forged", sourceIds: [] } },
   ]) {
-    const run = begin(f);
-    f.steps.completeStep(run.claim, run.run.promptId, { version: 1, kind: "request", request });
-    expect(() => f.capabilities.dispatch(run.claim, run.run.promptId, request)).toThrow(RunForbiddenError);
+    expect(tools.invoke({...key,messageId:"malicious-message",toolCallId:request.capability,tool:request.capability,
+      arguments:request.arguments},serviceUrl,guard)).toBeNull();
+    expect(() => f.capabilities.dispatch(claim,run.promptId,request)).toThrow(RunForbiddenError);
   }
   expect(knowledge(f.db)).toEqual(before);
 }));
