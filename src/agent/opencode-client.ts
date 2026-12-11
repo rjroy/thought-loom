@@ -65,9 +65,9 @@ function message(value: SessionMessageInfo, exportTools: boolean): NativeMessage
   if (value.type === "assistant") return assistant(value,exportTools);
   // Do not silently discard synthetic inputs, compaction, switches, shells, or other untracked native context.
   return {id:value.id,type:"other",nativeType:value.type,time:{created:value.time.created},
-    ...(exportTools && value.type === "agent-switched" && value.previous === undefined ? {agent:value.agent} : {}),
-    ...(exportTools && value.type === "model-switched" && value.previous === undefined ? {model:value.model} : {}),
-    ...(exportTools && value.type === "location-switched" && !value.previous ? {directory:value.location.directory} : {})};
+    ...(value.type === "agent-switched" && value.previous === undefined ? {agent:value.agent} : {}),
+    ...(value.type === "model-switched" && value.previous === undefined ? {model:value.model} : {}),
+    ...(value.type === "location-switched" && !value.previous ? {directory:value.location.directory} : {})};
 }
 
 function connectionHeaders(config: ResolvedAgentService): Headers {

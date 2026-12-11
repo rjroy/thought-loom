@@ -109,10 +109,8 @@ export type NativeWorkflowJsonObject = Readonly<Record<string,unknown>>;
 export interface NativeWorkflowReceiptIdentity extends NativeWorkflowOccurrenceKey {
   readonly tool: string;
 }
-export interface NativeWorkflowAcceptedResult extends NativeWorkflowReceiptIdentity {
-  readonly requestId: string;
-  readonly operationId: string;
-  readonly ordinal: number;
+export interface NativeWorkflowAcceptedResult {
+  readonly tool: string;
   readonly evidence: NativeWorkflowJsonObject | null;
 }
 interface NativeWorkflowContext {
@@ -123,11 +121,12 @@ interface NativeWorkflowContext {
   readonly initialThoughtIds: readonly string[];
   readonly visible: (ref: ContextRef) => ContextValue | null;
 }
-export interface NativeWorkflowActionContext extends NativeWorkflowContext, NativeWorkflowOccurrenceKey {
-  readonly requestId: string;
+export interface NativeWorkflowActionContext extends NativeWorkflowContext {
+  readonly authority: { readonly mode:"session" } |
+    ({ readonly mode:"guarded"; readonly requestId:string } & NativeWorkflowOccurrenceKey);
   readonly operationId: string;
   readonly ordinal: number;
-  /** Accepted results from earlier requests whose intact content was witnessed in this lease. */
+  /** Accepted evidence from the owning guarded lease or paired session, never from model-supplied IDs alone. */
   readonly results: readonly NativeWorkflowAcceptedResult[];
 }
 export interface NativeWorkflowEffect {
@@ -146,6 +145,8 @@ export function safeSharedOriginalPath(value: unknown): value is string {
 export interface NativeWorkflowPublication extends NativeWorkflowAcceptedResult {
   readonly payload: NativeWorkflowJsonObject;
   readonly results: readonly NativeWorkflowAcceptedResult[];
+  /** Recheck the broker-owned, unchanged stage in the settlement transaction. */
+  readonly verify: () => boolean;
 }
 export type NativeWorkflowOutcome = "succeeded" | "failed" | "interrupted";
 export type NativeWorkflowSettlement = "completed" | "failed" | "uncertain";

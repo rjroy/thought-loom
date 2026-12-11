@@ -32,6 +32,7 @@ import { SqliteSearchCleanup } from "../src/storage/search-cleanup";
 import { body, mediaApiFixture, object, type MediaApiFixture } from "./fixtures/media-import-api";
 import { confirmedLocalStop, heldLocalStop, localStopCommand, localStopIdentity, localStopLookup, localStopPath, workPath } from "./fixtures/background-local-stop";
 import { sealDailyReview } from "./fixtures/seal-daily-review";
+import { searchFixtureIds } from "./fixtures/managed-session-id";
 import { seedLegacyExport } from "./fixtures/export-history";
 
 const logger = createLogger("error", () => {});
@@ -603,7 +604,7 @@ test("next logical capture and staged recovery preserve append-only local-stop f
   await mkdir(output,{mode:0o700}); await mkdir(staging,{mode:0o700});
   const captured = await captureBackup({databasePath:f.dbPath,mediaDirectory:f.mediaDirectory,outputDirectory:output,logger});
   const manifest = decodeManifest(await readFile(join(captured.snapshotDirectory,"manifest.json")));
-  expect(String(manifest.appSchema)).toBe("thoughtloom-logical-13");
+  expect(String(manifest.appSchema)).toBe("thoughtloom-logical-14");
   expect(manifest.tables.find(table => table.name === "local_work_stops")?.rowCount).toBe("2");
   for (const schema of ["thoughtloom-logical-1","thoughtloom-logical-2","thoughtloom-logical-3","thoughtloom-logical-4",
     "thoughtloom-logical-5","thoughtloom-logical-6","thoughtloom-logical-7","thoughtloom-logical-8"] as const) {
@@ -743,7 +744,7 @@ for (const boundary of ["search-ack","search-cleanup","import-driver"] as const)
         if (!file.runId) throw new Error("Expected held import owner");
         runId=file.runId; fileId=file.id;
       } else {
-        const sessions = new SqliteStore(writer).searchSessions(sources), session = sessions.create("user","held-search",{}).session;
+        const sessions = new SqliteStore(writer).searchSessions({...sources,id:searchFixtureIds(sources.id)}), session = sessions.create("user","held-search",{}).session;
         const composer = sessions.openComposer("user",session.id);
         runId=sessions.admitTurn("user",session.id,"held-turn",{text:"PRIVATE held search",startingThoughtIds:[],
           requestClock:{at:stamp,timeZone:"UTC"},composerId:composer.composerId,contextToken:composer.contextToken}).run.id;

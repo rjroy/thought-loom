@@ -66,6 +66,7 @@ function historicalFence(run: string): string {
 }
 
 export function migrateNativeWorkflowTools(db: Database): void {
+  db.exec("DROP TRIGGER IF EXISTS native_workflow_tool_step_submit;");
   db.exec(`
     CREATE TABLE IF NOT EXISTS native_workflow_tool_runs (
       run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id),
@@ -135,7 +136,8 @@ export function migrateNativeWorkflowTools(db: Database): void {
       OR EXISTS(SELECT 1 FROM native_workflow_tool_runs t JOIN runs r ON r.id=t.run_id
       WHERE t.run_id=NEW.run_id AND (NEW.permissions_json!=t.permissions_json OR NEW.session_id!=r.session_id))
     BEGIN SELECT RAISE(ABORT,'native workflow binding requires its exact tool policy and root session'); END;
-    CREATE TRIGGER IF NOT EXISTS native_workflow_tool_run_identity BEFORE UPDATE ON native_workflow_tool_runs
+    DROP TRIGGER IF EXISTS native_workflow_tool_run_identity;
+    CREATE TRIGGER native_workflow_tool_run_identity BEFORE UPDATE ON native_workflow_tool_runs
     WHEN OLD.rowid IS NOT NEW.rowid OR OLD.run_id IS NOT NEW.run_id OR OLD.version IS NOT NEW.version
       OR OLD.agent IS NOT NEW.agent OR OLD.tools_json IS NOT NEW.tools_json OR OLD.operator_tools IS NOT NEW.operator_tools
       OR OLD.permissions_json IS NOT NEW.permissions_json OR OLD.protected!=0
@@ -149,7 +151,7 @@ export function migrateNativeWorkflowTools(db: Database): void {
               WHERE c.run_id=NEW.run_id AND c.kind='thought' AND c.ref_id=j.value AND c.full_read=1)))
         OR (NEW.protected=1 AND NEW.initial_thought_ids_json IS OLD.initial_thought_ids_json
           AND EXISTS (SELECT 1 FROM agent_bindings b JOIN runs r ON r.id=b.run_id
-            WHERE b.run_id=NEW.run_id AND b.session_id=r.session_id AND b.permissions_json=NEW.permissions_json)))
+             WHERE b.run_id=NEW.run_id AND b.session_id=r.session_id AND b.installation_id IS NULL AND b.permissions_json=NEW.permissions_json)))
     BEGIN SELECT RAISE(ABORT,'native workflow requires its sealed initial context and protected binding'); END;
     CREATE TRIGGER IF NOT EXISTS native_workflow_tool_step_identity BEFORE INSERT ON run_steps
     WHEN EXISTS(SELECT 1 FROM native_workflow_tool_runs WHERE run_id=NEW.run_id)
@@ -163,6 +165,7 @@ export function migrateNativeWorkflowTools(db: Database): void {
     CREATE TRIGGER IF NOT EXISTS native_workflow_tool_step_submit BEFORE UPDATE OF state ON run_steps
     WHEN OLD.state='prepared' AND NEW.state='submitting'
       AND EXISTS(SELECT 1 FROM native_workflow_tool_runs WHERE run_id=NEW.run_id AND protected!=1)
+      AND NOT EXISTS(SELECT 1 FROM agent_bindings WHERE run_id=NEW.run_id AND installation_id IS NOT NULL)
     BEGIN SELECT RAISE(ABORT,'native workflow requires protection before submitted intent'); END;
     CREATE TRIGGER IF NOT EXISTS native_workflow_tool_request_authority BEFORE INSERT ON native_workflow_tool_requests
     WHEN EXISTS (SELECT 1 FROM native_workflow_tool_requests WHERE rowid=NEW.rowid OR (run_id=NEW.run_id AND request_id=NEW.request_id))

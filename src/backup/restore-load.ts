@@ -2,6 +2,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { Logger } from "../logging";
 import { nativeSearchClockIssueTable } from "../storage/native-workflow-tools-schema";
+import { seedLegacyNativeSessionOwnership } from "../storage/native-session-ownership";
 import { migrate } from "../storage/sqlite";
 import { rebuildResponseSearch, rebuildThoughtSearch } from "../storage/search-projections";
 import { assertRestoreFenceSchema } from "../storage/restore-fences-schema";
@@ -53,6 +54,12 @@ function binding(cell: RawCell): SQLQueryBindings {
 
 /** Compare a legacy payload to its frozen projection only after verifying defaults of the added data. */
 function validateLegacyDefaults(loaded: SqlSnapshot, sourceSchema: BackupAppSchema): void {
+  check(table(loaded,"agent_bindings").rows.every(row => row.values.installation_id.storage === "null") &&
+    table(loaded,"native_session_actions").rows.length === 0 &&
+    table(loaded,"search_discovery_session_origins").rows.length === 0 &&
+    table(loaded,"native_session_ownership").rows.every(row => row.values.installation_id.storage === "text" &&
+      row.values.installation_id.bytes.length === 0),"inconsistent-source");
+  if (sourceSchema === "thoughtloom-logical-13") return;
   check(["native_workflow_tool_runs","native_workflow_tool_requests","native_workflow_tool_receipts","search_discovery_native_origins"]
     .every(name => table(loaded,name).rows.length === 0),"inconsistent-source");
   if (sourceSchema === "thoughtloom-logical-12") return;
@@ -90,6 +97,7 @@ export function loadRestoreDatabase(file: RestoreDatabaseFile, decoded: readonly
   file.check(); const db = new Database(file.path,{create:false,strict:true,safeIntegers:true});
   try {
     file.check(); guard(); db.exec("PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;");
+    const sourceSchema = manifest.appSchema ?? "thoughtloom-logical-1";
     validateSourceSchema(db); const schema = schemaObjects(db), triggers = schema.filter(object => object.type === "trigger");
     const tables = new Set([...backupTableShapes.map(table => table.name),nativeSearchClockIssueTable,"search_revision","thought_search_fts","response_search_fts"]);
     check(triggers.every(trigger => tables.has(trigger.tbl_name)),"inconsistent-source");
@@ -106,6 +114,7 @@ export function loadRestoreDatabase(file: RestoreDatabaseFile, decoded: readonly
         guard(); statement.run(...(shape.preserveRowid ? [row.rowid] : []),...shape.columns.map(name => binding(row.values[name])));
       }
     }
+    if (sourceSchema !== currentBackupSchema) seedLegacyNativeSessionOwnership(db);
     db.exec("DELETE FROM main.sqlite_sequence");
     for (const sequence of manifest.sequences) db.run("INSERT INTO main.sqlite_sequence(name,seq) VALUES (?,?)",[sequence.name,sequence.value]);
     rebuildThoughtSearch(db); rebuildResponseSearch(db); db.exec("UPDATE search_revision SET revision=0 WHERE id=1");
@@ -114,7 +123,6 @@ export function loadRestoreDatabase(file: RestoreDatabaseFile, decoded: readonly
     check(restoreSchemaFingerprint(db) === JSON.stringify(schema),"inconsistent-source"); assertRestoreFenceSchema(db);
     check(db.query(`SELECT 1 FROM main.${nativeSearchClockIssueTable} LIMIT 1`).get() === null,"inconsistent-source");
     const loaded = readSqlSnapshot(db,guard); validateBytes(loaded);
-    const sourceSchema = manifest.appSchema ?? "thoughtloom-logical-1";
     if (sourceSchema !== currentBackupSchema) {
       validateLegacyDefaults(loaded,sourceSchema);
       const legacy = readSqlSnapshot(db,guard,shapesForSchema(sourceSchema));

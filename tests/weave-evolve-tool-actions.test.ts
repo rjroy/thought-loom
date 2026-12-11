@@ -49,17 +49,17 @@ function setup(db: Database) {
       const key = {promptId,sessionId:f.run(runId).sessionId,requestId:`request-${own}`,messageId:`message-${own}`,toolCallId:`tool-${own}`,tool,arguments:args};
       const operationId = nativeWorkflowOperationId(runId,key);
       const apply = () => immediate(db,() => {
-        const context: NativeWorkflowActionContext = {...base(),messageId:key.messageId,toolCallId:key.toolCallId,
-          requestId:key.requestId,operationId,ordinal:own,results};
+        const context: NativeWorkflowActionContext = {...base(),
+          authority:{mode:"guarded",messageId:key.messageId,toolCallId:key.toolCallId,requestId:key.requestId},operationId,ordinal:own,results};
         return actions.invoke(context,tool,args);
       });
       const accepted = (effect: NativeWorkflowEffect): NativeWorkflowAcceptedResult =>
-        ({tool,requestId:key.requestId,messageId:key.messageId,toolCallId:key.toolCallId,operationId,ordinal:own,evidence:effect.evidence ?? null});
+        ({tool,evidence:effect.evidence ?? null});
       return {apply,accepted,operationId};
     }
-    function settle(staged?: {call: NativeWorkflowAcceptedResult; payload: NativeWorkflowJsonObject}, succeeded = true) {
+    function settle(staged?: {call: NativeWorkflowAcceptedResult; payload: NativeWorkflowJsonObject; verify: () => boolean}, succeeded = true) {
       return immediate(db,() => actions.settle({...base(),outcome:succeeded ? "succeeded" : "failed",staged:staged !== undefined,
-        publication:staged && succeeded ? {...staged.call,payload:staged.payload,results:[]} : null}));
+        publication:staged && succeeded ? {...staged.call,payload:staged.payload,results:[],verify:staged.verify} : null}));
     }
     return {invoke,settle,promptId};
   }
@@ -103,7 +103,9 @@ function setup(db: Database) {
 function stage(invocation: Invocation) {
   const effect = invocation.apply();
   if (!effect.publication) throw new Error("Completion tool did not stage a result");
-  return {call:invocation.accepted(effect),payload:{...effect.publication}};
+  const original = protocolJson(effect.publication);
+  const payload = {...effect.publication};
+  return {call:invocation.accepted(effect),payload,verify:() => protocolJson(payload) === original};
 }
 
 test("native Weaver uses only full reads witnessed by this model request, not sibling callback exposures", () => fixture(f => {

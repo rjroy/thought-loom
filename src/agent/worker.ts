@@ -69,6 +69,8 @@ interface WorkerOwnershipDependencies extends RunSources {
   readonly connectionScreening?: ConnectionScreeningPort;
   /** No transport may claim a new workflow without its paired native tool integration. */
   readonly workflowTools?: "available" | "unavailable";
+  /** Verified operator pairing, used only for new supported bindings. */
+  readonly installationForNewBinding?: (run: RunRecord) => string | undefined;
 }
 export type WorkerDependencies = WorkerOwnershipDependencies & ({
   /** Bind the supplied bindings.assertActive to its receiver; it fences SQL claims/context and local pause around native calls. */
@@ -103,9 +105,9 @@ class WorkerBindings extends SqliteAgentBindings {
     this.localFence(claim.runId);
     this.workflow.acknowledgeProtection(claim);
   }
-  override bind(runId: string, binding: AgentBinding, claim?: Claim): void {
+  override bind(runId: string, binding: AgentBinding, claim?: Claim, installationId?: string): void {
     this.localFence(runId);
-    super.bind(runId,binding,claim);
+    super.bind(runId,binding,claim,installationId);
   }
   override cancellationJournal(runId: string, prompt: PersistedPrompt): OrdinaryCancellationJournal {
     this.localFence(runId);
@@ -153,6 +155,9 @@ export class RunWorker {
   private readonly cleanupListeners = new Set<() => void>();
   private readonly unavailable = new Set<string>();
   private readonly ensured = new Set<string>();
+  private readonly sessionSubmissions = new Set<string>();
+  /** Successful submit in this worker, not a saved run status or observed inbox item. */
+  private readonly sessionQueueAcks = new Set<string>();
   private native: WorkerNative | undefined;
   private paused = false;
   constructor(private readonly dependencies: WorkerDependencies) {
@@ -210,6 +215,29 @@ export class RunWorker {
     assertRunLocallyTracked(this.dependencies.db,runId);
   }
   assertExportCallbackLive(runId: string): void { this.localFence(runId); }
+  private sessionClaim(runId: string): Claim | null {
+    const claim = this.owners.get(runId);
+    if (!claim || !this.ensured.has(runId) || this.bindings.installation(runId) === null) return null;
+    this.active(claim);
+    const run = this.runs.get(runId), step = this.steps.steps(runId).at(-1);
+    if (!run || !step || step.state !== "submitting" ||
+        !(run.status === "running" || (run.status === "submitting" && this.sessionSubmissions.has(runId))) ||
+        this.steps.cancellation(runId) !== "none") return null;
+    return claim;
+  }
+  sessionToolNames(runId: string): readonly string[] | null {
+    if (!this.sessionClaim(runId)) return null;
+    if (this.runs.get(runId)?.kind === "export") return this.exportTools.sessionToolNames(runId);
+    return this.workflowToolBroker.sessionToolNames(runId);
+  }
+  async invokeSessionTool(runId: string, tool: string, args: unknown): Promise<string | null> {
+    const claim = this.sessionClaim(runId);
+    if (!claim || !this.sessionToolNames(runId)?.includes(tool)) return null;
+    if (this.runs.get(runId)?.kind === "export") return this.exportTools.invokeSession(claim,tool,args);
+    return this.workflowToolBroker.invokeSession(claim,tool,args,() => {
+      if (this.sessionClaim(runId) !== claim) throw new RunFenceError();
+    },sourceId => this.resolveNativeMedia(runId,sourceId));
+  }
   async resolveNativeMedia(runId: string, sourceId: string): Promise<string> {
     this.localFence(runId);
     const resolve = this.dependencies.mediaPath;
@@ -236,7 +264,7 @@ export class RunWorker {
     return this.native ??= factory(this.bindings);
   }
   private forget(runId: string): void {
-    this.owners.delete(runId); this.ensured.delete(runId);
+    this.owners.delete(runId); this.ensured.delete(runId); this.sessionQueueAcks.delete(runId);
     this.searchClock.forget(runId);
     for (const key of this.unavailable) if (key.startsWith(`${runId}:`)) this.unavailable.delete(key);
   }
@@ -274,6 +302,7 @@ export class RunWorker {
       }
       stage = "select-binding";
       let binding = this.bindings.get(runId);
+      const installation = binding ? this.bindings.installation(runId) ?? undefined : this.dependencies.installationForNewBinding?.(run);
       if (!binding) {
         const selected = this.dependencies.bindingFor?.(Object.freeze({...run})) ?? null;
         if (selected === null) return; // No claim, preparation, client construction, or HTTP without configuration.
@@ -296,7 +325,7 @@ export class RunWorker {
         stage = "prepare-initial";
         if (ideasOnly) {
           this.evolve.prepare(owner,context => initialIdeasPrompt(context,binding));
-          this.bindings.bind(runId,binding,owner);
+          this.bindings.bind(runId,binding,owner,installation);
           return;
         }
         const context = run.kind === "search" ? null : this.state.initialContext(owner);
@@ -312,15 +341,15 @@ export class RunWorker {
           (context,nominations) => initialNativeWorkflowPrompt(context,binding,paths,nominations));
         if (prepared.input === null) return; // A skipped pair became unconnected; continue screening next tick.
         stage = "bind-session";
-        this.bindings.bind(runId,binding,owner);
+        this.bindings.bind(runId,binding,owner,installation);
         return;
       }
       stage = "bind-session";
-      if (!this.bindings.get(runId)) { this.bindings.bind(runId,binding,owner); return; }
+      if (!this.bindings.get(runId)) { this.bindings.bind(runId,binding,owner,installation); return; }
       const prompt = {promptId:step.promptId,input:step.input};
       this.active(owner,prompt);
       if (step.envelope !== null || step.result !== null) throw new RunConflictError("Native workflow cannot consume assistant envelopes");
-      // Entered native Export remains observation-only on restart, even if its native session is now missing.
+      // Entered runs remain observation-only on restart, even if their native session is now missing.
       if (!this.ensured.has(runId) && step.state === "prepared") {
         stage = "ensure-session";
         if ((await this.call(owner,prompt,"ensure session",() => this.transport().ensureSession(owner,binding))).ok) this.ensured.add(runId);
@@ -331,15 +360,20 @@ export class RunWorker {
       if (!current) throw new RunConflictError();
       if (current.status === "queued" && step.state === "prepared") {
         stage = "submit";
+        if (installation !== undefined) this.sessionSubmissions.add(runId);
         const submitted = await this.call(owner,prompt,"submit",() => this.transport().submit(owner,binding,prompt,
            run.kind !== "search" ? undefined : fact => {
              try { assertRunNotRestoreFenced(this.dependencies.db,runId); this.cleanup.recordAdmission(fact); }
              catch { this.logger.warning("[search cleanup] admission metadata remains uncertain",{runId,promptId:prompt.promptId}); }
-          }));
-        if (submitted.ok && this.runs.get(runId)?.status === "queued") {
-          // An implementation that reports successful dispatch without durable intent violates WorkerNative's contract.
-          // Fail closed instead of inventing uncertainty or allowing another dispatch on the next tick.
-          throw new RunConflictError("Native submission succeeded without recording its intent");
+           })).finally(() => this.sessionSubmissions.delete(runId));
+        if (submitted.ok) {
+          const status = this.runs.get(runId)?.status;
+          if (status === "queued") {
+            // An implementation that reports successful dispatch without durable intent violates WorkerNative's contract.
+            // Fail closed instead of inventing uncertainty or allowing another dispatch on the next tick.
+            throw new RunConflictError("Native submission succeeded without recording its intent");
+          }
+          if (installation !== undefined && status === "running") this.sessionQueueAcks.add(runId);
         }
         return;
       }
@@ -347,8 +381,29 @@ export class RunWorker {
       stage = "observe";
       const prompts = this.prompts(runId);
       const observed = await this.call(owner,prompt,"observe",() => this.transport().observe(owner,binding,prompts));
-      if (!observed.ok) return;
+      if (!observed.ok) {
+        if (installation !== undefined) {
+          this.ensured.delete(runId);
+          this.sessionQueueAcks.delete(runId);
+        }
+        return;
+      }
       const observation = observed.value;
+      if (installation !== undefined) {
+        // After restart, a saved running row is not a live grant until verified native history corroborates it.
+        const retainQueueGrant = observation.state === "session-queued" && this.sessionQueueAcks.has(runId) && this.ensured.has(runId);
+        if (!retainQueueGrant) this.sessionQueueAcks.delete(runId);
+        if (observation.state === "running") this.ensured.add(runId);
+        else if (!retainQueueGrant) this.ensured.delete(runId);
+        if (observation.state === "session-settled") {
+          stage = "settle-native-session";
+          const state = run.kind === "export" ?
+            this.exportTools.settleSession(owner,prompt.promptId,observation.outcome,observation.publicationReady) :
+            this.workflowToolBroker.settleSession(owner,prompt.promptId,observation.outcome,observation.publicationReady);
+          if (state !== "uncertain") this.forget(runId);
+        }
+        return;
+      }
       if (binding.workflowAgent !== undefined) {
         if (observation.state === "workflow-settled") {
           stage = "settle-native-workflow";
@@ -502,7 +557,8 @@ export class RunWorker {
       const journal = this.bindings.cancellationJournal(run.id,{promptId:step.promptId,input:step.input});
       stage = "native";
       const native = this.transport(), prompt = {promptId:step.promptId,input:step.input};
-      const result = binding.workflowAgent !== undefined ? await native.cancelWorkflow?.(run.id,binding,prompt) ?? "pending"
+      const result = this.bindings.installation(run.id) !== null ? await native.cancel(run.id,binding,prompt)
+        : binding.workflowAgent !== undefined ? await native.cancelWorkflow?.(run.id,binding,prompt) ?? "pending"
         : binding.exportAgent !== undefined ? await native.cancelExport?.(run.id,binding,prompt) ?? "pending"
           : await native.cancel(run.id,binding,prompt);
       this.localFence(run.id);

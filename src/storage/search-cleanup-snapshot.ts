@@ -28,6 +28,7 @@ interface OwnerRow {
   readonly deletedAt: string | null;
   readonly openSlot: number;
   readonly setupOwnerId: string | null;
+  readonly installationId: string | null;
 }
 interface StepRow {
   readonly position: number;
@@ -49,7 +50,7 @@ export function readSearchCleanupSnapshot(db: Database, runId: string): SearchCl
   try {
     const row = db.query(`SELECT t.session_id AS sessionId,r.session_id AS nativeSessionId,r.generation,r.status,
       r.cancellation_state AS cancellation,s.deleted_at AS deletedAt,t.open_slot AS openSlot,
-       b.execution_owner_id AS setupOwnerId
+        b.execution_owner_id AS setupOwnerId,b.installation_id AS installationId
       FROM runs r JOIN search_turns t ON t.run_id=r.id JOIN search_sessions s ON s.id=t.session_id
       JOIN agent_bindings b ON b.run_id=r.id AND b.session_id=r.session_id
       WHERE r.id=? AND r.kind='search'`).get(runId) as OwnerRow | null;
@@ -69,7 +70,8 @@ export function readSearchCleanupSnapshot(db: Database, runId: string): SearchCl
     }
     const common = {runId,searchSessionId:row.sessionId,nativeSessionId:row.nativeSessionId,
       fencedGeneration:row.generation,setupOwnerId:row.setupOwnerId,steps};
-    const promptManifestJson = encodeSearchCleanupManifest(binding.workflowAgent === undefined ? {...common,version:1} :
+    const promptManifestJson = encodeSearchCleanupManifest(row.installationId !== null ? {...common,version:3,installationId:row.installationId} :
+      binding.workflowAgent === undefined ? {...common,version:1} :
       {...common,version:2,receiptIdentities:nativeWorkflowReceiptIdentities(db,runId)});
     const manifest = parseSearchCleanupManifest(promptManifestJson), focus = searchCleanupFocus(manifest);
     return Object.freeze({runId,sessionId:row.sessionId,bindingJson:protocolJson(binding),lastPromptId:focus.promptId,

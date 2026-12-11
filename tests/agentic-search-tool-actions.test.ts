@@ -64,17 +64,20 @@ const noReads = new Set<string>();
 const submission = searchToolReply({reply:"The captured note has cobalt.",disposition:"awaiting-user",sourceThoughtIds:["target"]});
 const addTool = "thoughtloom_add_discovery";
 type OwnedPrompt = Pick<NativeWorkflowActionContext,"claim" | "promptId">;
+type GuardedContext = NativeWorkflowActionContext & {
+  readonly authority: { readonly mode: "guarded"; readonly requestId: string; readonly messageId: string; readonly toolCallId: string };
+};
 
 function occurrence(db: Database, {claim,promptId}: OwnedPrompt, ordinal: number, tool: string, args: unknown,
-  results: NativeWorkflowActionContext["results"] = []): NativeWorkflowActionContext {
+  results: NativeWorkflowActionContext["results"] = []): GuardedContext {
   const run = readRun(db,claim.runId);
   if (!run) throw new Error("Expected saved Search run");
   const identity = {sessionId:run.sessionId,promptId,requestId:`request-${ordinal}`,messageId:`message-${ordinal}`,toolCallId:`call-${ordinal}`,tool,arguments:args};
-  return {run,claim,promptId,requestId:identity.requestId,messageId:identity.messageId,toolCallId:identity.toolCallId,
+  return {run,claim,promptId,authority:{mode:"guarded",requestId:identity.requestId,messageId:identity.messageId,toolCallId:identity.toolCallId},
     ordinal,operationId:nativeWorkflowOperationId(run.id,identity),results,initialThoughtIds:[],visible:() => null};
 }
-function accepted(db: Database, context: NativeWorkflowActionContext, tool: string, args: unknown, effect: NativeWorkflowEffect): void {
-  const {run,requestId,messageId,toolCallId,ordinal,operationId} = context;
+function accepted(db: Database, context: GuardedContext, tool: string, args: unknown, effect: NativeWorkflowEffect): void {
+  const {run,ordinal,operationId,authority:{requestId,messageId,toolCallId}} = context;
   db.run("INSERT INTO native_workflow_tool_requests(run_id,request_id,results_json,tools_enabled) VALUES (?,?,'[]',1)",[run.id,requestId]);
   const argsJson = protocolJson(args);
   db.run(`INSERT INTO native_workflow_tool_receipts(run_id,request_id,message_id,tool_call_id,ordinal,operation_id,tool,
@@ -84,8 +87,7 @@ function accepted(db: Database, context: NativeWorkflowActionContext, tool: stri
     effect.evidence ? protocolJson(effect.evidence) : null,effect.publication ? protocolJson(effect.publication) : null]);
 }
 function witnessed(context: NativeWorkflowActionContext, tool: string, effect: NativeWorkflowEffect): NativeWorkflowActionContext["results"][number] {
-  return {tool,requestId:context.requestId,messageId:context.messageId,toolCallId:context.toolCallId,ordinal:context.ordinal,
-    operationId:context.operationId,evidence:effect.evidence ?? null};
+  return {tool,evidence:effect.evidence ?? null};
 }
 
 test("Search tool args preserve the canonical contracts without exposing authority arguments", () => {
@@ -213,10 +215,16 @@ test("role adapter stages only accepted read-thought evidence and publishes only
     return effect;
   });
   if (!staged.publication) throw new Error("Typed reply was not staged");
-  const publication: NativeWorkflowPublication = {...witnessed(context,searchReplyTool,staged),payload:{...searchToolReply(staged.publication)},results:context.results};
+  const publicationFor = (payload: NativeWorkflowPublication["payload"]): NativeWorkflowPublication => ({
+    ...witnessed(context,searchReplyTool,staged),payload,results:context.results,
+    verify: () => db.query(`SELECT 1 FROM native_workflow_tool_receipts
+      WHERE run_id=? AND operation_id=? AND disposition='accepted' AND publication_json=?`)
+      .get(context.run.id,context.operationId,protocolJson(payload)) !== null,
+  });
+  const publication = publicationFor({...searchToolReply(staged.publication)});
   const settlement = {...context,outcome:"succeeded" as const,staged:true,publication};
   expect(db.query("SELECT id FROM search_messages WHERE role='assistant'").all()).toEqual([]);
-  expect(() => immediate(db,() => tools.settle({...settlement,publication:{...publication,payload:{...publication.payload,reply:"changed"}}}))).toThrow();
+  expect(() => immediate(db,() => tools.settle({...settlement,publication:publicationFor({...publication.payload,reply:"changed"})}))).toThrow();
   expect(immediate(db,() => tools.settle(settlement))).toBe("completed");
   expect(db.query("SELECT text FROM search_messages WHERE role='assistant'").all()).toEqual([{text:submission.reply}]);
 }));

@@ -24,8 +24,10 @@ export const searchInputHash = (input: string): string => createHash("sha256").u
 export function searchHistoryFacts(identity: SearchCleanupIdentity, messages: readonly NativeMessage[], inbox: readonly NativeInboxItem[],
   active: Readonly<Record<string,unknown>>): SearchHistoryFacts {
   assertBindingPermissions("search",identity.binding);
+  const paired = identity.manifest.version === 3;
   const receipts = identity.manifest.version === 2 ? identity.manifest.receiptIdentities : null;
-  if ((receipts !== null) !== (identity.binding.workflowAgent !== undefined)) throw new AgentBindingError("Search cleanup mode differs");
+  const managed = paired || receipts !== null;
+  if (managed !== (identity.binding.workflowAgent !== undefined)) throw new AgentBindingError("Search cleanup mode differs");
   const toolNames = new Set(workflowBindingToolNames(identity.binding.permissions));
   const occurrences: NativeWorkflowOccurrence[] = [];
   const authorized = identity.manifest.steps.filter(step => step.authorization === "authorized-uncertain");
@@ -43,14 +45,14 @@ export function searchHistoryFacts(identity: SearchCleanupIdentity, messages: re
     const terminal = turn.at(-1), final = turn.at(-2);
     const assistant = final?.type === "assistant" ? final : null;
     if (!terminal || terminal.type !== "idle") return;
-    if (receipts !== null ? turn.filter(message => message.type === "idle").length !== 1 :
+    if (managed ? turn.filter(message => message.type === "idle").length !== 1 :
       turn.length !== 1 && !(turn.length === 2 && assistant)) return;
     if (terminal.time.created < userCreated || (assistant && (assistant.time.created < userCreated || terminal.time.created < assistant.time.created))) return;
     if (!["succeeded","failed","interrupted"].includes(terminal.outcome)) return;
     if (terminal.outcome === "succeeded" && (!assistant || !Number.isFinite(assistant.time.completed))) return;
     if (assistant && assistant.time.completed !== undefined && !Number.isFinite(assistant.time.completed)) return;
     if (assistant?.time.completed !== undefined && (assistant.time.completed < assistant.time.created ||
-      (receipts !== null && assistant.time.completed > terminal.time.created))) return;
+      (managed && assistant.time.completed > terminal.time.created))) return;
     const outcome = terminal.outcome === "interrupted" ? "interrupted" : terminal.outcome === "failed" || terminal.error || assistant?.error || assistant?.finish === "error" ? "failed" : "completed";
     if (current.inputSha256 === null) return;
     terminalBoundaryCount++;
@@ -61,7 +63,7 @@ export function searchHistoryFacts(identity: SearchCleanupIdentity, messages: re
   };
   for (const message of messages) {
     if (typeof message.id !== "string" || !message.id.trim() || !Number.isFinite(message.time.created) || seen.has(message.id) ||
-      (receipts === null ? hasUntrackedNativeContext(message) : message.time.created < previous)) conflict();
+      (managed ? message.time.created < previous : hasUntrackedNativeContext(message))) conflict();
     seen.add(message.id); previous = message.time.created;
     if (message.type === "user") {
       if (hasUntrackedNativeContext(message)) conflict();
@@ -73,6 +75,7 @@ export function searchHistoryFacts(identity: SearchCleanupIdentity, messages: re
       admissions.push(Object.freeze({runId:identity.runId,nativeSessionId:identity.binding.sessionId,promptId:message.id,inputSha256:hash}));
     } else if (message.type !== "other") {
       if (!current) conflict();
+      if (paired && message.type === "assistant" && message.unsafe) conflict();
       if (receipts !== null && message.type === "assistant") {
         if (message.unsafe || (message.hasTools && !message.toolCalls?.length)) conflict();
         for (const call of message.toolCalls ?? []) {
@@ -82,7 +85,7 @@ export function searchHistoryFacts(identity: SearchCleanupIdentity, messages: re
         }
       }
       turn.push(message);
-    } else if (receipts !== null && (current || !isExportSetup(message,identity.binding))) {
+    } else if (managed && (current || !isExportSetup(message,identity.binding,paired))) {
       conflict();
     }
   }

@@ -1,12 +1,15 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import { join } from "node:path";
-import { AgentSessionMissingError } from "../src/agent/errors";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { AgentSessionMissingError, AgentUncertainError } from "../src/agent/errors";
 import { exportHistory } from "../src/agent/export-tool-history";
 import type { InboxItem, NativeMessage, NativeSession, PublicClient } from "../src/agent/opencode-adapter";
-import type { AgentConfig } from "../src/daemon/agent-config";
+import { captureBackup } from "../src/backup/capture";
+import { decodeManifest } from "../src/backup/decode";
+import { restoreBackup } from "../src/backup/restore-staging";
+import { parseAgentConfig, validateAgentConfig, type AgentConfig } from "../src/daemon/agent-config";
 import { startDaemon, type RunningDaemon } from "../src/daemon/runtime";
 import type { TextThought } from "../src/domain/thought";
 import { SqliteDailyReviews } from "../src/storage/daily-review";
@@ -17,6 +20,7 @@ import { migrate, SqliteStore } from "../src/storage/sqlite";
 const user = "test-user-01234567890123456789012345";
 const ai = "test-agent-0123456789012345678901234";
 const callbackToken = "test-owned-export-callback-0123456789";
+const standaloneToken = "test-owned-standalone-read-0123456789";
 const callback = "/internal/opencode/v1";
 const serviceUrl = "http://127.0.0.1:44991";
 const now = () => "2031-01-01T12:00:00.000Z";
@@ -65,11 +69,29 @@ class ExportClient implements PublicClient {
   reply?: Reply;
   finalFinish = "stop";
   failure?: { error: unknown };
+  legacyProtection = true;
+  assertHostDefaults = true;
+  queuePrompt = false;
+  dropQueuedAck = false;
+  queuedDelivery: InboxItem["delivery"] = "queue";
+  queuedActive = false;
+  queued?: InboxItem;
+  queuedInboxReads = 0;
 
   async serverInfo() { return { version: "99.0.0-fixture" }; }
   async sessionCreate(input: SessionCreate): Promise<NativeSession> {
     const { id, location, model, permissions, metadata, agent } = input;
-    const session = { id, location, model, permissions, metadata, ...(agent === undefined ? {} : { agent }) };
+    if (!this.legacyProtection && this.assertHostDefaults) {
+      try {
+        expect(input).not.toHaveProperty("model");
+        expect(input).not.toHaveProperty("variant");
+        expect(input).not.toHaveProperty("agent");
+      } catch (error) { this.failure = {error}; throw error; }
+    }
+    // OpenCode's blank SessionInfo does not report the model or agent it will resolve at prompt time.
+    const session: NativeSession = this.legacyProtection || !this.assertHostDefaults
+      ? {id,location,model,permissions,metadata,...(agent === undefined ? {} : {agent})}
+      : {id,location,permissions,metadata};
     this.sessions.set(id, session);
     this.messages.set(id, []);
     return session;
@@ -81,11 +103,13 @@ class ExportClient implements PublicClient {
   }
   async protectExportSession({ sessionID }: { sessionID: string }): Promise<void> {
     try {
-      if (!this.callback) throw new Error("Fixture plugin callback was not installed");
       await this.sessionGet({ sessionID });
-      const response = await this.callback("/dispatch", { sessionId: sessionID });
-      expect(response.status).toBe(200);
-      expect(await response.json()).toEqual({ state: "prepared" });
+      if (this.legacyProtection) {
+        if (!this.callback) throw new Error("Fixture plugin callback was not installed");
+        const response = await this.callback("/dispatch", { sessionId: sessionID });
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({ state: "prepared" });
+      }
       this.protected.add(sessionID);
     } catch (error) {
       this.failure = { error };
@@ -96,12 +120,23 @@ class ExportClient implements PublicClient {
     const { id, sessionID, text } = input;
     try {
       const messages = this.messages.get(sessionID);
-      if (!messages || !this.reply) throw new Error("Unscripted native prompt");
-      expect(this.protected.has(sessionID)).toBe(true);
+      if (!messages || (!this.reply && !this.queuePrompt)) throw new Error("Unscripted native prompt");
+      if (this.legacyProtection) expect(this.protected.has(sessionID)).toBe(true);
+      else if (this.assertHostDefaults) {
+        expect(input).not.toHaveProperty("model");
+        expect(input).not.toHaveProperty("variant");
+        expect(input).not.toHaveProperty("agent");
+      }
       expect(messages).toHaveLength(0);
       this.prompts.push(input);
+      if (this.queuePrompt) {
+        this.queued = {id,sessionID,type:"user",payload:{text},delivery:this.queuedDelivery,time:{created:10}};
+        if (this.dropQueuedAck) throw new AgentUncertainError("Fixture lost the prompt acknowledgement");
+        return this.queued;
+      }
       this.executing.add(sessionID);
       messages.push({ id, type: "user", time: { created: 10 }, text });
+      if (!this.reply) throw new Error("Unscripted native prompt");
       const output = await this.reply(input, messages);
       const created = nextTime(messages);
       messages.push({ id: `${id}-final`, type: "assistant", time: { created, completed: created + 1 },
@@ -109,15 +144,23 @@ class ExportClient implements PublicClient {
       { id: `${id}-idle`, type: "idle", time: { created: created + 2 }, outcome: "succeeded" });
       return { id, sessionID, type: "user", payload: { text }, delivery: "queue", time: { created: 10 } };
     } catch (error) {
-      this.failure = { error };
+      if (!(this.dropQueuedAck && error instanceof AgentUncertainError)) this.failure = { error };
       throw error;
     } finally {
       this.executing.delete(sessionID);
     }
   }
   async history({ sessionID }: { sessionID: string }) { return { data: this.messages.get(sessionID) ?? [], cursor: {} }; }
-  async active() { return Object.fromEntries([...this.executing].map(id => [id, {}])); }
-  async inbox() { return []; }
+  async active() {
+    const sessions = new Set(this.executing);
+    if (this.queuedActive && this.queued) sessions.add(this.queued.sessionID);
+    return Object.fromEntries([...sessions].map(id => [id, {}]));
+  }
+  async inbox() {
+    if (!this.queued) return [];
+    this.queuedInboxReads++;
+    return [this.queued];
+  }
   async cancelInbox() { throw new Error("Unexpected inbox cancellation"); }
   async interrupt(): Promise<never> { throw new Error("Unexpected interruption"); }
   async instructionList(): Promise<never> { throw new Error("Unexpected instruction list"); }
@@ -246,16 +289,20 @@ async function settled(daemon: RunningDaemon, runId: string, pulse: () => void, 
 
 async function withOwnedExport(run: (fixture: {
   owned: RunningDaemon; dbPath: string; client: ExportClient; pulse: () => void; post: Post;
-}) => Promise<void>, extraThoughts: readonly TextThought[] = [], configure: "native" | "ordinary" | "none" = "native") {
+}) => Promise<void>, extraThoughts: readonly TextThought[] = [], configure: "native" | "native-pair" | "standalone" | "ordinary" | "none" = "native") {
   const dir = await mkdtemp(join("/tmp/opencode", "export-tools-runtime-"));
   let daemon: RunningDaemon | undefined;
   try {
     const dbPath = join(dir, "export.sqlite");
     seed(dbPath,extraThoughts);
     const client = new ExportClient();
+    client.legacyProtection = configure !== "native-pair" && configure !== "standalone";
     const agent: AgentConfig = { service: { url: serviceUrl }, directory: dir, model: { providerID: "fixture", id: "model" },
-      effort: { quick: null, standard: null, thorough: null }, ...(configure === "native" ? {exportTools:{callbackToken,
-        directory:join(dir,"guarded"),model:{providerID:"export-fixture",id:"model"}}} : {}) };
+      effort: configure === "native-pair" ? {quick:"fixture-quick",standard:"fixture-standard",thorough:"fixture-thorough"}
+        : { quick: null, standard: null, thorough: null }, ...(configure === "native" ? {exportTools:{callbackToken,
+        directory:join(dir,"guarded"),model:{providerID:"export-fixture",id:"model"}}} : {}),
+      ...(configure === "native-pair" || configure === "standalone" ? {nativeTools:{callbackToken,installationId:serviceUrl,
+        ...(configure === "standalone" ? {standaloneToken,standaloneReads:true} : {})}} : {}) };
     let poll: (() => void) | undefined;
     const owned = await startDaemon({ dbPath, port: 0, credentials: { user, ai }, ...(configure !== "none" ? {agent} : {}) }, () => {}, {
       now, async resolveAgentService() { return { url: serviceUrl }; },
@@ -285,6 +332,264 @@ test.each(["none","ordinary"] as const)("Agentic Export rejects admission withou
     expect(client.sessions.size).toBe(0);
     expect(client.prompts).toEqual([]);
   },[],configure));
+
+test("explicit native pairing is admitted by agent configuration parsing and validation", () => {
+  const configured = {service:{url:serviceUrl},directory:"/tmp/opencode/owned-pair",
+    model:{providerID:"fixture",id:"model"},effort:{quick:null,standard:null,thorough:null},
+    nativeTools:{callbackToken,installationId:serviceUrl}};
+  const attempts = [
+    () => validateAgentConfig(configured),
+    () => parseAgentConfig({THOUGHTLOOM_AGENT_CONFIG:JSON.stringify(configured)}),
+  ];
+  for (const attempt of attempts) {
+    let result: unknown;
+    try { result = {config:attempt()}; }
+    catch (error) { result = {error:error instanceof Error ? error.message : String(error)}; }
+    expect(result).toEqual({config:configured});
+  }
+  for (const nativeTools of [{installationId:serviceUrl},{callbackToken}]) {
+    expect(() => validateAgentConfig({...configured,nativeTools})).toThrow();
+  }
+});
+
+test.each([
+  {role:"managed",token:callbackToken},
+  {role:"standalone",token:standaloneToken},
+])("native pairing rejects an effective service credential collision with the $role token", ({token}) => {
+  const configured = {service:{url:serviceUrl,token:`${token} `},directory:"/tmp/opencode/owned-pair",
+    model:{providerID:"fixture",id:"model"},effort:{quick:null,standard:null,thorough:null},
+    nativeTools:{callbackToken,installationId:serviceUrl,standaloneToken,standaloneReads:true}};
+  expect(() => validateAgentConfig({...configured,service:{url:serviceUrl,token:"distinct-service-token"}})).not.toThrow();
+  expect(() => validateAgentConfig(configured)).toThrow();
+});
+
+test("native pairing mounts session tool calls with a managed credential distinct from public roles", async () =>
+  withOwnedExport(async ({owned,post}) => {
+    const read = {sessionId:"ses_unowned",tool:readTool,arguments:{id:source.id}};
+    // A malformed managed call distinguishes a mounted endpoint from a generic forbidden response.
+    expect((await post("/session-tool-call",{sessionId:"ses_unowned"})).status).toBe(400);
+    // Installation is a trusted configuration value, not an argument selected by the caller.
+    expect((await post("/session-tool-call",{...read,installationId:serviceUrl})).status).toBe(400);
+    const unbound = await post("/session-tool-call",read);
+    expect(unbound.status).toBe(403);
+    expect(await unbound.text()).not.toContain(source.text);
+    for (const token of [user,ai]) {
+      const response = await post("/session-tool-call",read,token);
+      expect(response.status).toBe(401);
+      expect(await response.text()).not.toContain(source.text);
+    }
+    expect((await request(owned,"/thoughts",undefined,callbackToken)).status).toBe(401);
+  },[],"native-pair"));
+
+test("standalone paired reads allow only eligible content for ordinary unbound OpenCode sessions", async () => {
+  const rejected: TextThought = {id:"standalone-rejected",title:"Rejected fixture",text:"Private rejected fixture text",
+    titleAuthor:"user",author:"user",kind:"captured-original",createdAt:"2030-01-01T00:00:00.000Z",
+    origin:"fixture",parentId:null,sourceIds:[]};
+  await withOwnedExport(async ({owned,post}) => {
+    const sessionId = "ses_0123456789abAbCdEf01234567";
+    const read = {sessionId,tool:readTool,arguments:{id:source.id}};
+    const eligible = await post("/session-tool-call",read,standaloneToken);
+    expect(eligible.status).toBe(200);
+    expect(await eligible.text()).toContain(source.text);
+
+    expect((await request(owned,`/thoughts/${rejected.id}/reject`,{})).status).toBe(204);
+    const denied = await post("/session-tool-call",{...read,arguments:{id:rejected.id}},standaloneToken);
+    expect(denied.status).toBe(403);
+    expect(await denied.text()).not.toContain(rejected.text);
+    for (const managedId of ["01234567-89ab-4cde-8f01-23456789abcd","ses_01234567-89ab-4cde-8f01-23456789abcd"]) {
+      expect((await post("/session-tool-call",{...read,sessionId:managedId},standaloneToken)).status).toBe(403);
+    }
+    for (const call of [
+      {sessionId,tool:"thoughtloom_development",arguments:{parentId:source.id,text:"Not authorized",sourceIds:[]}},
+      {sessionId,tool:submitTool,arguments:{markdown:report,sourceThoughtIds:[source.id]}},
+    ]) expect((await post("/session-tool-call",call,standaloneToken)).status).toBe(403);
+    expect((await post("/session-tool-call",read,callbackToken)).status).toBe(403);
+    for (const token of [user,ai]) expect((await post("/session-tool-call",read,token)).status).toBe(401);
+    expect((await request(owned,"/thoughts",undefined,standaloneToken)).status).toBe(401);
+  },[rejected],"standalone");
+});
+
+test.each([
+  {delivery:"queue",active:false},
+  {delivery:"steer",active:true},
+] as const)("acknowledged paired Export keeps its grant while the exact prompt waits in the native inbox ($delivery, active=$active)", async ({delivery,active}) =>
+  withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {
+    // This test isolates queue liveness from the separate host-default session-create contract.
+    client.assertHostDefaults = false;
+    client.queuePrompt = true;
+    client.queuedDelivery = delivery;
+    client.queuedActive = active;
+    const runId = await admit(owned,"Read the owned terrace after queue delivery");
+    const deadline = performance.now() + 3000;
+    while (!client.queued && performance.now() < deadline) {
+      pulse();
+      if (client.failure) throw client.failure.error;
+      await Bun.sleep(10);
+    }
+    const queued = client.queued, prompt = client.prompts[0];
+    if (!queued || !prompt) throw new Error("Fixture prompt was not acknowledged and queued");
+    expect(queued).toMatchObject({id:prompt.id,sessionID:prompt.sessionID,type:"user",delivery,payload:{text:prompt.text}});
+    expect(Object.hasOwn(await client.active(),prompt.sessionID)).toBe(active);
+    let status = "";
+    while (performance.now() < deadline) {
+      const response = await request(owned,`/runs/${runId}`);
+      ({status} = await response.json() as {status:string});
+      if (status === "running") break;
+      if (client.failure) throw client.failure.error;
+      await Bun.sleep(10);
+    }
+    expect(status).toBe("running"); // Successful delivery ACK was persisted before observing the queue.
+    await Bun.sleep(0); // Release the submission flight before requesting observation.
+    const observations = client.queuedInboxReads;
+    while (client.queuedInboxReads === observations && performance.now() < deadline) {
+      pulse();
+      if (client.failure) throw client.failure.error;
+      await Bun.sleep(10);
+    }
+    expect(client.queuedInboxReads).toBeGreaterThan(observations);
+    // Let the observation finish before starting the host turn; do not pulse again before the tool call.
+    await Bun.sleep(0);
+    client.queued = undefined;
+    const messages = client.messages.get(prompt.sessionID);
+    if (!messages) throw new Error("Fixture session history is missing");
+    messages.push({id:prompt.id,type:"user",time:{created:10},text:prompt.text});
+    client.executing.add(prompt.sessionID);
+    const response = await post("/session-tool-call",{sessionId:prompt.sessionID,tool:readTool,arguments:{id:source.id}});
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain(source.text);
+    const db = new Database(dbPath,{readonly:true});
+    try {
+      expect(db.query("SELECT tool,thought_id AS thoughtId FROM native_session_actions WHERE run_id=?").all(runId))
+        .toEqual([{tool:readTool,thoughtId:source.id}]);
+    } finally { db.close(); client.executing.delete(prompt.sessionID); }
+  },[],"native-pair"));
+
+test("paired Export does not grant a queued prompt after its delivery ACK is lost", async () =>
+  withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {
+    client.assertHostDefaults = false;
+    client.queuePrompt = true;
+    client.dropQueuedAck = true;
+    client.queuedDelivery = "steer";
+    client.queuedActive = true;
+    const runId = await admit(owned,"Read the owned terrace after an uncertain delivery");
+    const deadline = performance.now() + 3000;
+    let status = "";
+    while (performance.now() < deadline) {
+      pulse();
+      if (client.failure) throw client.failure.error;
+      const response = await request(owned,`/runs/${runId}`);
+      ({status} = await response.json() as {status:string});
+      if (client.queued && status === "uncertain") break;
+      await Bun.sleep(10);
+    }
+    const queued = client.queued, prompt = client.prompts[0];
+    if (!queued || !prompt) throw new Error("Fixture did not queue the prompt before losing the ACK");
+    expect(status).toBe("uncertain");
+    expect(queued).toMatchObject({id:prompt.id,sessionID:prompt.sessionID,type:"user",delivery:"steer",payload:{text:prompt.text}});
+    expect(Object.hasOwn(await client.active(),prompt.sessionID)).toBe(true);
+    const observations = client.queuedInboxReads;
+    while (client.queuedInboxReads === observations && performance.now() < deadline) {
+      pulse();
+      if (client.failure) throw client.failure.error;
+      await Bun.sleep(10);
+    }
+    expect(client.queuedInboxReads).toBeGreaterThan(observations);
+    await Bun.sleep(0);
+    // The host starts the turn, but the daemon has not yet observed evidence of running.
+    client.queued = undefined;
+    const messages = client.messages.get(prompt.sessionID);
+    if (!messages) throw new Error("Fixture session history is missing");
+    messages.push({id:prompt.id,type:"user",time:{created:10},text:prompt.text});
+    client.executing.add(prompt.sessionID);
+    const response = await post("/session-tool-call",{sessionId:prompt.sessionID,tool:readTool,arguments:{id:source.id}});
+    expect(response.status).toBe(403);
+    expect(await response.text()).not.toContain(source.text);
+    const db = new Database(dbPath,{readonly:true});
+    try { expect(db.query("SELECT * FROM native_session_actions WHERE run_id=?").all(runId)).toEqual([]); }
+    finally { db.close(); client.executing.delete(prompt.sessionID); }
+  },[],"native-pair"));
+
+test("paired Export stages a same-session submission after a read and publishes only on settlement", async () =>
+  withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {
+    client.reply = async () => JSON.stringify({version:1,kind:"report",markdown:forged,sourceThoughtIds:[]});
+    const forgedId = await admit(owned,"Attempt a report using assistant prose alone");
+    expect(await settled(owned,forgedId,pulse,client)).toBe("failed");
+    expect((await request(owned,`/exports/agentic/${forgedId}`)).status).toBe(409);
+    const closedSession = client.prompts[0]?.sessionID;
+    if (!closedSession) throw new Error("Fixture did not create the first native session");
+
+    const admission = admit(owned,"Report on the owned terrace");
+    client.reply = async ({sessionID}) => {
+      const runId = await admission;
+      const db = new Database(dbPath,{readonly:true});
+      try {
+        expect(db.query("SELECT session_id AS sessionId FROM agent_bindings WHERE run_id=?").get(runId))
+          .toEqual({sessionId:sessionID});
+      } finally { db.close(); }
+      const submit = {sessionId:sessionID,tool:submitTool,arguments:{markdown:report,sourceThoughtIds:[source.id]}};
+      for (const sessionId of ["ses_unowned",closedSession]) {
+        const denied = await post("/session-tool-call",{...submit,sessionId});
+        expect(denied.status).toBe(403);
+      }
+      expect((await request(owned,`/exports/agentic/${runId}`)).status).toBe(409);
+      const read = await post("/session-tool-call",{sessionId:sessionID,tool:readTool,arguments:{id:source.id}});
+      expect(read.status).toBe(200);
+      expect(await read.text()).toContain(source.text);
+      const repeatedRead = await post("/session-tool-call",{sessionId:sessionID,tool:readTool,arguments:{id:source.id}});
+      expect(repeatedRead.status).toBe(200);
+      const staged = await post("/session-tool-call",submit);
+      expect(staged.status).toBe(200);
+      expect((await post("/session-tool-call",submit)).status).toBe(403);
+      expect((await request(owned,`/exports/agentic/${runId}`)).status).toBe(409);
+      const stagedDb = new Database(dbPath,{readonly:true});
+      try {
+        const actions = stagedDb.query<{tool:string;thoughtId:string|null;publication:string|null},[string]>(
+          `SELECT tool,thought_id AS thoughtId,publication_json AS publication FROM native_session_actions WHERE run_id=? ORDER BY ordinal`).all(runId);
+        expect(actions).toHaveLength(2);
+        expect(actions[0]).toEqual({tool:readTool,thoughtId:source.id,publication:null});
+        expect(actions[1]?.tool).toBe(submitTool);
+        expect(JSON.parse(actions[1]?.publication ?? "null")).toEqual({markdown:report,sourceThoughtIds:[source.id]});
+        expect(stagedDb.query("SELECT run_id FROM export_reports WHERE run_id=?").all(runId)).toEqual([]);
+      } finally { stagedDb.close(); }
+      return "Submission complete.";
+    };
+    const runId = await admission;
+    expect(await settled(owned,runId,pulse,client)).toBe("completed");
+    const published = await request(owned,`/exports/agentic/${runId}`);
+    expect(published.status).toBe(200);
+    const markdown = await published.text();
+    expect(markdown.startsWith(`${report}\n\n## Sources\n`)).toBe(true);
+    expect(markdown).toContain(source.id);
+    expect(markdown).not.toContain(forged);
+    for (const tool of [readTool,submitTool]) {
+      const args = tool === readTool ? {id:source.id} : {markdown:report,sourceThoughtIds:[source.id]};
+      expect((await post("/session-tool-call",{sessionId:client.prompts.at(-1)?.sessionID,tool,arguments:args})).status).toBe(403);
+    }
+    const original = new Database(dbPath,{readonly:true});
+    let actions: unknown[], savedReport: unknown;
+    try {
+      actions = original.query("SELECT * FROM native_session_actions WHERE run_id=? ORDER BY ordinal").all(runId);
+      savedReport = original.query("SELECT * FROM export_reports WHERE run_id=?").get(runId);
+      expect(actions).toHaveLength(2);
+      expect(savedReport).not.toBeNull();
+      expect(original.query("SELECT * FROM export_tool_receipts WHERE run_id=?").all(runId)).toEqual([]);
+      expect(original.query("SELECT * FROM export_tool_requests WHERE run_id=?").all(runId)).toEqual([]);
+    } finally { original.close(); }
+    const root = dirname(dbPath), outputDirectory = join(root,"backup");
+    await mkdir(outputDirectory,{mode:0o700});
+    const backup = await captureBackup({databasePath:dbPath,mediaDirectory:`${dbPath}.media`,outputDirectory});
+    const manifest = decodeManifest(await readFile(join(backup.snapshotDirectory,"manifest.json")));
+    expect(manifest.appSchema).toBe("thoughtloom-logical-14");
+    const restored = await restoreBackup({snapshotDirectory:backup.snapshotDirectory,targetDirectory:join(root,"restored"),restoredAt:now()});
+    const recovered = new Database(restored.databasePath,{readonly:true});
+    try {
+      expect(recovered.query("SELECT * FROM native_session_actions WHERE run_id=? ORDER BY ordinal").all(runId)).toEqual(actions);
+      expect(recovered.query("SELECT * FROM export_reports WHERE run_id=?").get(runId)).toEqual(savedReport);
+      expect(recovered.query("SELECT * FROM export_tool_receipts WHERE run_id=?").all(runId)).toEqual([]);
+      expect(recovered.query("SELECT * FROM export_tool_requests WHERE run_id=?").all(runId)).toEqual([]);
+      expect(recovered.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally { recovered.close(); }
+  },[],"native-pair"),15000);
 
 test("tool-mode Export only publishes a native submission citing a read from a prior model request", async () =>
   withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {

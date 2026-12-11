@@ -51,7 +51,7 @@ export function validateEvolveBytes(snapshot: SqlSnapshot, schema: BackupAppSche
   if (!sessionTable && !turnTable) return;
   check(sessionTable && turnTable,"inconsistent-source");
   const modern = turnTable.shape.columns.includes("run_id");
-  check(schema === undefined || modern === ["thoughtloom-logical-11","thoughtloom-logical-12","thoughtloom-logical-13"].includes(schema),"inconsistent-source");
+  check(schema === undefined || modern === ["thoughtloom-logical-11","thoughtloom-logical-12","thoughtloom-logical-13","thoughtloom-logical-14"].includes(schema),"inconsistent-source");
   const optional = (row:RawRow,column:string) => row.values[column]?.storage === "text" ? text(row,column) : null;
   const sessions = new Map(sessionTable.rows.map(row => [text(row,"id"),row]));
   const turns = new Map(turnTable.rows.map(row => [text(row,"id"),row]));
@@ -64,6 +64,12 @@ export function validateEvolveBytes(snapshot: SqlSnapshot, schema: BackupAppSche
   for (const row of snapshot.tables.find(t => t.shape.name === "native_workflow_tool_receipts")?.rows ?? []) {
     const runId = text(row,"run_id");
     if (!native.has(runId) || text(row,"disposition") !== "accepted") continue;
+    if (text(row,"tool") === "thoughtloom_submit_ideas_reply") nativeStages.set(runId,row);
+    if (text(row,"tool") === "thoughtloom_save_idea") nativeSaves.set(key(runId,String(integer(row,"ordinal"))),row);
+  }
+  for (const row of snapshot.tables.find(t => t.shape.name === "native_session_actions")?.rows ?? []) {
+    const runId = text(row,"run_id");
+    if (!native.has(runId)) continue;
     if (text(row,"tool") === "thoughtloom_submit_ideas_reply") nativeStages.set(runId,row);
     if (text(row,"tool") === "thoughtloom_save_idea") nativeSaves.set(key(runId,String(integer(row,"ordinal"))),row);
   }
@@ -169,7 +175,7 @@ export function validateEvolveBytes(snapshot: SqlSnapshot, schema: BackupAppSche
           check(partial && step === first,"inconsistent-source");
           const requested = ideasSaveRequest(JSON.parse(text(partial,"arguments_json")));
           check(signature === key(requested.speaker,requested.source,requested.parentId,requested.text,requested.sourceTurnId) &&
-            text(partial,"content") === encoded,"inconsistent-source");
+             text(partial,partial.values.result_json === undefined ? "content" : "result_json") === encoded,"inconsistent-source");
         } else {
           const envelope = nativeTurn ? completedReply : parseEnvelope(text(step,"envelope_json"));
           check(envelope,"inconsistent-source");

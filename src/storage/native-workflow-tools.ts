@@ -4,17 +4,19 @@ import { malformedNativeWorkflowCallDigest, nativeWorkflowArgumentsMaxBytes, nat
   NativeWorkflowRefusal, safeSharedOriginalPath, type NativeWorkflowAcceptedResult, type NativeWorkflowActions, type NativeWorkflowDispatch, type NativeWorkflowEffect,
   type NativeWorkflowMediaOriginal, type NativeWorkflowModelContext, type NativeWorkflowOccurrence, type NativeWorkflowOccurrenceKey,
   type NativeWorkflowPublication, type NativeWorkflowReceiptIdentity, type NativeWorkflowRequestKey, type NativeWorkflowResultWitness,
-  type NativeWorkflowSettlement, type NativeWorkflowTerminalEvidence, type NativeWorkflowToolCall } from "../domain/native-workflow-tools";
+  type NativeWorkflowSettlement, type NativeWorkflowSettlementContext, type NativeWorkflowTerminalEvidence, type NativeWorkflowToolCall } from "../domain/native-workflow-tools";
 import { RunConflictError, RunFenceError, RunForbiddenError, type Claim, type RunRecord, type RunSources } from "../domain/run";
 import { protocolJson, ProtocolValidationError, type RunStep } from "../domain/run-protocol";
 import type { SearchClockContext } from "../domain/search-time";
 import { record, ValidationError } from "../domain/validation";
 import { isRunLocallyStopped } from "./local-work-stop-fence";
+import { hasRetainedNativeSession } from "./native-session-ownership";
 import { nativeSearchClockIssueTable, readNativeWorkflowPolicy, type SavedNativeWorkflowPolicy } from "./native-workflow-tools-schema";
 import { isRunRestoreFenced } from "./restore-fences";
 import { SqliteRunAggregate } from "./run-aggregate";
 import { retainedNativeSearchClock, type SqliteSearchPromptClock } from "./search-prompt-clock";
 import { immediate } from "./transaction";
+import { sessionActionId, SqliteNativeSessionActions } from "./native-session-actions";
 
 interface ToolRun {
   readonly run: RunRecord;
@@ -39,6 +41,9 @@ const executionStatuses = ["submitting","running","uncertain"];
 const enteredStates = ["submitting","uncertain"];
 const correction = (code: string): string => protocolJson({ok:false,code});
 class UncertainSettlement extends Error {}
+const sessionReadNames = new Set(["thoughtloom_search","thoughtloom_read_thought","thoughtloom_read_connection","thoughtloom_read_response",
+  "thoughtloom_find_thoughts","thoughtloom_related_thoughts","thoughtloom_read_search_conversation","thoughtloom_list_discoveries","thoughtloom_normalize_time_range"]);
+class SessionMediaPreflight extends Error { constructor(readonly original: NativeWorkflowMediaOriginal) { super("Resolve paired original"); } }
 interface MediaIntent extends NativeWorkflowMediaOriginal {
   readonly runId: string;
   readonly generation: number;
@@ -51,25 +56,112 @@ class NativeMediaPreflight extends Error { constructor(readonly intent: MediaInt
 type MediaLookup = "preflight" | {readonly intent: MediaIntent; readonly path: string | null};
 
 function acceptedResult(row: Receipt): NativeWorkflowAcceptedResult {
-  const {messageId,toolCallId,tool,requestId,operationId,ordinal,evidence} = row;
-  return {messageId,toolCallId,tool,requestId,operationId,ordinal,evidence:evidence === null ? null : record(JSON.parse(evidence))};
+  const {tool,evidence} = row;
+  return {tool,evidence:evidence === null ? null : record(JSON.parse(evidence))};
 }
 
 /** One native prompt. Leases, scoped effects, exact replay and terminal publication share the owning run transaction. */
 export class SqliteNativeWorkflowTools extends SqliteRunAggregate {
+  private readonly sessionActions: SqliteNativeSessionActions;
   constructor(db: Database, private readonly actions: NativeWorkflowActions, logger?: RunSources["logger"],
-    private readonly searchClock?: SqliteSearchPromptClock) { super(db,logger); }
+    private readonly searchClock?: SqliteSearchPromptClock) {
+    super(db,logger);
+    this.sessionActions = new SqliteNativeSessionActions(db);
+  }
+
+  private sessionOwner(run: RunRecord): ToolRun | null {
+    const binding = this.db.query(`SELECT 1 FROM agent_bindings b JOIN native_workflow_tool_runs t
+      ON b.run_id=t.run_id AND b.permissions_json=t.permissions_json
+      JOIN native_session_ownership o ON o.installation_id=b.installation_id AND o.session_id=b.session_id
+      JOIN runs r ON r.id=b.run_id AND r.session_id=b.session_id
+      WHERE b.run_id=? AND b.protocol_version=1 AND t.protected=0 AND r.cancellation_state='none'`).get(run.id);
+    const policy = binding === null ? null : readNativeWorkflowPolicy(this.db,run.id);
+    if (!policy || protocolJson(nativeWorkflowNames(this.actions.tools(run))) !== protocolJson(policy.tools)) return null;
+    const owner = {run,policy,step:this.currentStep(run.id)};
+    return this.coherent(owner) && enteredStates.includes(owner.step.state) && executionStatuses.includes(run.status) ? owner : null;
+  }
+  sessionToolNames(runId: string): readonly string[] | null {
+    const run = this.loadRun(runId), owner = run && this.sessionOwner(run);
+    return owner ? this.sessionActions.staged(runId) ? [] : owner.policy.tools : null;
+  }
+  private sessionResults(runId: string): readonly NativeWorkflowAcceptedResult[] {
+    return this.sessionActions.accepted(runId).flatMap(({tool,thoughtId}) =>
+      thoughtId === null ? [] : [{tool,evidence:{thoughtId}}]);
+  }
+  async invokeSession(claim: Claim, tool: string, args: unknown, guard: () => void,
+    resolveMedia: (sourceId:string) => Promise<string>): Promise<string | null> {
+    const invoke = (media?: {readonly original:NativeWorkflowMediaOriginal;readonly path:string}): string | NativeWorkflowMediaOriginal | null => {
+      guard();
+      return this.guardedExecution("invoke paired workflow tool",claim,(run,visible) => {
+        const owner = this.sessionOwner(run), initialThoughtIds = owner?.policy.initialThoughtIds;
+        if (!owner || !initialThoughtIds || run.status === "uncertain" || !owner.policy.tools.includes(tool) || this.sessionActions.staged(run.id)) return null;
+        try {
+          if (Buffer.byteLength(protocolJson(args)) > nativeWorkflowArgumentsMaxBytes) return correction("invalid_arguments");
+          const operationId = sessionActionId(run.id,tool,args);
+          const read = sessionReadNames.has(tool);
+          if (!read && this.sessionActions.has(operationId)) return correction("action_already_committed");
+          return immediate(this.db,() => {
+            const ordinal = this.sessionActions.next(run.id);
+            const effect = this.actions.invoke({run,claim,promptId:owner.step.promptId,initialThoughtIds,
+              authority:{mode:"session"},operationId,ordinal,visible,results:this.sessionResults(run.id)},tool,args);
+            let content = effect.content;
+            if (effect.mediaOriginal) {
+              const original = effect.mediaOriginal;
+              if (!this.mediaEligible(owner,tool,original)) throw new NativeWorkflowRefusal("original_unavailable");
+              if (media === undefined) throw new SessionMediaPreflight(original);
+              if (protocolJson(original) !== protocolJson(media.original)) throw new NativeWorkflowRefusal("original_unavailable");
+              content = protocolJson({...record(JSON.parse(content)),originals:[{thoughtId:original.thoughtId,path:media.path}]});
+            } else if (media !== undefined) throw new NativeWorkflowRefusal("original_unavailable");
+            validateEffect({...effect,content});
+            const thoughtId = typeof effect.evidence?.thoughtId === "string" ? effect.evidence.thoughtId : undefined;
+            if ((!read || thoughtId !== undefined) && !this.sessionActions.has(operationId)) {
+              this.sessionActions.append(run.id,operationId,ordinal,tool,args,thoughtId,effect.publication,read ? undefined : content);
+            }
+            return content;
+          });
+        } catch (error) {
+          if (error instanceof SessionMediaPreflight) {
+            this.track(run.id,{kind:"thought",id:error.original.thoughtId});
+            return error.original;
+          }
+          if (error instanceof NativeWorkflowRefusal) return correction(error.code);
+          if (error instanceof ValidationError || error instanceof ProtocolValidationError) return correction("invalid_arguments");
+          throw error;
+        }
+      });
+    };
+    const first = invoke();
+    if (first === null || typeof first === "string") return first;
+    let path: string;
+    try { path = await resolveMedia(first.sourceId); }
+    catch { return null; }
+    if (!safeSharedOriginalPath(path)) return null;
+    const second = invoke({original:first,path});
+    return typeof second === "string" ? second : null;
+  }
+
+  settleSession(claim: Claim, promptId: string, outcome: NativeWorkflowTerminalEvidence["outcome"], publicationReady: boolean): NativeWorkflowSettlement {
+    return this.guardedExecution("settle paired native workflow",claim,(run,visible) => {
+      const owner = this.sessionOwner(run), initialThoughtIds = owner?.policy.initialThoughtIds;
+      if (!owner || !initialThoughtIds || owner.step.promptId !== promptId) throw new RunFenceError();
+      const staged = this.sessionActions.staged(run.id);
+      const publication = staged && staged.publication !== null && outcome === "succeeded" && publicationReady
+        ? { tool:staged.tool,evidence:null,payload:record(JSON.parse(staged.publication)),results:this.sessionResults(run.id),
+            verify:() => this.sessionActions.staged(run.id)?.operationId === staged.operationId } : null;
+      return this.settleAction({run,claim,promptId,outcome,staged:staged !== null,publication,initialThoughtIds,visible},publicationReady);
+    });
+  }
 
   hasSession(sessionId: string): boolean {
     return this.db.query(`SELECT 1 FROM agent_bindings b JOIN native_workflow_tool_runs t ON t.run_id=b.run_id
-      WHERE b.session_id=?`).get(sessionId) !== null;
+      WHERE b.session_id=?`).get(sessionId) !== null || hasRetainedNativeSession(this.db,sessionId);
   }
 
   private bound(sessionId: string, serviceUrl: string): ToolRun | null {
     const row = this.db.query<{id: string},[string,string]>(
       `SELECT r.id FROM native_workflow_tool_runs t
        JOIN runs r ON r.id=t.run_id JOIN agent_bindings b ON b.run_id=r.id
-       WHERE r.session_id=b.session_id AND b.session_id=? AND b.service_url=?
+        WHERE r.session_id=b.session_id AND b.session_id=? AND b.service_url=? AND b.installation_id IS NULL
          AND b.permissions_json=t.permissions_json AND b.protocol_version=1 AND t.version=1`).get(sessionId,serviceUrl);
     if (!row) return null;
     try {
@@ -260,7 +352,8 @@ export class SqliteNativeWorkflowTools extends SqliteRunAggregate {
           // Refusals and oversize must discard all provisional reads, exposures and effects, keeping only the refusal.
           effect = immediate(this.db,() => {
             const effect = this.actions.invoke({run,claim:{runId:run.id,generation:run.generation},promptId:step.promptId,initialThoughtIds,
-              messageId:call.messageId,toolCallId:call.toolCallId,requestId:call.requestId,...identity,results,visible:this.visibility()},call.tool,call.arguments);
+               authority:{mode:"guarded",messageId:call.messageId,toolCallId:call.toolCallId,requestId:call.requestId},
+               ...identity,results,visible:this.visibility()},call.tool,call.arguments);
             const result = this.resolveEffect(owner,call,identity.operationId,args.digest,effect,media);
             validateEffect(result);
             return result;
@@ -342,29 +435,34 @@ export class SqliteNativeWorkflowTools extends SqliteRunAggregate {
         const native = occurrences.find(item => nativeWorkflowOccurrenceKey(item) === nativeWorkflowOccurrenceKey(staged));
         const lease = this.lease(run.id,staged.requestId), results = lease && this.leaseResults(owner,staged.requestId,lease);
         if (!native || results === null) return "uncertain";
-        if (native.state === "completed") publication = {...acceptedResult(staged),payload:record(JSON.parse(staged.publication)),results};
+         if (native.state === "completed") publication = {...acceptedResult(staged),payload:record(JSON.parse(staged.publication)),results,
+           verify:() => this.staged(run.id)?.operationId === staged.operationId};
       }
-      try {
-        return immediate(this.db,() => {
-          const result = this.actions.settle({run,claim,promptId,outcome,staged:staged !== null,publication,initialThoughtIds,visible});
-          if (result === "uncertain") throw new UncertainSettlement();
-          const status = this.db.query<{status: string; generation: number; cancellation: string; settled: number},[string,string]>(
-            `SELECT r.status,r.generation,r.cancellation_state AS cancellation,
-               s.state='completed' AND s.native_state='completed' AND s.result_json IS NULL AND s.envelope_json IS NULL AS settled
-             FROM runs r JOIN run_steps s ON s.run_id=r.id WHERE r.id=? AND s.prompt_id=?`).get(run.id,promptId);
-          if (status?.status !== result || status.generation !== claim.generation+1 ||
-              status.settled !== 1 ||
-              (result === "completed" && (outcome !== "succeeded" || !publicationReady || (staged !== null && publication === null))) ||
-              (result === "failed" && status.cancellation !== "settled")) {
-            throw new RunConflictError("Native workflow did not commit its matching terminal disposition");
-          }
-          return result;
-        });
-      } catch (error) {
-        if (error instanceof UncertainSettlement) return "uncertain";
-        throw error;
-      }
+      return this.settleAction({run,claim,promptId,outcome,staged:staged !== null,publication,initialThoughtIds,visible},publicationReady);
     });
+  }
+  private settleAction(context: NativeWorkflowSettlementContext, publicationReady: boolean): NativeWorkflowSettlement {
+    const {run,claim,promptId,outcome,staged,publication} = context;
+    try {
+      return immediate(this.db,() => {
+        if (publication !== null && !publication.verify()) throw new UncertainSettlement();
+        const result = this.actions.settle(context);
+        if (result === "uncertain") throw new UncertainSettlement();
+        const status = this.db.query<{status: string; generation: number; cancellation: string; settled: number},[string,string]>(
+          `SELECT r.status,r.generation,r.cancellation_state AS cancellation,
+             s.state='completed' AND s.native_state='completed' AND s.result_json IS NULL AND s.envelope_json IS NULL AS settled
+           FROM runs r JOIN run_steps s ON s.run_id=r.id WHERE r.id=? AND s.prompt_id=?`).get(run.id,promptId);
+        if (status?.status !== result || status.generation !== claim.generation+1 || status.settled !== 1 ||
+            (result === "completed" && (outcome !== "succeeded" || !publicationReady || !staged || publication === null)) ||
+            (result === "failed" && status.cancellation !== "settled")) {
+          throw new RunConflictError("Native workflow did not commit its matching terminal disposition");
+        }
+        return result;
+      });
+    } catch (error) {
+      if (error instanceof UncertainSettlement) return "uncertain";
+      throw error;
+    }
   }
 }
 

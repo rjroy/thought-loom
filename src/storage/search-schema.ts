@@ -243,6 +243,29 @@ export function createSearchNativeDiscoverySchema(db: Database): void {
       prompt_id TEXT NOT NULL,
       operation_id TEXT NOT NULL UNIQUE REFERENCES native_workflow_tool_receipts(operation_id) DEFERRABLE INITIALLY DEFERRED
     );
+    CREATE TABLE IF NOT EXISTS search_discovery_session_origins (
+      discovery_id TEXT PRIMARY KEY NOT NULL REFERENCES search_discoveries(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+      run_id TEXT NOT NULL,
+      prompt_id TEXT NOT NULL,
+      operation_id TEXT NOT NULL UNIQUE REFERENCES native_session_actions(operation_id) DEFERRABLE INITIALLY DEFERRED
+    );
+    ${noReplace("search_discovery_session_origins", "discovery_id=NEW.discovery_id OR operation_id=NEW.operation_id")}
+    CREATE TRIGGER IF NOT EXISTS search_discovery_session_origin_immutable BEFORE UPDATE ON search_discovery_session_origins
+    BEGIN SELECT RAISE(ABORT,'Search session discovery origin immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS search_discovery_session_origin_purge BEFORE DELETE ON search_discovery_session_origins
+    WHEN EXISTS (SELECT 1 FROM search_discoveries WHERE id=OLD.discovery_id)
+    BEGIN SELECT RAISE(ABORT,'Search session discovery origin requires discovery purge'); END;
+    CREATE TRIGGER IF NOT EXISTS search_discovery_session_origin_insert BEFORE INSERT ON search_discovery_session_origins
+    WHEN EXISTS (SELECT 1 FROM search_discoveries WHERE id=NEW.discovery_id)
+      OR EXISTS (SELECT 1 FROM native_session_actions WHERE operation_id=NEW.operation_id)
+      OR NOT EXISTS (SELECT 1 FROM runs r JOIN run_steps p ON p.run_id=r.id AND p.prompt_id=r.prompt_id
+        JOIN search_turns t ON t.run_id=r.id JOIN search_sessions s ON s.id=t.session_id
+        JOIN agent_bindings b ON b.run_id=r.id AND b.session_id=r.session_id AND b.installation_id IS NOT NULL
+        JOIN native_workflow_tool_runs n ON n.run_id=r.id AND n.agent='thoughtloom-search' AND n.protected=0 AND n.operator_tools=0
+        WHERE r.id=NEW.run_id AND r.kind='search' AND r.prompt_id=NEW.prompt_id AND r.status IN ('submitting','running')
+          AND r.cancellation_state='none' AND t.open_slot=1 AND s.deleted_at IS NULL AND p.position=0
+          AND p.state='submitting' AND p.submit_owner IS NOT NULL AND p.envelope_json IS NULL AND p.result_json IS NULL)
+    BEGIN SELECT RAISE(ABORT,'Search discovery origin requires its entered paired session'); END;
     ${noReplace("search_discovery_native_origins", "discovery_id=NEW.discovery_id OR operation_id=NEW.operation_id")}
     CREATE TRIGGER IF NOT EXISTS search_discovery_native_origins_immutable BEFORE UPDATE ON search_discovery_native_origins
     BEGIN SELECT RAISE(ABORT,'search discovery origin immutable'); END;
@@ -264,7 +287,23 @@ export function createSearchNativeDiscoverySchema(db: Database): void {
     ${noReplace("search_discoveries", "id=NEW.id OR (session_id=NEW.session_id AND position=NEW.position)")}
     DROP TRIGGER IF EXISTS search_discoveries_owner;
     ${searchDiscoveryOwnerGuard(`EXISTS (SELECT 1 FROM search_discovery_native_origins o
+      WHERE o.discovery_id=NEW.id AND o.run_id=NEW.added_run_id AND o.prompt_id=NEW.added_prompt_id)
+      OR EXISTS (SELECT 1 FROM search_discovery_session_origins o
       WHERE o.discovery_id=NEW.id AND o.run_id=NEW.added_run_id AND o.prompt_id=NEW.added_prompt_id)`)}
+    CREATE TRIGGER IF NOT EXISTS search_discovery_session_action_owner AFTER INSERT ON native_session_actions
+    WHEN (EXISTS (SELECT 1 FROM search_discovery_session_origins o WHERE o.operation_id=NEW.operation_id)
+      OR (NEW.tool='thoughtloom_add_discovery' AND json_extract(NEW.result_json,'$.outcome')='added'))
+      AND NOT EXISTS (
+        SELECT 1 FROM search_discovery_session_origins o JOIN search_discoveries d ON d.id=o.discovery_id
+        WHERE o.operation_id=NEW.operation_id AND o.run_id=NEW.run_id AND o.run_id=d.added_run_id AND o.prompt_id=d.added_prompt_id
+          AND NEW.tool='thoughtloom_add_discovery'
+          AND json_extract(NEW.arguments_json,'$.thoughtId')=d.thought_id
+          AND json_extract(NEW.arguments_json,'$.why')=d.why
+          AND json(json_extract(NEW.arguments_json,'$.evidenceThoughtIds'))=json(d.evidence_json)
+          AND json_extract(NEW.result_json,'$.type')='discovery-add'
+          AND json_extract(NEW.result_json,'$.outcome')='added'
+          AND json_extract(NEW.result_json,'$.entryId')=d.id)
+    BEGIN SELECT RAISE(ABORT,'Search discovery differs from its paired session action'); END;
     CREATE TRIGGER IF NOT EXISTS search_discovery_native_receipt_owner AFTER INSERT ON native_workflow_tool_receipts
     WHEN (EXISTS (SELECT 1 FROM search_discovery_native_origins o WHERE o.operation_id=NEW.operation_id)
       OR CASE WHEN NEW.tool='thoughtloom_add_discovery' AND NEW.disposition='accepted' AND json_valid(NEW.content)

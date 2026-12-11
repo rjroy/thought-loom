@@ -1022,7 +1022,7 @@ test("deny-bound SDK HTTP tools remain forbidden to ordinary/import observation 
   expect(promptCalls).toEqual([]);
 }), 10000);
 
-test("discovered Basic authorization reaches the owned HTTP service unchanged and is not persisted", async () => {
+test.each(["unpaired", "pinned"] as const)("%s discovery forwards Basic authorization to the owned HTTP service without persisting it", async mode => {
   const authorization = `Basic ${btoa("fixture-user:fixture-password")}`;
   const seen: (string | null)[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
@@ -1031,9 +1031,10 @@ test("discovered Basic authorization reaches the owned HTTP service unchanged an
     return Response.json({ version: "99.0.0-fixture", pid: 123, urls: [], paths: { tmp: "/owned" } });
   } });
   try {
-    const config = { service: { discover: true }, directory: "/owned/workspace", model: { providerID: "fixture-provider", id: "fixture-model" }, effort: { quick: null, standard: null, thorough: null } } as const;
-    const resolved = await resolveAgentService(config, { async discover() { return { url: server.url.origin, headers: { authorization } }; } });
-    expect(resolved).toEqual({ url: server.url.origin, headers: { authorization } });
+    const service = mode === "pinned" ? { discover: true, url: server.url.origin } as const : { discover: true } as const;
+    const config = { service, directory: "/owned/workspace", model: { providerID: "fixture-provider", id: "fixture-model" }, effort: { quick: null, standard: null, thorough: null } };
+    const resolved = await resolveAgentService(config, { async discover() { return { url: server.url.href, headers: { authorization } }; } });
+    expect(resolved).toEqual({ url: mode === "pinned" ? server.url.origin : server.url.href, headers: { authorization } });
     const client = createPublicClient(resolved);
     expect((await client.serverInfo()).version).toBe("99.0.0-fixture");
     expect(seen).toEqual([authorization]);

@@ -39,7 +39,11 @@ export class SqliteSearchCleanup {
     if (manifest.runId !== row.run_id || manifest.searchSessionId !== row.session_id || manifest.nativeSessionId !== binding.sessionId ||
       row.last_prompt_id !== focus.promptId || row.submit_owner !== focus.submitOwnerId ||
       (row.prompt_sha256 === null ? null : Buffer.from(row.prompt_sha256).toString("hex")) !== focus.inputSha256) throw new SearchCleanupJournalError();
-    if ((manifest.version === 2) !== (binding.workflowAgent !== undefined)) throw new SearchCleanupJournalError();
+    if ((manifest.version !== 1) !== (binding.workflowAgent !== undefined)) throw new SearchCleanupJournalError();
+    if (manifest.version === 3 && !this.db.query(`SELECT 1 FROM native_session_ownership o WHERE o.installation_id=? AND o.session_id=?
+      AND (NOT EXISTS (SELECT 1 FROM runs WHERE id=?) OR EXISTS (SELECT 1 FROM agent_bindings b
+        WHERE b.run_id=? AND b.installation_id=o.installation_id AND b.session_id=o.session_id))`)
+      .get(manifest.installationId,binding.sessionId,row.run_id,row.run_id)) throw new SearchCleanupJournalError();
     if (manifest.version === 2) {
       const toolNames = new Set(workflowBindingToolNames(binding.permissions));
       if (manifest.receiptIdentities.some(item => !toolNames.has(item.tool))) throw new SearchCleanupJournalError();
@@ -79,7 +83,7 @@ export class SqliteSearchCleanup {
   /** A late callback can only append a no-effect receipt while the fenced run is retained. */
   private refreshReceipts(saved: CleanupRecord): CleanupRecord {
     const {identity,row} = saved;
-    if (identity.manifest.version === 1 || this.isPurged(identity.runId)) return saved;
+    if (identity.manifest.version !== 2 || this.isPurged(identity.runId)) return saved;
     const fresh = nativeWorkflowReceiptIdentities(this.db,identity.runId), prior = identity.manifest.receiptIdentities;
     if (protocolJson(prior) === protocolJson(fresh)) return saved;
     if (row.state === "settled" || protocolJson(prior) !== protocolJson(fresh.slice(0,prior.length)) || fresh.length <= prior.length) {
@@ -105,10 +109,11 @@ export class SqliteSearchCleanup {
       const fresh = parseSearchCleanupManifest(snapshot.promptManifestJson);
       if (saved) {
         const old = saved.identity.manifest;
-        if (old.version !== fresh.version || old.fencedGeneration > fresh.fencedGeneration || old.setupOwnerId !== fresh.setupOwnerId ||
+        if (old.version !== fresh.version || (old.version === 3 && fresh.version === 3 && old.installationId !== fresh.installationId) ||
+          old.fencedGeneration > fresh.fencedGeneration || old.setupOwnerId !== fresh.setupOwnerId ||
           protocolJson(old.steps) !== protocolJson(fresh.steps)) throw new SearchCleanupJournalError();
         this.refreshReceipts(saved);
-      } else if (fresh.version === 2) {
+      } else if (fresh.version !== 1) {
         throw new SearchCleanupJournalError();
       }
       return;

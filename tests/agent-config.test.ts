@@ -12,6 +12,9 @@ const configured = {
   directory: "/owned/workspace", model: { providerID: "fixture-provider", id: "fixture-model" },
   effort: { quick: "fixture-quick", standard: null, thorough: "fixture-thorough" },
 };
+const nativeTools = { installationId: "fixture-managed-installation", callbackToken: "fixture-managed-callback" };
+const pinnedService = { url: configured.service.url, discover: true } as const;
+const authorization = `Basic ${btoa("fixture-user:fixture-password")}`;
 
 describe("optional agent configuration", () => {
   test("absence keeps the daemon configured without choosing an arbitrary model", () => {
@@ -23,6 +26,25 @@ describe("optional agent configuration", () => {
     const env = { ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(configured) };
     expect(parseAgentConfig(env)).toEqual(configured);
     expect(parseConfig(env).agent).toEqual(configured);
+  });
+  test("both daemon validation paths accept a pinned managed service for native pairing", () => {
+    const agent = { ...configured, service: pinnedService, nativeTools };
+    const env = { ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(agent) };
+    const direct = { port: 0, dbPath: base.THOUGHTLOOM_DB_PATH,
+      credentials: { user: base.THOUGHTLOOM_USER_TOKEN, ai: base.THOUGHTLOOM_AI_TOKEN }, agent };
+    expect(parseConfig(env).agent).toEqual(agent);
+    expect(validateConfig(direct).agent).toEqual(agent);
+  });
+  test.each([
+    { discover: true },
+    { ...pinnedService, token: configured.service.token },
+    { ...pinnedService, password: "fixture-password" },
+    { ...pinnedService, discover: false },
+    { ...pinnedService, url: null },
+    { ...pinnedService, url: "http://fixture-user:fixture-password@127.0.0.1:44999" },
+  ])("paired config rejects a missing pin, combined credentials, or an invalid discovery pin", service => {
+    const parse = () => parseAgentConfig({ THOUGHTLOOM_AGENT_CONFIG: JSON.stringify({ ...configured, service, nativeTools }) });
+    expect(parse).toThrow(new ConfigError("THOUGHTLOOM_AGENT_CONFIG must contain a valid explicit agent configuration"));
   });
   test("export tools opt in with a dedicated callback token and leave legacy configuration unchanged", () => {
     const callbackToken = "fixture-export-callback-secret";
@@ -122,7 +144,6 @@ describe("optional agent configuration", () => {
   });
   test("discovery preserves authoritative managed authentication headers without emitting secrets", async () => {
     const discovered = { ...configured, service: { discover: true } } as const;
-    const authorization = `Basic ${btoa("fixture-user:fixture-password")}`;
     const result = await resolveAgentService(discovered, { async discover() { return { url: "http://127.0.0.1:44555", headers: { authorization } }; } });
     expect(result).toEqual({ url: "http://127.0.0.1:44555", headers: { authorization } });
     let failure: unknown;
@@ -131,6 +152,37 @@ describe("optional agent configuration", () => {
     expect(failure).toBeInstanceOf(AgentUnavailableError);
     expect(String(failure)).not.toContain(authorization);
     expect(String(failure)).not.toContain("fixture-password");
+  });
+  test("explicit Bearer or unauthenticated attachment never enters discovery", async () => {
+    const discovery = { async discover(): Promise<never> { throw new Error("Unexpected discovery"); } };
+    expect(await resolveAgentService(configured, discovery)).toEqual(configured.service);
+    const service = { url: configured.service.url };
+    expect(await resolveAgentService({ ...configured, service }, discovery)).toEqual(service);
+  });
+  test("a normalized full URL match returns managed headers and the original configured pin", async () => {
+    const service = { url: "http://LOCALHOST:80/fixture/../managed", discover: true } as const;
+    const endpoint = { url: "http://localhost/managed", headers: { Authorization: authorization } };
+    expect(await resolveAgentService({ ...configured, service, nativeTools }, { async discover() { return endpoint; } }))
+      .toEqual({ url: service.url, headers: { authorization } });
+  });
+  test.each([
+    "http://127.0.0.1:44998", "https://127.0.0.1:44999", "http://localhost:44999",
+    `${pinnedService.url}/different-base`, "http://fixture-user:fixture-password@127.0.0.1:44999",
+  ])("pinned discovery refuses an invalid or different endpoint before reading headers", async url => {
+    let headersRead = 0;
+    const discovery = { async discover() {
+      return { url, get headers() { headersRead++; return { authorization }; } };
+    } };
+    await expect(resolveAgentService({ ...configured, service: pinnedService, nativeTools }, discovery))
+      .rejects.toThrow(new AgentUnavailableError("Configured agent service is unavailable"));
+    expect(headersRead).toBe(0);
+  });
+  test("pinned discovery does not fall back to the explicit URL when discovery is unavailable", async () => {
+    const agent = { ...configured, service: pinnedService, nativeTools };
+    const unavailable = new AgentUnavailableError("Configured agent service is unavailable");
+    await expect(resolveAgentService(agent, { async discover() { return null; } })).rejects.toThrow(unavailable);
+    await expect(resolveAgentService(agent, { async discover() { throw new Error(`untrusted ${authorization}`); } }))
+      .rejects.toThrow(unavailable);
   });
   test("without agent configuration capture, read, search and simple export stay available", async () => {
     const dir = await mkdtemp(join("/tmp/opencode", "no-agent-config-"));

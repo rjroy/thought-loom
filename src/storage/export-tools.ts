@@ -10,9 +10,11 @@ import { protocolJson, ProtocolValidationError, type RunStep } from "../domain/r
 import { ValidationError } from "../domain/validation";
 import { SqliteScopedRunReads } from "./capability";
 import { isRunLocallyStopped } from "./local-work-stop-fence";
+import { hasRetainedNativeSession } from "./native-session-ownership";
 import { isRunRestoreFenced } from "./restore-fences";
 import type { RunVisibility } from "./run-fences";
 import { immediate } from "./transaction";
+import { sessionActionId, SqliteNativeSessionActions } from "./native-session-actions";
 
 interface ToolRun {
   readonly run: RunRecord;
@@ -43,18 +45,91 @@ export function exportAgentForRun(db: Database, runId: string): string | undefin
 
 /** One native prompt, no relay steps. All callback effects, replay bytes and exposure witnesses commit together. */
 export class SqliteExportTools extends SqliteScopedRunReads {
-  constructor(db: Database, logger: RunSources["logger"]) { super(db,logger); }
+  private readonly sessionActions: SqliteNativeSessionActions;
+  constructor(db: Database, logger: RunSources["logger"]) {
+    super(db,logger);
+    this.sessionActions = new SqliteNativeSessionActions(db);
+  }
+
+  sessionToolNames(runId: string): readonly ExportToolName[] {
+    return this.sessionActions.staged(runId) === null ? exportToolNames : [];
+  }
+
+  invokeSession(claim: Claim, tool: string, args: unknown): string | null {
+    if (!isExportTool(tool)) return null;
+    return this.guarded("invoke paired Export tool",claim,(run,visible) => {
+      this.requireSessionMode(run);
+      if (run.status !== "running" && run.status !== "submitting") return null;
+      if (this.sessionActions.staged(run.id)) return null;
+      try {
+        return immediate(this.db,() => {
+          let effect: Effect;
+          if (tool === "thoughtloom_submit_report") {
+            const report = exportToolReport(args);
+            if (!this.sessionSources(run.id,report,visible)) return correction("citation_not_eligible");
+            effect = {content:exportReportStagedContent,report};
+          } else {
+            const result = this.readCapability(run.id,exportRead(tool,args));
+            const content = protocolJson(result);
+            if (Buffer.byteLength(exportToolResponseBody(content)) > exportToolResultMaxBytes) throw new ReadRefused("result_too_large");
+            effect = {content,...(result.type === "thought" && result.thought ? {thoughtId:result.thought.id} : {})};
+          }
+          if (effect.thoughtId !== undefined || effect.report !== undefined) {
+            const id = sessionActionId(run.id,tool,args);
+            if (!this.sessionActions.has(id)) this.sessionActions.append(run.id,id,this.sessionActions.next(run.id),tool,args,
+              effect.thoughtId,effect.report,effect.report === undefined ? undefined : effect.content);
+          }
+          return effect.content;
+        });
+      } catch (error) {
+        if (error instanceof ReadRefused) return correction(error.code);
+        if (error instanceof ValidationError || error instanceof ProtocolValidationError) return correction("invalid_arguments");
+        throw error;
+      }
+    });
+  }
+
+  private requireSessionMode(run: RunRecord): RunStep {
+    const mode = this.db.query(`SELECT 1 FROM export_tool_runs t JOIN agent_bindings b ON b.run_id=t.run_id
+      JOIN native_session_ownership o ON o.installation_id=b.installation_id AND o.session_id=b.session_id
+      JOIN runs r ON r.id=b.run_id AND r.session_id=b.session_id
+      WHERE t.run_id=? AND t.version=1 AND t.protected=0 AND b.protocol_version=1 AND b.permissions_json=? AND r.cancellation_state='none'`)
+      .get(run.id,exportToolPermissionsJson);
+    const step = this.currentStep(run.id);
+    if (!mode || run.kind !== "export" || step.position !== 0 || step.promptId !== run.promptId ||
+        step.input === null || step.envelope !== null || step.result !== null || !["submitting","uncertain"].includes(step.state)) throw new RunFenceError();
+    return step;
+  }
+  private sessionSources(runId: string, report: ExportToolReport, visible: RunVisibility): readonly ExportSource[] | null {
+    const readIds = new Set(this.sessionActions.accepted(runId).filter(action => action.tool === "thoughtloom_read_thought").map(action => action.thoughtId));
+    return this.eligibleSources(report,readIds,visible);
+  }
+  settleSession(claim: Claim, promptId: string, outcome: string, publicationReady: boolean): "completed" | "failed" | "uncertain" {
+    return this.guarded("settle paired Export",claim,(run,visible) => {
+      if (this.requireSessionMode(run).promptId !== promptId) throw new RunFenceError();
+      const staged = this.sessionActions.staged(run.id);
+      if (outcome === "succeeded" && publicationReady && staged?.tool === "thoughtloom_submit_report" && staged.publication !== null) {
+        const report = exportToolReport(JSON.parse(staged.publication)), sources = this.sessionSources(run.id,report,visible);
+        if (!sources) return "uncertain";
+        this.publish(run.id,promptId,report,sources);
+        return "completed";
+      }
+      this.markStepSettled(run.id,promptId);
+      this.db.run("UPDATE runs SET status='failed',generation=generation+1,cancellation_state='settled' WHERE id=?",[run.id]);
+      return "failed";
+    });
+  }
 
   hasSession(sessionId: string): boolean {
     return this.db.query(`SELECT 1 FROM agent_bindings b JOIN export_tool_runs t ON t.run_id=b.run_id
-      WHERE b.session_id=?`).get(sessionId) !== null;
+      WHERE b.session_id=?`).get(sessionId) !== null || hasRetainedNativeSession(this.db,sessionId);
   }
 
   private bound(sessionId: string, serviceUrl: string): ToolRun | null {
     const row = this.db.query<{id:string;agent:string;protected:number},[string,string,string]>(
       `SELECT r.id,t.agent,t.protected FROM export_tool_runs t
        JOIN runs r ON r.id=t.run_id JOIN agent_bindings b ON b.run_id=r.id
-       WHERE r.kind='export' AND r.session_id=b.session_id AND b.session_id=? AND b.service_url=?
+        WHERE r.kind='export' AND r.session_id=b.session_id AND b.session_id=? AND b.service_url=? AND b.installation_id IS NULL
          AND b.permissions_json=? AND t.version=1`).get(sessionId,serviceUrl,exportToolPermissionsJson);
     if (!row) return null;
     const run = this.require(row.id), step = this.currentStep(row.id);
@@ -218,6 +293,9 @@ export class SqliteExportTools extends SqliteScopedRunReads {
       if (!receipt || receipt.requestId === requestId || receipt.contentSha256 !== witness.contentSha256) return null;
       if (receipt.disposition === "accepted" && receipt.thoughtId !== null) readIds.add(receipt.thoughtId);
     }
+    return this.eligibleSources(report,readIds,visible);
+  }
+  private eligibleSources(report: ExportToolReport, readIds: ReadonlySet<string | null>, visible: RunVisibility): readonly ExportSource[] | null {
     // Native Export starts with the saved request and no library records in its initial context.
     const sources: ExportSource[] = [];
     for (const id of report.sourceThoughtIds) {
@@ -243,11 +321,7 @@ export class SqliteExportTools extends SqliteScopedRunReads {
         if (nativeSubmit.state === "completed") {
           const report = exportToolReport(JSON.parse(staged.report)), sources = this.citations(owner,staged.requestId,lease,report,visible);
           if (!sources) return "uncertain";
-          this.markStepSettled(run.id,promptId);
-          // Bun's string binding can drop a leading U+FEFF; preserve the validated Markdown's exact UTF-8.
-          this.db.run("INSERT INTO export_reports(run_id,prompt_id,markdown,sources_json) VALUES (?,?,CAST(? AS TEXT),?)",
-            [run.id,promptId,new TextEncoder().encode(renderExportReport(report.markdown,sources)),protocolJson(sources)]);
-          this.db.run("UPDATE runs SET status='completed',generation=generation+1 WHERE id=?",[run.id]);
+          this.publish(run.id,promptId,report,sources);
           return "completed";
         }
       }
@@ -261,6 +335,13 @@ export class SqliteExportTools extends SqliteScopedRunReads {
 
   private markStepSettled(runId: string, promptId: string): void {
     this.db.run("UPDATE run_steps SET state='completed',native_state='completed' WHERE run_id=? AND prompt_id=?",[runId,promptId]);
+  }
+  private publish(runId: string, promptId: string, report: ExportToolReport, sources: readonly ExportSource[]): void {
+    this.markStepSettled(runId,promptId);
+    // Preserve the validated Markdown's exact UTF-8, including a leading U+FEFF.
+    this.db.run("INSERT INTO export_reports(run_id,prompt_id,markdown,sources_json) VALUES (?,?,CAST(? AS TEXT),?)",
+      [runId,promptId,new TextEncoder().encode(renderExportReport(report.markdown,sources)),protocolJson(sources)]);
+    this.db.run("UPDATE runs SET status='completed',generation=generation+1 WHERE id=?",[runId]);
   }
 }
 

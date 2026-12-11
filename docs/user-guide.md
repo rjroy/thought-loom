@@ -34,7 +34,7 @@ Open the web address supplied by whoever runs your Thoughtloom installation. If 
 4. Choose **Save**. Wait for confirmation before closing the page.
 5. Choose **Open idea** to read the saved thought, or **Capture another thought** to start a new one.
 
-Saving records your thought immediately when confirmed. It does not wait for AI. With the guarded OpenCode integration configured, background processing called *weaving* can add interpretations and connections later. Without it, that work stays queued; your thought is still saved.
+Saving records your thought immediately when confirmed. It does not wait for AI. With the OpenCode workflow integration configured, background processing called *weaving* can add interpretations and connections later. Without it, that work stays queued; your thought is still saved.
 
 An installation can optionally screen newly saved text locally for possible connections, including captures, Markdown, Evolve contributions/developments and AI interpretations. Original image/PDF descriptors are not screened; their saved text interpretations are. The Weaver still decides whether a connection is warranted and can search for others. Connection-only work does not create interpretations or another Full reply. If screening is unavailable, discovery falls back to search; the screening results are not shown as evidence. See [connection screening configuration](server-startup.md#optional-connection-screening).
 
@@ -65,7 +65,7 @@ If you want to correct or expand saved wording, capture a new thought or develop
 
 Capture, ordinary keyword search, Browse, manual connections and Simple export work without a configured agent. Markdown import can use structural grouping without AI. Image/PDF import can retain the original while interpretation waits.
 
-Weaving, Classic Evolve, AI replies in Save ideas only, new conversational-search turns and new Agentic reports need the same guarded OpenCode integration. It has not been rolled out to production. Without it, you can still read saved conversations and reports. Save ideas only can record messages without starting AI work, and you can manually keep eligible passages. Settings does not select a model or enable the integration.
+Weaving, Classic Evolve, AI replies in Save ideas only, new conversational-search turns and new Agentic reports need the [OpenCode workflow integration](server-startup.md#native-opencode-workflow-integration). This is configured by the operator, not turned on from Settings. Without it, you can still read saved conversations and reports. Save ideas only can record messages without starting AI work, and you can manually keep eligible passages.
 
 AI output needs your judgment. A connection is a suggestion, not proof; an interpretation may miss context. URL access also depends on the installation's tools and source permissions. Thoughtloom does not archive fetched web pages, so a saved source link is not a preserved copy of that page.
 
@@ -221,6 +221,8 @@ Use conversational search to investigate existing thinking without adding new th
 5. Read the conversation and its discoveries. On narrow screens, expand the discoveries disclosure.
 6. Use **Preview** to inspect a discovery or **Open idea** for its normal reading page.
 
+With the paired OpenCode integration, Thoughtloom records your effort choice with the question. The choice does not change OpenCode's model or variant.
+
 **Remove from search** removes only that discovery occurrence, not the library thought. A later search may find it again. Use Evolve instead if you want to create developments from something you find.
 
 Bookmark the session or use **Saved searches** to return. **Copy link** copies its address. **History** is a separate read-only inspection view, not extra AI context. Session title editing and **Delete** manage the saved conversation; deletion does not delete library thoughts or guarantee erasure from an external agent service or provider.
@@ -251,9 +253,11 @@ Simple previews are not saved in export history. A full reload returns to setup 
 3. Choose **Create report**. Keep the confirmed report page's bookmarkable link.
 4. When **Report ready** appears, review it and choose **Download Markdown** to save `thoughtloom-report.md`.
 
+With the paired OpenCode integration, Thoughtloom records your effort choice with the request. The choice does not change OpenCode's model or variant.
+
 Reopening the saved report reads the same export; it does not start another investigation. Closing the browser does not stop admitted work. A completed run alone does not mean the report has been successfully read, and failed or interrupted work does not promise a partial report.
 
-Without the guarded integration, no new report is queued. Simple Export and previously published reports still work. Unfinished Agentic reports from the old integration do not resume automatically.
+Without a configured workflow integration, no new report is queued. Simple Export and previously published reports still work. Switching to the ordinary plugin does not convert older runs or resend their prompts.
 
 Use **Stop** before deleting live work. Cancellation still pending can keep **Delete** unavailable. Deletion removes the local export and report, not library thoughts, downloaded copies, backups or external provider history. A report restored from backup may require **Confirm local discard** before deletion; this is local cleanup, not cancellation of old remote work.
 
@@ -315,7 +319,7 @@ Rejection means “do not use this in AI work,” not “erase this from storage
 
 Use **Show rejected** in Explore or Browse, or an offered **Inspect rejected idea** link, to deliberately inspect rejected material. On its Idea page, use **More actions → Restore this idea** or **Restore idea branch** as appropriate. Independently rejected connections must be restored separately; restoring their endpoint thoughts does not restore those connections.
 
-Rejected material is excluded from AI retrieval and context. Inspection does not re-enable Evolve or reinterpretation while it remains rejected. Rejected source files are retained and can be deliberately inspected or downloaded by the user.
+Thoughtloom excludes rejected material from fresh AI retrieval and context. If OpenCode already received the text, it may send it again from its own history, including when a chat is continued or forked. Rejection does not erase that history or undo external effects. Inspection does not re-enable Evolve or reinterpretation while the material remains rejected. Rejected source files are retained and can be deliberately inspected or downloaded by the user.
 
 ## Recover when something goes wrong
 

@@ -16,6 +16,7 @@ const included = [
   "evolve_sessions", "evolve_turns", "evolve_saves", "evolve_turn_history",
   "export_tool_receipts", "export_tool_requests", "export_tool_runs",
   "native_workflow_tool_receipts", "native_workflow_tool_requests", "native_workflow_tool_runs", "search_discovery_native_origins",
+  "native_session_ownership", "native_session_actions", "search_discovery_session_origins",
 ].sort();
 const rowidTables = ["runs", "run_operation_receipts", "response_thoughts", "run_context", "markdown_import_files", "import_namespaces", "search_native_cleanup", "evolve_turns"].sort();
 
@@ -62,7 +63,8 @@ test("logical-11 remains frozen and logical-12 adds exactly the Export tool inve
   const logical12 = shapesForSchema("thoughtloom-logical-12");
   const exportNames = ["export_tool_receipts", "export_tool_requests", "export_tool_runs"];
   const nativeNames = ["native_workflow_tool_receipts", "native_workflow_tool_requests", "native_workflow_tool_runs", "search_discovery_native_origins"];
-  expect(logical11.map(table => table.name)).toEqual(included.filter(name => !exportNames.includes(name) && !nativeNames.includes(name)));
+  const sessionNames = ["native_session_ownership","native_session_actions","search_discovery_session_origins"];
+  expect(logical11.map(table => table.name)).toEqual(included.filter(name => !exportNames.includes(name) && !nativeNames.includes(name) && !sessionNames.includes(name)));
   expect(logical12.filter(table => !exportNames.includes(table.name))).toEqual([...logical11]);
   expect(logical12.filter(table => exportNames.includes(table.name))).toEqual([
     { name: "export_tool_receipts", columns: ["arguments_json","arguments_sha256","content","content_sha256","disposition","message_id","report_json","request_id","run_id","thought_id","tool","tool_call_id"], primaryKey: ["run_id","message_id","tool_call_id"], preserveRowid: false },
@@ -83,6 +85,29 @@ test("logical-11 remains frozen and logical-12 adds exactly the Export tool inve
     { name: "evolve_turn_history", columns: ["prior_turn_id","turn_id"], primaryKey: ["turn_id","prior_turn_id"], preserveRowid: false },
     { name: "evolve_turns", columns: ["admitted_at","id","open_slot","parent_id","reply","request_key","run_id","session_id","status","text"], primaryKey: ["id"], preserveRowid: true },
   ]);
+});
+
+test("logical-14 adds session ownership and actions while logical-13 keeps its inventory", () => {
+  const old = shapesForSchema("thoughtloom-logical-13"), current = shapesForSchema("thoughtloom-logical-14");
+  const oldBinding = old.find(table => table.name === "agent_bindings");
+  const newBinding = current.find(table => table.name === "agent_bindings");
+  expect(oldBinding?.columns).not.toContain("installation_id");
+  expect(newBinding?.columns).toContain("installation_id");
+  const added = ["native_session_ownership","native_session_actions","search_discovery_session_origins"];
+  expect(current.filter(table => table.name !== "agent_bindings" && !added.includes(table.name)))
+    .toEqual(old.filter(table => table.name !== "agent_bindings"));
+  expect(current.find(table => table.name === "native_session_ownership")).toEqual({
+    name:"native_session_ownership",columns:["installation_id","session_id"],
+    primaryKey:["installation_id","session_id"],preserveRowid:false,
+  });
+  expect(current.find(table => table.name === "native_session_actions")).toEqual({
+    name:"native_session_actions",columns:["arguments_json","operation_id","ordinal","publication_json","result_json","run_id","thought_id","tool"],
+    primaryKey:["operation_id"],preserveRowid:false,
+  });
+  expect(current.find(table => table.name === "search_discovery_session_origins")).toEqual({
+    name:"search_discovery_session_origins",columns:["discovery_id","operation_id","prompt_id","run_id"],
+    primaryKey:["discovery_id"],preserveRowid:false,
+  });
 });
 
 test("schema validation refuses unknown tables, including fake derived-table prefixes", () => {

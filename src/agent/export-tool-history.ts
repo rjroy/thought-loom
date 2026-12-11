@@ -7,10 +7,11 @@ import type { NativeInboxItem, NativeMessage, PersistedPrompt } from "./opencode
 export type ExportTerminalOutcome = "succeeded" | "failed" | "interrupted";
 
 /** Only the session's original, matching non-content setup facts may precede its one input. */
-export function isExportSetup(message: NativeMessage, binding: AgentBinding): boolean {
+export function isExportSetup(message: NativeMessage, binding: AgentBinding, paired = false): boolean {
   if (message.type !== "other") return false;
-  return (message.nativeType === "agent-switched" && message.agent === managedToolAgent(binding)) ||
-    (message.nativeType === "model-switched" && message.model !== undefined && sameModel(message.model,binding.model)) ||
+  // These initial host selections are not proof of paired ownership and need not match daemon bookkeeping.
+  return (message.nativeType === "agent-switched" && message.agent !== undefined && (paired || message.agent === managedToolAgent(binding))) ||
+    (message.nativeType === "model-switched" && message.model !== undefined && (paired || sameModel(message.model,binding.model))) ||
     (message.nativeType === "location-switched" && message.directory === binding.location.directory);
 }
 
@@ -21,7 +22,7 @@ type ManagedHistory<Occurrence extends NativeWorkflowOccurrence> = {
 
 function toolHistory<Name extends string>(binding: AgentBinding, prompt: PersistedPrompt, messages: readonly NativeMessage[],
   inbox: readonly NativeInboxItem[], active: Readonly<Record<string,unknown>>, isApplicationTool: (name: string) => name is Name,
-  operatorTools: boolean): ManagedHistory<NativeWorkflowOccurrence & {readonly name: Name}> {
+  operatorTools: boolean, paired = false): ManagedHistory<NativeWorkflowOccurrence & {readonly name: Name}> {
   const seen = new Set<string>(), seenOccurrences = new Set<string>();
   const occurrences: (NativeWorkflowOccurrence & {readonly name: Name})[] = [];
   const turn: NativeMessage[] = [];
@@ -37,9 +38,11 @@ function toolHistory<Name extends string>(binding: AgentBinding, prompt: Persist
       input = true;
       continue;
     }
-    if (!input && isExportSetup(message,binding)) continue;
+    if (!input && isExportSetup(message,binding,paired)) continue;
     if (!input || message.type === "other") throw new AgentBindingError("Native Export has untracked history");
     if (message.type === "assistant") {
+      if (paired && message.unsafe) throw new AgentBindingError("Managed session has untracked history");
+      if (!paired) {
       if (message.unsafe || (message.hasTools && !message.toolCalls?.length)) throw new AgentBindingError("Native Export tool identity unavailable");
       for (const call of message.toolCalls ?? []) {
         const application = isApplicationTool(call.name);
@@ -57,6 +60,7 @@ function toolHistory<Name extends string>(binding: AgentBinding, prompt: Persist
           // Do not let a terminal idle with an unresolved operator tool imply publication readiness.
           if (!Object.hasOwn(active,binding.sessionId) && inbox.length === 0) return {state:"uncertain",occurrences};
         }
+      }
       }
     }
     turn.push(message);
@@ -86,4 +90,19 @@ export function workflowHistory(binding: AgentBinding, prompt: PersistedPrompt, 
   inbox: readonly NativeInboxItem[], active: Readonly<Record<string,unknown>>): ManagedHistory<NativeWorkflowOccurrence> {
   const names = new Set(workflowBindingToolNames(binding.permissions));
   return toolHistory(binding,prompt,messages,inbox,active,(name): name is string => names.has(name),allowsNativeTools(binding));
+}
+
+/** Ordinary host turn/inbox/idle evidence only. The daemon is authoritative for its own staged actions. */
+export function pairedSessionHistory(binding: AgentBinding, prompt: PersistedPrompt, messages: readonly NativeMessage[],
+  inbox: readonly NativeInboxItem[], active: Readonly<Record<string,unknown>>) {
+  const result = toolHistory(binding,prompt,messages,inbox,active,(_name): _name is never => false,false,true);
+  const waiting = inbox[0];
+  // toolHistory already verified exact prompt bytes, ownership and absence of extra user context.
+  // OpenCode defaults to steer and can register the run as active before draining the inbox.
+  if (result.state === "pending" && inbox.length === 1 && waiting?.type === "user" &&
+      (waiting.delivery === "queue" || waiting.delivery === "steer") && !messages.some(message => message.type === "user")) {
+    return {state:"session-queued"} as const;
+  }
+  return result.state === "terminal" ? {state:result.state,outcome:result.outcome,publicationReady:result.publicationReady} as const :
+    {state:result.state} as const;
 }

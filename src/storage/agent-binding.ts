@@ -21,6 +21,7 @@ import type { ExportNativeOccurrence } from "../domain/export-tools";
 import type { NativeWorkflowOccurrence } from "../domain/native-workflow-tools";
 import { readNativeWorkflowPolicy } from "./native-workflow-tools-schema";
 import { nativeWorkflowReceiptsMatch } from "./native-workflow-tools";
+import { isLegacyManagedNativeSessionId, isManagedNativeSessionId, isNativeSessionIdentity } from "./native-session-ownership";
 
 // Isolated workers without a deployed lease remain explicitly unqualified. Never backfill this into the registry.
 const processSubmitOwner = randomUUID();
@@ -34,8 +35,31 @@ export class SqliteAgentBindings extends SqliteRunAggregate implements AgentBind
       executionOwner.assertRegistered(db);
     }
   }
-  bind(runId: string, input: AgentBinding, claim?: Claim): void {
+  private assertReservationIdentity(binding: AgentBinding, installationId?: string): void {
+    if (installationId !== undefined && (!isNativeSessionIdentity(installationId) || !isNativeSessionIdentity(binding.sessionId))) {
+      throw new AgentBindingError("Invalid paired native session identity");
+    }
+  }
+  private assertNewNativeIdentity(binding: AgentBinding, installationId?: string): void {
+    const sessionId = binding.sessionId;
+    if (isManagedNativeSessionId(sessionId)) return;
+    // An untouched legacy admission can have allocated a bare UUID without recording a binding.
+    // It stays unpaired; a bare UUID is disjoint from the standalone OpenCode namespace.
+    if (installationId === undefined && (this.executionOwner === undefined || isLegacyManagedNativeSessionId(sessionId))) return;
+    throw new AgentBindingError("New managed session identity must use the reserved UUID namespace");
+  }
+  private assertSameReservation(runId: string, saved: AgentBinding, binding: AgentBinding, installationId?: string): void {
+    const pairing = this.db.query<{installation_id:string|null},[string]>(
+      "SELECT installation_id FROM agent_bindings WHERE run_id=?").get(runId);
+    if (!sameBinding(saved,binding) || pairing?.installation_id !== (installationId ?? null)) {
+      throw new AgentBindingError("Agent binding is immutable");
+    }
+  }
+
+  /** installationId is supplied by a trusted paired adapter, not by a run or tool request. */
+  bind(runId: string, input: AgentBinding, claim?: Claim, installationId?: string): void {
     const binding = normalizeBinding(input);
+    this.assertReservationIdentity(binding,installationId);
     const valid = this.transaction("bind agent",runId,() => {
       assertRunNotRestoreFenced(this.db,runId);
       const run = this.loadRun(runId);
@@ -46,6 +70,9 @@ export class SqliteAgentBindings extends SqliteRunAggregate implements AgentBind
         throw new AgentBindingError("Binding must match the admitted Export transport and native identity");
       }
       const workflow = readNativeWorkflowPolicy(this.db,runId);
+      if (installationId !== undefined && binding.exportAgent === undefined && workflow === null) {
+        throw new AgentBindingError("Paired reservation requires an admitted native workflow");
+      }
       if (binding.workflowAgent !== workflow?.agent ||
           (workflow !== null && (binding.sessionId !== run.sessionId || protocolJson(binding.permissions) !== workflow.permissionsJson))) {
         throw new AgentBindingError("Binding must match the admitted native workflow policy and identity");
@@ -60,14 +87,15 @@ export class SqliteAgentBindings extends SqliteRunAggregate implements AgentBind
       if (!this.contextValid(run,this.visibility())) { this.finalInterrupt(run,"context-invalidated"); return false; }
       const saved = this.get(runId);
       if (saved) {
-        if (!sameBinding(saved,binding)) throw new AgentBindingError("Agent binding is immutable");
+        this.assertSameReservation(runId,saved,binding,installationId);
         return true;
       }
+      this.assertNewNativeIdentity(binding,installationId);
       const step = this.currentStep(runId);
       if (run.status !== "queued" || step.position !== 0 || step.state !== "prepared" || run.nativeState !== "unknown") throw new AgentBindingError("Cannot infer a new binding for an already submitted run");
-      this.db.run(`INSERT INTO agent_bindings (run_id,session_id,service_url,directory,model_json,permissions_json,protocol_version,execution_owner_id)
-        VALUES (?,?,?,?,?,?,?,?)`,[runId,binding.sessionId,binding.serviceUrl,binding.location.directory,protocolJson(binding.model),protocolJson(binding.permissions),binding.protocolVersion,
-           run.kind === "search" ? this.executionOwner?.id ?? null : null]);
+      this.db.run(`INSERT INTO agent_bindings (run_id,session_id,service_url,directory,model_json,permissions_json,protocol_version,execution_owner_id,installation_id)
+        VALUES (?,?,?,?,?,?,?,?,?)`,[runId,binding.sessionId,binding.serviceUrl,binding.location.directory,protocolJson(binding.model),protocolJson(binding.permissions),binding.protocolVersion,
+           run.kind === "search" ? this.executionOwner?.id ?? null : null,installationId ?? null]);
       this.logger.info("[agent] native binding applied in transaction",{runId,kind:run.kind,nativeTools:allowsNativeTools(binding)});
       return true;
     });
@@ -75,6 +103,9 @@ export class SqliteAgentBindings extends SqliteRunAggregate implements AgentBind
   }
   get(runId: string): AgentBinding | null {
     return readAgentBinding(this.db,runId);
+  }
+  installation(runId: string): string | null {
+    return this.db.query<{id:string|null},[string]>("SELECT installation_id AS id FROM agent_bindings WHERE run_id=?").get(runId)?.id ?? null;
   }
   cancellationJournal(runId: string, prompt: PersistedPrompt): OrdinaryCancellationJournal {
     this.executionOwner?.assertHeld();
@@ -113,19 +144,21 @@ export class SqliteAgentBindings extends SqliteRunAggregate implements AgentBind
     throw new RunFenceError("Import prompt history differs from persisted input");
   }
   /** Trusted preparation path, not a caller-selected mode on ordinary bind(). No native call occurs here. */
-  bindImport(claim: Claim, input: AgentBinding): void {
+  bindImport(claim: Claim, input: AgentBinding, installationId?: string): void {
     const binding=normalizeBinding(input);
+    this.assertReservationIdentity(binding,installationId);
     this.transaction("bind import agent",claim.runId,() => {
       const {run,step}=this.importStep(claim);
       assertBindingPermissions(run.kind,binding);
       const saved=this.get(run.id);
       if (saved) {
-        if (!sameBinding(saved,binding)) throw new AgentBindingError("Agent binding is immutable");
+        this.assertSameReservation(run.id,saved,binding,installationId);
         return;
       }
+      this.assertNewNativeIdentity(binding,installationId);
       if (run.status!=="queued" || step.state!=="prepared" || step.nativeState!=="unknown") throw new RunFenceError("Import binding requires a never-submitted initial step");
-      this.db.run(`INSERT INTO agent_bindings(run_id,session_id,service_url,directory,model_json,permissions_json,protocol_version)
-        VALUES (?,?,?,?,?,?,?)`,[run.id,binding.sessionId,binding.serviceUrl,binding.location.directory,protocolJson(binding.model),protocolJson(binding.permissions),binding.protocolVersion]);
+      this.db.run(`INSERT INTO agent_bindings(run_id,session_id,service_url,directory,model_json,permissions_json,protocol_version,installation_id)
+        VALUES (?,?,?,?,?,?,?,?)`,[run.id,binding.sessionId,binding.serviceUrl,binding.location.directory,protocolJson(binding.model),protocolJson(binding.permissions),binding.protocolVersion,installationId ?? null]);
       this.logger.info("[import] native binding retained",{runId:run.id,sessionId:binding.sessionId});
     });
   }
@@ -231,7 +264,8 @@ export class SqliteAgentBindings extends SqliteRunAggregate implements AgentBind
         }));
       } else if (phase === "submit") {
         if (run.status !== "queued" || this.currentStep(run.id).state !== "prepared") throw new AgentUncertainError("Native attempt is already recorded; observe it instead of resubmitting");
-        if (exportAgentForRun(this.db,run.id) !== undefined && !this.db.query("SELECT 1 FROM export_tool_runs WHERE run_id=? AND protected=1").get(run.id)) {
+        if (exportAgentForRun(this.db,run.id) !== undefined && this.installation(run.id) === null &&
+            !this.db.query("SELECT 1 FROM export_tool_runs WHERE run_id=? AND protected=1").get(run.id)) {
           throw new RunFenceError("Native Export requires durable protection acknowledgment");
         }
         if (run.kind === "weave" && !weaveDispatchAllowed(this.db,run.id)) throw new RunFenceError("Subject weave dispatch is postponed");

@@ -80,7 +80,9 @@ export function searchNativePublicationOwner(db: Database, claim: Claim, promptI
       !["submitting","running","uncertain"].includes(status)) throw new RunFenceError("Authorized current native Search prompt required");
   const protectedBinding = db.query(`SELECT 1 FROM native_workflow_tool_runs t JOIN agent_bindings b
     ON b.run_id=t.run_id AND b.permissions_json=t.permissions_json WHERE t.run_id=CAST(? AS TEXT)
-    AND t.agent=? AND t.version=1 AND t.protected=1 AND t.operator_tools=0 AND t.initial_thought_ids_json='[]'`)
+    AND t.agent=? AND t.version=1 AND t.operator_tools=0 AND t.initial_thought_ids_json='[]'
+    AND ((t.protected=1 AND b.installation_id IS NULL) OR (t.protected=0 AND EXISTS
+      (SELECT 1 FROM native_session_ownership o WHERE o.installation_id=b.installation_id AND o.session_id=b.session_id)))`)
     .get(text(owner.runId),nativeWorkflowAgents.search);
   if (!protectedBinding) throw new RunFenceError("Protected native Search binding required");
   return owner;

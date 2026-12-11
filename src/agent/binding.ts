@@ -14,6 +14,7 @@ export interface AgentBinding {
   readonly sessionId: string;
   readonly serviceUrl: string;
   readonly location: { readonly directory: string };
+  /** Required by the stored format; only legacy/guarded transports use it to select or verify a native model. */
   readonly model: ModelRef;
   readonly permissions: readonly { readonly action: string; readonly resource: string; readonly effect: "allow" | "deny" }[];
   readonly protocolVersion: 1;
@@ -32,6 +33,7 @@ export function allowsNativeTools(binding: Pick<AgentBinding,"permissions" | "wo
 export const managedToolAgent = (binding: AgentBinding): string | undefined => binding.workflowAgent ?? binding.exportAgent;
 export const managedToolProtocol = (binding: AgentBinding): string | undefined =>
   binding.workflowAgent ? nativeWorkflowProtocol : binding.exportAgent ? exportToolProtocol : undefined;
+export const pairedNativeProtocol = "session-tools-v1";
 export const workflowBindingToolNames = (permissions: AgentBinding["permissions"]): readonly string[] =>
   permissions.filter(rule => rule.effect === "allow" && nativeWorkflowToolName(rule.action)).map(rule => rule.action);
 
@@ -104,7 +106,7 @@ export function sameModel(left: ModelRef, right: ModelRef): boolean {
 }
 
 /** Shared owned-session identity. Cancellation may use this without adopting drifted execution settings. */
-export function assertNativeSessionOwner(runId: string, binding: AgentBinding, session: NativeSession): void {
+export function assertNativeSessionOwner(runId: string, binding: AgentBinding, session: NativeSession, paired = false): void {
   const {owner,runId:ownerRun,protocolVersion,transport} = session.metadata;
   if ((session.id && session.id !== binding.sessionId) || (owner !== undefined && owner !== "thoughtloom") ||
       (ownerRun !== undefined && ownerRun !== runId) || (protocolVersion !== undefined && protocolVersion !== "1")) {
@@ -112,29 +114,31 @@ export function assertNativeSessionOwner(runId: string, binding: AgentBinding, s
   }
   if (!session.id || owner === undefined || ownerRun === undefined || protocolVersion === undefined) throw new AgentUncertainError("Native session ownership is incomplete");
   const agent = managedToolAgent(binding);
-  if (agent !== undefined && (transport !== managedToolProtocol(binding) || session.unsafe ||
-      session.agent !== agent || session.location?.directory !== binding.location.directory ||
-      !session.model || !sameModel(binding.model,session.model) ||
+  if (paired && agent === undefined) throw new AgentBindingError("Paired session requires a saved workflow policy");
+  if (agent !== undefined && (transport !== (paired ? pairedNativeProtocol : managedToolProtocol(binding)) || session.unsafe ||
+      session.location?.directory !== binding.location.directory ||
+      (!paired && (session.agent !== agent || !session.model || !sameModel(binding.model,session.model))) ||
       protocolJson(session.permissions) !== protocolJson(binding.permissions))) {
-    throw new AgentBindingError("Native session does not match its saved agent, guard location, model, or tool policy");
+    throw new AgentBindingError("Native session does not match its saved workflow binding");
   }
 }
 
 /** Ownership and the saved deny policy are required; mutable native execution settings are not identity. */
-export function assertNativeSessionBinding(runId: string, binding: AgentBinding, session: NativeSession): void {
-  assertNativeSessionOwner(runId,binding,session);
+export function assertNativeSessionBinding(runId: string, binding: AgentBinding, session: NativeSession, paired = false): void {
+  assertNativeSessionOwner(runId,binding,session,paired);
   if (binding.exportAgent === undefined && !allowsNativeTools(binding) && protocolJson(session.permissions) !== protocolJson(binding.permissions)) {
     throw new AgentBindingError("Native session deny policy differs");
   }
 }
 
 /** Search cleanup retains its sealed, stricter cancellation authority. */
-export function assertSearchCleanupSessionBinding(runId: string, binding: AgentBinding, session: NativeSession): void {
-  assertNativeSessionOwner(runId,binding,session);
-  if (session.unsafe || session.location?.directory !== binding.location.directory || !session.model || !sameModel(binding.model,session.model) ||
+export function assertSearchCleanupSessionBinding(runId: string, binding: AgentBinding, session: NativeSession, paired = false): void {
+  assertNativeSessionOwner(runId,binding,session,paired);
+  if (session.unsafe || session.location?.directory !== binding.location.directory ||
+      (!paired && (!session.model || !sameModel(binding.model,session.model))) ||
       protocolJson(session.permissions) !== protocolJson(binding.permissions) ||
       protocolJson(session.metadata) !== protocolJson({owner:"thoughtloom",runId,protocolVersion:"1",
-        ...(binding.workflowAgent === undefined ? {} : {transport:nativeWorkflowProtocol})})) {
+         ...(binding.workflowAgent === undefined ? {} : {transport:paired ? pairedNativeProtocol : nativeWorkflowProtocol})})) {
     throw new AgentBindingError("Native session does not match its owned binding");
   }
 }

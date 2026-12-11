@@ -146,6 +146,40 @@ function ownedRows(db: Database, id: string) {
   return ownedTables.map(table => [table, db.query(`SELECT * FROM ${table} WHERE ${table === "runs" ? "id" : "run_id"}=? ORDER BY rowid`).all(id)]);
 }
 
+test("a reserved native session remains owned after its completed export is deleted", () => {
+  const db = new Database(":memory:");
+  try {
+    migrate(db, logger);
+    const f = setup(db), tools = new SqliteExportTools(db, logger);
+    const serviceUrl = "http://127.0.0.1:44999", guard = () => {};
+    const pending = f.exports.admit("user", { request: "Synthetic pending reservation" });
+    const claim = f.service.claim(pending.id);
+    f.steps.prepare(claim, { promptId: pending.promptId, input: "synthetic pending input" });
+    new SqliteAgentBindings(db, logger).bind(pending.id, {
+      sessionId: pending.sessionId, serviceUrl, location: { directory: "/owned/workspace" },
+      model: { providerID: "fixture-provider", id: "fixture-model" }, permissions: exportToolPermissions,
+      protocolVersion: 1, exportAgent: exportToolAgent,
+    }, claim);
+    // No native create or acknowledgment occurred. The reserved ID is already managed.
+    expect(tools.hasSession(pending.sessionId)).toBe(true);
+    expect(tools.dispatch(pending.sessionId, serviceUrl, guard)).toEqual({ state: "prepared" });
+    expect(tools.dispatch(pending.sessionId, "http://127.0.0.1:44998", guard)).toEqual({ state: "inactive" });
+
+    const completed = begin(f);
+    completed.stage("Synthetic completed report.");
+    completed.publish();
+    expect(tools.dispatch(completed.run.sessionId, serviceUrl, guard)).toEqual({ state: "inactive" });
+    f.exports.delete("user", completed.run.id);
+    expect(f.exports.get("user", completed.run.id)).toBeNull();
+    expect(db.query("SELECT 1 FROM agent_bindings WHERE run_id=?").get(completed.run.id)).toBeNull();
+    // Existing recognition seam must not turn an owned session into "unbound"
+    // merely because its run and its private execution records were deleted.
+    expect(tools.hasSession(completed.run.sessionId)).toBe(true);
+    expect(tools.dispatch(completed.run.sessionId, serviceUrl, guard)).toEqual({ state: "inactive" });
+    expect(tools.dispatch("ses_never_owned", serviceUrl, guard)).toEqual({ state: "unbound" });
+  } finally { db.close(); }
+});
+
 test("deleting a completed export removes its local execution and report without changing knowledge or unrelated runs", () => fixture((f, path) => {
   const run = begin(f);
   run.invoke("thoughtloom_read_thought", { id: "human" });

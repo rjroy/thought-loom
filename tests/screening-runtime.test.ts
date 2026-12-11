@@ -13,6 +13,7 @@ import { createLogger, type LogRecord } from "../src/logging";
 import { systemOneScreening } from "../src/agent/system-one-screening";
 import { config as agent, now } from "./agentic-search-capability-fixture";
 import { EvolveNativeClient } from "./fixtures/evolve-native-client";
+import { fixtureUuid } from "./fixtures/managed-session-id";
 
 const user = "owned-user-01234567890123456789012345";
 const ai = "owned-agent-0123456789012345678901234";
@@ -97,7 +98,7 @@ async function runtimeCase(response: "success" | "invalid" | "missing" | "out-of
       }
       let sequence = 0;
       const id = () => `fixture${String(++sequence).padStart(24,"0")}`;
-      const sources = {id,now,sessionId:() => `ses_${id()}`,promptId:() => `msg_${id()}`};
+      const sources = {id,now,sessionId:() => `ses_${fixtureUuid(id())}`,promptId:() => `msg_${id()}`};
       ownedRunId = new SqliteRunOperations(db,sources).admitWeave("user",{subjectId:"subject",triggerId:"owned-screen"}).id;
       // Preserve this transport test's single owned weave by sealing the date through actual review admission and Stop.
       const batch = new SqliteDailyReviews(db,sources).admitDueBatch("2031-01-01T12:00:00.000Z",true);

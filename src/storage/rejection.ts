@@ -37,6 +37,23 @@ function sourcesByOwner(rows: { ownerId: string; sourceId: string }[]): Map<stri
 export class SqliteRejectionRepository implements RejectionRepository {
   constructor(private readonly db: Database, private readonly logger: Logger = createLogger()) {}
 
+  thought(id: string): Pick<RejectionSnapshot,"thoughts" | "rejectedThoughtIds"> {
+    return boundary(this.logger,"thought",() => this.db.transaction(() => {
+      const key = new TextEncoder().encode(id);
+      const row = this.db.query<{id:string;parentId:string | null},[Uint8Array]>(`
+        SELECT t.id,t.text,m.title,m.title_author AS titleAuthor,t.author,t.kind,t.created_at AS createdAt,t.origin,t.parent_id AS parentId
+        FROM thoughts t JOIN thought_titles m ON m.thought_id=t.id WHERE t.id=CAST(? AS TEXT)`).get(key);
+      if (!row) return {thoughts:[],rejectedThoughtIds:[]};
+      const sourceIds = this.db.query<{id:string},[Uint8Array]>(`
+        SELECT source_id AS id FROM thought_sources WHERE thought_id=CAST(? AS TEXT) ORDER BY position`).all(key).map(item => item.id);
+      const rejectedThoughtIds = this.db.query<{id:string},[Uint8Array]>(`
+        SELECT thought_id AS id FROM rejected_thoughts
+        WHERE thought_id IN (CAST(?1 AS TEXT), (SELECT parent_id FROM thoughts WHERE id=CAST(?1 AS TEXT)))
+          OR thought_id IN (SELECT source_id FROM thought_sources WHERE thought_id=CAST(?1 AS TEXT))`).all(key).map(item => item.id);
+      return {thoughts:storedThoughts(this.db,[{...row,sourceIds}]),rejectedThoughtIds};
+    })());
+  }
+
   neighborhood(scope: ReadScope, id: string, limit: number, after?: NeighborhoodPosition): NeighborhoodRows | null {
     return boundary(this.logger, "neighborhood", () => this.db.transaction(() => {
       const visible = scope.mode === "normal";

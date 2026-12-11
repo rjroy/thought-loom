@@ -5,6 +5,7 @@ import { localRunStoppedSql } from "./local-work-stop-fence";
 
 export function migrateExportTools(db: Database): void {
   db.exec(`
+    DROP TRIGGER IF EXISTS export_tool_step_submit;
     CREATE TABLE IF NOT EXISTS export_tool_runs (
       run_id TEXT PRIMARY KEY NOT NULL REFERENCES export_intents(run_id),
       version INTEGER NOT NULL CHECK(version=1),
@@ -50,11 +51,12 @@ export function migrateExportTools(db: Database): void {
     WHEN EXISTS(SELECT 1 FROM export_tool_runs WHERE run_id=NEW.run_id) AND
       (NEW.permissions_json!='${exportToolPermissionsJson}' OR NEW.session_id!=(SELECT session_id FROM runs WHERE id=NEW.run_id))
     BEGIN SELECT RAISE(ABORT,'native Export binding requires its exact tool policy and root session'); END;
-    CREATE TRIGGER IF NOT EXISTS export_tool_run_identity BEFORE UPDATE ON export_tool_runs
+    DROP TRIGGER IF EXISTS export_tool_run_identity;
+    CREATE TRIGGER export_tool_run_identity BEFORE UPDATE ON export_tool_runs
     WHEN OLD.rowid IS NOT NEW.rowid OR OLD.run_id IS NOT NEW.run_id OR OLD.version IS NOT NEW.version
       OR OLD.agent IS NOT NEW.agent OR OLD.protected!=0 OR NEW.protected!=1
       OR NOT EXISTS (SELECT 1 FROM runs r JOIN run_steps s ON s.run_id=r.id JOIN agent_bindings b ON b.run_id=r.id
-        WHERE r.id=NEW.run_id AND r.status='queued' AND r.session_id=b.session_id
+        WHERE r.id=NEW.run_id AND r.status='queued' AND r.session_id=b.session_id AND b.installation_id IS NULL
           AND s.position=0 AND s.state='prepared' AND s.input IS NOT NULL)
     BEGIN SELECT RAISE(ABORT,'native Export protection requires a prepared binding'); END;
     CREATE TRIGGER IF NOT EXISTS export_tool_step_identity BEFORE INSERT ON run_steps
@@ -67,6 +69,7 @@ export function migrateExportTools(db: Database): void {
     CREATE TRIGGER IF NOT EXISTS export_tool_step_submit BEFORE UPDATE OF state ON run_steps
     WHEN OLD.state='prepared' AND NEW.state='submitting'
       AND EXISTS(SELECT 1 FROM export_tool_runs WHERE run_id=NEW.run_id AND protected!=1)
+      AND NOT EXISTS(SELECT 1 FROM agent_bindings WHERE run_id=NEW.run_id AND installation_id IS NOT NULL)
     BEGIN SELECT RAISE(ABORT,'native Export requires protection before submitted intent'); END;
     CREATE TRIGGER IF NOT EXISTS export_tool_request_authority BEFORE INSERT ON export_tool_requests
     WHEN NOT EXISTS (SELECT 1 FROM export_tool_runs t JOIN runs r ON r.id=t.run_id
@@ -89,7 +92,12 @@ export function migrateExportTools(db: Database): void {
       SELECT 1 FROM run_steps s WHERE s.run_id=NEW.run_id AND s.prompt_id=NEW.prompt_id AND s.state='completed'
       AND ((NOT EXISTS(SELECT 1 FROM export_tool_runs t WHERE t.run_id=s.run_id) AND json_extract(s.envelope_json,'$.kind')='report')
         OR EXISTS(SELECT 1 FROM export_tool_runs t JOIN export_tool_receipts c ON c.run_id=t.run_id
-          WHERE t.run_id=s.run_id AND t.protected=1 AND s.position=0 AND c.report_json IS NOT NULL)))
+           WHERE t.run_id=s.run_id AND t.protected=1 AND s.position=0 AND c.report_json IS NOT NULL)
+          OR EXISTS(SELECT 1 FROM native_session_actions a JOIN export_tool_runs t ON t.run_id=a.run_id
+            JOIN agent_bindings b ON b.run_id=t.run_id
+            JOIN native_session_ownership o ON o.installation_id=b.installation_id AND o.session_id=b.session_id
+            WHERE a.run_id=s.run_id AND s.position=0 AND s.native_state='completed' AND t.protected=0
+              AND a.tool='thoughtloom_submit_report' AND a.publication_json IS NOT NULL)))
     BEGIN SELECT RAISE(ABORT,'export report requires its completed report step'); END;
   `);
   for (const table of ["export_tool_requests", "export_tool_receipts"] as const) {

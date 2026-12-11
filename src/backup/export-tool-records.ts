@@ -27,6 +27,14 @@ export function validateExportToolBytes(snapshot: SqlSnapshot, {text,integer,tab
   const steps = new Map<string,RawRow>(), leases = new Map<string,{runId:string;context:ReturnType<typeof exportModelContext>;toolsEnabled:boolean}>();
   const leaseRows = new Map<string,RawRow>(), byOccurrence = new Map<string,RawRow>(), stages = new Map<string,RawRow>();
   const messageOwners = new Map<string,string>();
+  const paired = new Set([...bindings].filter(([,row]) => row.values.installation_id?.storage === "text").map(([id]) => id));
+  const pairedActions = new Map<string,RawRow[]>();
+  for (const row of snapshot.tables.find(item => item.shape.name === "native_session_actions")?.rows ?? []) {
+    const id = text(row,"run_id");
+    if (!modeIds.has(id)) continue;
+    const actions = pairedActions.get(id) ?? [];
+    actions.push(row); pairedActions.set(id,actions);
+  }
   const nullable = (row: RawRow, column: string) => row.values[column]?.storage === "null" ? null : text(row,column);
   const fullReads = new Set(table(snapshot,"run_context").rows.filter(row => text(row,"kind") === "thought" && integer(row,"full_read") === 1n)
     .map(row => pair(text(row,"run_id"),text(row,"ref_id"))));
@@ -46,7 +54,8 @@ export function validateExportToolBytes(snapshot: SqlSnapshot, {text,integer,tab
         (binding === undefined || (text(binding,"session_id") === text(run,"session_id") &&
           integer(binding,"protocol_version") === 1n && text(binding,"permissions_json") === exportToolPermissionsJson)),"inconsistent-source");
       const protectedSession = integer(row,"protected");
-      check((protectedSession === 0n || (protectedSession === 1n && binding !== undefined && nullable(step,"input") !== null)) &&
+      check(paired.has(id) ? protectedSession === 0n :
+        (protectedSession === 0n || (protectedSession === 1n && binding !== undefined && nullable(step,"input") !== null)) &&
         (protectedSession === 1n || text(step,"state") === "prepared"),"inconsistent-source");
       check((text(run,"status") === "completed") === reports.has(id),"inconsistent-source");
     }
@@ -99,6 +108,34 @@ export function validateExportToolBytes(snapshot: SqlSnapshot, {text,integer,tab
       }
     }
     for (const runId of modeIds) {
+      if (paired.has(runId)) {
+        const published = reports.get(runId), step = steps.get(runId), evidence = new Set<string>();
+        let report: ReturnType<typeof exportToolReport> | undefined;
+        for (const action of (pairedActions.get(runId) ?? []).sort((a,b) => Number(integer(a,"ordinal")-integer(b,"ordinal")))) {
+          const tool = text(action,"tool"), args = JSON.parse(text(action,"arguments_json"));
+          const thoughtId = nullable(action,"thought_id"), stage = nullable(action,"publication_json");
+          check(!report,"inconsistent-source");
+          if (tool === "thoughtloom_submit_report") {
+            report = exportToolReport(args);
+            check(thoughtId === null && stage === protocolJson(report) &&
+              nullable(action,"result_json") === exportReportStagedContent && report.sourceThoughtIds.every(id => evidence.has(id)),"inconsistent-source");
+          } else {
+            check(tool === "thoughtloom_read_thought" && thoughtId !== null && stage === null && nullable(action,"result_json") === null &&
+              thoughts.has(thoughtId) && fullReads.has(pair(runId,thoughtId)),"inconsistent-source");
+            const request = exportRead(tool,args);
+            check(request.capability === "readThought" && request.arguments.id === thoughtId,"inconsistent-source");
+            evidence.add(thoughtId);
+          }
+        }
+        if (published) {
+          check(report !== undefined && step !== undefined && text(step,"state") === "completed" && text(step,"native_state") === "completed" &&
+            text(step,"prompt_id") === text(published,"prompt_id"),"inconsistent-source");
+          const sources = exportSources(JSON.parse(text(published,"sources_json")));
+          check(protocolJson(sources.map(source => source.id)) === protocolJson(report.sourceThoughtIds) &&
+            renderExportReport(report.markdown,sources) === text(published,"markdown"),"inconsistent-source");
+        }
+        continue;
+      }
       const stage = stages.get(runId), published = reports.get(runId), step = steps.get(runId);
       if (published) check(stage !== undefined && step !== undefined && text(step,"state") === "completed" && text(step,"prompt_id") === text(published,"prompt_id"),"inconsistent-source");
       if (!stage) continue;

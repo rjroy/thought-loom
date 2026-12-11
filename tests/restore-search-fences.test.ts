@@ -10,6 +10,7 @@ import { SqliteSearchCleanup } from "../src/storage/search-cleanup";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
 import { knowledge, logger, now, setup } from "./agentic-search-capability-fixture";
 import { NativeSearchClient, nativeReply, nativeSearchConfig, nativeSearchService } from "./agentic-search-native-client";
+import { searchFixtureIds } from "./fixtures/managed-session-id";
 
 const clock = { at: "2030-01-01T12:00:00Z", timeZone: "UTC" };
 function fence(db: Database, kind: "run" | "composer", id: string): void {
@@ -48,7 +49,7 @@ function cleanup(db: Database, runId: string): unknown {
 
 test("a fenced active composer cannot authorize a turn with its still-valid token; fresh work and history remain available", async () => {
   await fixture(async (db, store, _worker, _client, id) => {
-    const sessions = store.searchSessions({ id, now, logger });
+    const sessions = store.searchSessions({ id:searchFixtureIds(id), now, logger });
     const session = sessions.create("user", "saved", {}).session;
     const old = sessions.openComposer("user", session.id);
     const input = { text: "old question", startingThoughtIds: [], requestClock: clock, composerId: old.composerId, contextToken: old.contextToken };

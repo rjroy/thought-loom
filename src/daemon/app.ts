@@ -30,7 +30,8 @@ import { createBackgroundWorkRoutes } from "./background-work-routes";
 import type { LocalStopController } from "../domain/local-work-stop";
 import { EvolveConflictError, EvolveNotFoundError, EvolvePageSizeError, type EvolveSessions } from "../domain/evolve-sessions";
 import { createEvolveSessionRoutes } from "./evolve-session-routes";
-import { createExportToolRoutes, exportCallbackPath, exportToolPrefix, isExportCallbackPath, type ExportToolCallbacks } from "./export-tool-routes";
+import { createExportToolRoutes, createSessionToolRoutes, exportCallbackPath, exportToolPrefix, isExportCallbackPath,
+  type ExportToolCallbacks, type SessionToolAccess } from "./export-tool-routes";
 
 export interface BoundaryEvent {
   readonly phase: "attempt" | "outcome";
@@ -55,6 +56,7 @@ export interface AppOptions {
   readonly simpleExport?: SimpleExportService;
   readonly exportHistory?: ExportHistoryService;
   readonly exportToolCallbacks?: ExportToolCallbacks;
+  readonly sessionToolAccess?: SessionToolAccess;
   readonly backgroundWork?: BackgroundWorkRepository;
   readonly localStops?:LocalStopController;
   readonly diagnostics?: Logger;
@@ -146,7 +148,10 @@ export function createApp(options: AppOptions): Hono<AppEnv> {
     throw new Error("Invalid credentials configuration");
   }
   const callback = options.exportToolCallbacks;
-  if (callback && (!callback.token.trim() || callback.token === credentials.user || callback.token === credentials.ai)) throw new Error("Invalid callback credential configuration");
+  const sessionAccess = options.sessionToolAccess;
+  const callbackTokens = [callback?.token,sessionAccess?.callbackToken,sessionAccess?.standaloneToken].filter(token => token !== undefined);
+  if (callbackTokens.some(token => !token.trim() || token === credentials.user || token === credentials.ai) ||
+      new Set(callbackTokens).size !== callbackTokens.length) throw new Error("Invalid callback credential configuration");
   const app = new Hono<AppEnv>();
   const browseSecret = randomBytes(32);
   const browseSign = (value: string) => createHmac("sha256", browseSecret).update(value).digest();
@@ -200,7 +205,7 @@ export function createApp(options: AppOptions): Hono<AppEnv> {
     logger({ phase: "attempt", ...event });
     try {
       if (privateCallback) {
-        if (!callback) { c.res = c.json({error:"Unauthorized"},401); return; }
+        if (!callback && !sessionAccess) { c.res = c.json({error:"Unauthorized"},401); return; }
         await next(); return;
       }
       const auth = c.req.header("authorization");
@@ -213,6 +218,7 @@ export function createApp(options: AppOptions): Hono<AppEnv> {
     }
   });
 
+  if (sessionAccess) app.route(exportToolPrefix,createSessionToolRoutes(sessionAccess));
   if (callback) app.route(exportToolPrefix,createExportToolRoutes(callback));
   if (options.imports) app.route("/",createMarkdownImportRoutes(options.imports.commands,options.imports.inspection,options.imports.maxBytes));
   if (options.backgroundWork) app.route("/",createBackgroundWorkRoutes(options.backgroundWork,options.localStops));

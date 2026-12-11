@@ -87,8 +87,10 @@ test("manifest decoding requires the complete canonical inventory and exact type
   expect(logical11.map(table => table.name)).toEqual([...logical9,"evolve_sessions","evolve_turns","evolve_saves","evolve_turn_history"].sort());
   const logical12 = shapesForSchema("thoughtloom-logical-12").map(table => table.name);
   expect(logical12).toEqual([...logical11.map(table => table.name),"export_tool_receipts","export_tool_requests","export_tool_runs"].sort());
+  const logical13 = shapesForSchema("thoughtloom-logical-13").map(table => table.name);
+  expect(logical13).toEqual([...logical12,"native_workflow_tool_receipts","native_workflow_tool_requests","native_workflow_tool_runs","search_discovery_native_origins"].sort());
   const current = backupTableShapes.map(table => table.name);
-  expect(current).toEqual([...logical12,"native_workflow_tool_receipts","native_workflow_tool_requests","native_workflow_tool_runs","search_discovery_native_origins"].sort());
+  expect(current).toEqual([...logical13,"native_session_ownership","native_session_actions","search_discovery_session_origins"].sort());
   const oldTurn = logical10.find(table => table.name === "evolve_turns");
   const currentTurn = backupTableShapes.find(table => table.name === "evolve_turns");
   if (!oldTurn || !currentTurn) throw new Error("Missing Evolve turn inventory");
@@ -135,9 +137,12 @@ test("manifest encoder refuses a complete inventory declared as the other logica
   expect(() => encodeManifest({...common,appSchema:"thoughtloom-logical-2",tables:tableEntries(legacyNames)})).toThrow(BackupFormatError);
   const logical11Names = shapesForSchema("thoughtloom-logical-11").map(table => table.name);
   const logical12Names = shapesForSchema("thoughtloom-logical-12").map(table => table.name);
-  const logical13Names = backupTableShapes.map(table => table.name);
+  const logical13Names = shapesForSchema("thoughtloom-logical-13").map(table => table.name);
+  const logical14Names = backupTableShapes.map(table => table.name);
   expect(() => encodeManifest({...common,appSchema:"thoughtloom-logical-11",tables:tableEntries(logical12Names)})).toThrow(BackupFormatError);
   expect(() => encodeManifest({...common,appSchema:"thoughtloom-logical-12",tables:tableEntries(logical11Names)})).toThrow(BackupFormatError);
   expect(() => encodeManifest({...common,appSchema:"thoughtloom-logical-12",tables:tableEntries(logical13Names)})).toThrow(BackupFormatError);
   expect(() => encodeManifest({...common,appSchema:"thoughtloom-logical-13",tables:tableEntries(logical12Names)})).toThrow(BackupFormatError);
+  expect(() => encodeManifest({...common,appSchema:"thoughtloom-logical-13",tables:tableEntries(logical14Names)})).toThrow(BackupFormatError);
+  expect(() => encodeManifest({...common,appSchema:"thoughtloom-logical-14",tables:tableEntries(logical13Names)})).toThrow(BackupFormatError);
 });

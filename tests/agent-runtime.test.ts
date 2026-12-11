@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { AgentSessionMissingError, AgentUncertainError } from "../src/agent/errors";
 import { ConfiguredRunWorker } from "../src/agent/configured-worker";
-import { type AgentBinding, type InboxItem, type NativeMessage, type NativeSession, type PublicClient, type ResolvedAgentService } from "../src/agent/opencode-adapter";
+import { resolveAgentService, type AgentBinding, type InboxItem, type NativeMessage, type NativeSession, type PublicClient, type ResolvedAgentService } from "../src/agent/opencode-adapter";
 import type { AgentConfig } from "../src/daemon/agent-config";
 import { startDaemon, type DaemonEvent, type RunningDaemon, type RuntimeDependencies } from "../src/daemon/runtime";
 import { RunService } from "../src/domain/run";
@@ -291,6 +291,62 @@ test("configured but unreachable export remains durable without a fabricated rep
     expect(client.prompts).toEqual([]);
     expect(snapshot(path)).toEqual(before);
   } finally { await bounded(daemon.stop(), "stop"); }
+}));
+
+test("pinned managed attachment fences new and retained paired bindings before client construction", async () => fixture(async dir => {
+  const db = new Database(join(dir,"pinned-managed.sqlite"));
+  let worker: ConfiguredRunWorker | undefined;
+  try {
+    migrate(db);
+    const subjectId = "pinned-subject";
+    new SqliteStore(db).saveThought({id:subjectId,text:"test-owned context",title:"Pinned",author:"user",kind:"captured-original",
+      createdAt:"2031",origin:"fixture",parentId:null,sourceIds:[]});
+    let sequence = 0;
+    const sources = {id:() => `pinned-${++sequence}`,now:() => "2031",sessionId:() => "ses_01234567-89ab-4cde-8f01-23456789abcd"};
+    const run = new SqliteRunOperations(db,sources).admitWeave("user",{subjectId,triggerId:"pinned-trigger"});
+    const bindings = new SqliteAgentBindings(db);
+    const url = "http://127.0.0.1:44991", otherUrl = "http://127.0.0.1:44992", installationId = "fixture-installation";
+    const authorization = `Basic ${btoa("fixture-user:fixture-password")}`;
+    const headers = {authorization};
+    const paired = (url: string, installationId: string): AgentConfig => ({...agent,service:{url,discover:true},
+      nativeTools:{installationId,callbackToken:"fixture-managed-callback"}});
+    const client = new Client(), attachments: ResolvedAgentService[] = [];
+    const create = (config: AgentConfig, resolve: (config: AgentConfig) => Promise<ResolvedAgentService>) =>
+      new ConfiguredRunWorker({db,...sources,config,resolve,client(service) { attachments.push(service); return client; }});
+    const owned = paired(url,installationId);
+    let rejectedSnapshot: ResolvedAgentService | undefined = {url:otherUrl,headers};
+    worker = create(owned,config => {
+      if (rejectedSnapshot) return Promise.resolve(rejectedSnapshot);
+      return resolveAgentService(config,{async discover() { return {url:`${url}/`,headers}; }});
+    });
+    await worker.tick(run.id);
+    rejectedSnapshot = {url,token:secret};
+    await worker.tick(run.id);
+    expect(bindings.get(run.id)).toBeNull();
+    expect(attachments).toEqual([]);
+
+    rejectedSnapshot = undefined;
+    await worker.tick(run.id);
+    const saved = bindings.get(run.id);
+    expect(saved?.serviceUrl).toBe(url);
+    expect(bindings.installation(run.id)).toBe(installationId);
+    expect(JSON.stringify(saved)).not.toContain(authorization);
+    await worker.tick(run.id);
+    expect(attachments).toEqual([{url,headers}]);
+    expect(client.sessions.get(run.sessionId)?.metadata.transport).toBe("session-tools-v1");
+    expect(client.prompts).toEqual([]);
+
+    for (const [nextUrl,nextInstallation] of [[otherUrl,installationId],[url,"different-installation"]]) {
+      await worker.drain();
+      worker = create(paired(nextUrl,nextInstallation),config =>
+        resolveAgentService(config,{async discover() { return {url:nextUrl,headers}; }}));
+      await worker.tick(run.id);
+      expect(attachments).toEqual([{url,headers}]);
+      expect(bindings.get(run.id)).toEqual(saved);
+      expect(bindings.installation(run.id)).toBe(installationId);
+      expect(client.prompts).toEqual([]);
+    }
+  } finally { try { await worker?.drain(); } finally { db.close(); } }
 }));
 
 test("a failed pre-dispatch history read retries the same persisted prompt without becoming uncertain", async () => fixture(async dir => {

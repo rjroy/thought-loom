@@ -18,6 +18,7 @@ import { SqliteRunRepository } from "../src/storage/run";
 import { SqliteScheduledTitles } from "../src/storage/title-scheduling";
 import { migrate } from "../src/storage/sqlite";
 import { dailyReviewFixture, reviewPolicy, type DailyReviewFixture } from "./fixtures/daily-review";
+import { projectLegacyBinding } from "./fixtures/legacy-backup-binding";
 
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const restoredAt = "2032-01-01T00:00:00.000Z";
@@ -50,7 +51,7 @@ async function owned(action: (fixture: BackupFixture) => Promise<void>, reviews 
 
 test("current capture/recovery/installation preserve successful review metadata and seal without reviving incomplete work", async () => owned(async f => {
   const manifest = decodeManifest(await readFile(join(f.snapshot,"manifest.json")));
-  expect(manifest.appSchema).toBe("thoughtloom-logical-13");
+  expect(manifest.appSchema).toBe("thoughtloom-logical-14");
   const parent = join(f.dir,"stage"); await mkdir(parent,{mode:0o700});
   const stage = await stageRestoreSnapshot({snapshotDirectory:f.snapshot,stagingParentDirectory:parent,logger:f.sources.logger});
   try {
@@ -144,15 +145,17 @@ test("logical-8 roundtrip preserves legacy and new review protocols and title wo
   expect(reviewRows(f.db)).toEqual(reviewsBeforeMigration);
   const output = join(f.dir,"mixed-output"); await mkdir(output,{mode:0o700});
   const backup = await captureBackup({databasePath:f.path,mediaDirectory:f.media,outputDirectory:output,logger:f.sources.logger});
-  expect(decodeManifest(await readFile(join(backup.snapshotDirectory,"manifest.json"))).appSchema).toBe("thoughtloom-logical-13");
+  expect(decodeManifest(await readFile(join(backup.snapshotDirectory,"manifest.json"))).appSchema).toBe("thoughtloom-logical-14");
   // Logical-8 has the same review/run shapes, but not the logical-9 local-stop table.
   const logical8 = join(f.dir,"projected-logical-8");
   await cp(backup.snapshotDirectory,logical8,{recursive:true,errorOnExist:true});
   const logical8ManifestPath = join(logical8,"manifest.json"), capturedManifest = decodeManifest(await readFile(logical8ManifestPath));
   const logical8Names = new Set(shapesForSchema("thoughtloom-logical-8").map(shape => shape.name));
   for (const entry of capturedManifest.tables) if (!logical8Names.has(entry.name)) await rm(join(logical8,entry.path));
+  const logical8Tables = await Promise.all(capturedManifest.tables.filter(entry => logical8Names.has(entry.name))
+    .map(entry => entry.name === "agent_bindings" ? projectLegacyBinding(logical8,entry,"thoughtloom-logical-8") : entry));
   await writeFile(logical8ManifestPath,encodeManifest({...capturedManifest,appSchema:"thoughtloom-logical-8",
-    tables:capturedManifest.tables.filter(entry => logical8Names.has(entry.name))}),{mode:0o600});
+    tables:logical8Tables}),{mode:0o600});
   const mislabeled = join(f.dir,"mislabeled-logical-7");
   await cp(logical8,mislabeled,{recursive:true,errorOnExist:true});
   const manifestPath = join(mislabeled,"manifest.json"), currentManifest = decodeManifest(await readFile(manifestPath));

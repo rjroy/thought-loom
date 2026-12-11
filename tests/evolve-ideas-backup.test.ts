@@ -11,6 +11,7 @@ import { startDaemon, type RunningDaemon } from "../src/daemon/runtime";
 import { createLogger } from "../src/logging";
 import { ValidationError } from "../src/domain/validation";
 import { SqliteEvolveSessions } from "../src/storage/evolve-sessions";
+import { projectLegacyBinding } from "./fixtures/legacy-backup-binding";
 
 const credentials = { user: "user-0123456789-0123456789-abcdef", ai: "agent-0123456789-0123456789-abcdef" };
 const logger = createLogger("error", () => {});
@@ -56,7 +57,7 @@ test("empty store captures and restores the new complete logical inventory witho
   await owned(async f => {
     const snapshot = await f.capture("empty-output");
     const manifest = decodeManifest(await readFile(join(snapshot, "manifest.json")));
-    expect(manifest.appSchema).toBe("thoughtloom-logical-13");
+    expect(manifest.appSchema).toBe("thoughtloom-logical-14");
     const legacyNames = new Set(shapesForSchema("thoughtloom-logical-10").map(shape => shape.name));
     const added = manifest.tables.filter(table => !legacyNames.has(table.name));
     expect(added.length).toBeGreaterThanOrEqual(2);
@@ -83,7 +84,7 @@ test("captured Evolve session and turn receipt survive restore without a duplica
     const original = await admitted.json() as { receipt: unknown; turn: { id: string } };
     const snapshot = await f.capture("conversation-output");
     const manifest = decodeManifest(await readFile(join(snapshot, "manifest.json")));
-    expect(manifest.appSchema).toBe("thoughtloom-logical-13");
+    expect(manifest.appSchema).toBe("thoughtloom-logical-14");
     const previous = new Set(shapesForSchema("thoughtloom-logical-9").map(shape => shape.name));
     expect(manifest.tables.filter(table => !previous.has(table.name) && Number(table.rowCount) > 0).length).toBeGreaterThanOrEqual(2);
     const restored = await restoreBackup({ snapshotDirectory: snapshot, targetDirectory: join(f.dir, "conversation-target"), restoredAt, logger });
@@ -146,7 +147,7 @@ test("repository accepts and restores 4096 UTF-8 bytes and rejects 4097 before a
   });
 }, 45000);
 
-test.each(["thoughtloom-logical-9","thoughtloom-logical-11","thoughtloom-logical-12"] as const)("frozen %s snapshot restores prior library records into the new store", async appSchema => {
+test.each(["thoughtloom-logical-9","thoughtloom-logical-11","thoughtloom-logical-12","thoughtloom-logical-13"] as const)("frozen %s snapshot restores prior library records into the new store", async appSchema => {
   await owned(async f => {
     const text = `owned prior knowledge for ${appSchema}`;
     const created = await f.request("/thoughts", "POST", { text });
@@ -162,11 +163,15 @@ test.each(["thoughtloom-logical-9","thoughtloom-logical-11","thoughtloom-logical
     // Project frozen records without discarding any populated new table.
     expect(removed.every(table => table.rowCount === "0")).toBe(true);
     if (appSchema === "thoughtloom-logical-11") expect(removed.map(table => table.name))
-      .toEqual(["export_tool_receipts","export_tool_requests","export_tool_runs","native_workflow_tool_receipts","native_workflow_tool_requests","native_workflow_tool_runs","search_discovery_native_origins"]);
+      .toEqual(["export_tool_receipts","export_tool_requests","export_tool_runs","native_session_actions","native_session_ownership","native_workflow_tool_receipts","native_workflow_tool_requests","native_workflow_tool_runs","search_discovery_native_origins","search_discovery_session_origins"]);
     if (appSchema === "thoughtloom-logical-12") expect(removed.map(table => table.name))
-      .toEqual(["native_workflow_tool_receipts","native_workflow_tool_requests","native_workflow_tool_runs","search_discovery_native_origins"]);
+      .toEqual(["native_session_actions","native_session_ownership","native_workflow_tool_receipts","native_workflow_tool_requests","native_workflow_tool_runs","search_discovery_native_origins","search_discovery_session_origins"]);
+    if (appSchema === "thoughtloom-logical-13") expect(removed.map(table => table.name))
+      .toEqual(["native_session_actions","native_session_ownership","search_discovery_session_origins"]);
     for (const entry of removed) await rm(join(legacy, entry.path));
-    const manifest = { ...captured, appSchema, tables: captured.tables.filter(table => names.has(table.name)) };
+    const tables = await Promise.all(captured.tables.filter(table => names.has(table.name))
+      .map(table => table.name === "agent_bindings" ? projectLegacyBinding(legacy,table,appSchema) : table));
+    const manifest = { ...captured, appSchema, tables };
     await writeFile(manifestPath, encodeManifest(manifest), { mode: 0o600 });
     expect(decodeManifest(await readFile(manifestPath))).toEqual(manifest);
     const restored = await restoreBackup({ snapshotDirectory: legacy, targetDirectory: join(f.dir, "legacy-target"), restoredAt, logger });

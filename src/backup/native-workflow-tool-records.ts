@@ -1,10 +1,13 @@
 import { nativeWorkflowAgent, nativeWorkflowArgumentsMaxBytes, nativeWorkflowDigest, nativeWorkflowIdentity, nativeWorkflowModelContext,
-  nativeWorkflowNames, nativeWorkflowOccurrenceKey, nativeWorkflowOperationId, nativeWorkflowPermissions, nativeWorkflowResultMaxBytes,
+  nativeWorkflowFields, nativeWorkflowNames, nativeWorkflowOccurrenceKey, nativeWorkflowOperationId, nativeWorkflowPermissions, nativeWorkflowResultMaxBytes,
   nativeWorkflowToolResponseBody, safeSharedOriginalPath, type NativeWorkflowModelContext } from "../domain/native-workflow-tools";
 import { normalizeBinding, workflowBindingToolNames } from "../agent/binding";
+import { capabilityOperation, parseCapabilityRequest } from "../domain/capability";
 import { parseEnvelope, protocolJson } from "../domain/run-protocol";
 import { record } from "../domain/validation";
 import { searchToolReply } from "../storage/search-tool-actions";
+import { validatePairedActionBytes } from "./native-session-action-records";
+import { searchInputHash } from "../agent/search-cleanup-history";
 import { parseSearchCleanupEvidence } from "../storage/search-cleanup-evidence";
 import { parseSearchCleanupManifest, searchCleanupFocus } from "../storage/search-cleanup-manifest";
 import { check as checkCapture } from "./capture-files";
@@ -33,6 +36,14 @@ export function validateNativeWorkflowBytes(snapshot: SqlSnapshot, records: Reco
   const modes = new Map(markers.rows.map(row => [text(row,"run_id"),row]));
   const runs = new Map(rows("runs").map(row => [text(row,"id"),row]));
   const bindings = new Map(rows("agent_bindings").map(row => [text(row,"run_id"),row]));
+  const paired = new Set([...bindings].filter(([,row]) => row.values.installation_id?.storage === "text").map(([id]) => id));
+  const pairedStages = validatePairedActionBytes(snapshot,records,stageMatches);
+  const scheduledTitles = new Map([...runs].flatMap(([id,row]) => row.values.weave_schedule_kind?.storage === "text" &&
+    text(row,"weave_schedule_kind") === "title-only" && modes.has(id) ? [[id,text(row,"weave_subject_id")] as const] : []));
+  const titleReceipts = new Map(rows("run_operation_receipts").filter(row => scheduledTitles.has(text(row,"run_id")))
+    .map(row => [pair(text(row,"run_id"),text(row,"operation_id")),row]));
+  const titleTools = protocolJson(nativeWorkflowNames(["thoughtloom_title_fill","thoughtloom_complete_weave"]));
+  const titleStageAck = protocolJson({ok:true,status:"staged"});
   const steps = new Map<string,RawRow>();
   const initialWitnesses = new Set(rows("run_context").filter(row => text(row,"kind") === "thought" && integer(row,"full_read") === 1n)
     .map(row => pair(text(row,"run_id"),text(row,"ref_id"))));
@@ -67,8 +78,14 @@ export function validateNativeWorkflowBytes(snapshot: SqlSnapshot, records: Reco
           text(binding,"permissions_json") === permissions)),"inconsistent-source");
       offered.set(id,new Set(tools));
       const protection = integer(mode,"protected"), input = nullable(step,"input"), initial = nullable(mode,"initial_thought_ids_json");
-      check((protection === 1n && binding && input !== null) || (protection === 0n && text(step,"state") === "prepared"),"inconsistent-source");
+      check(paired.has(id) ? protection === 0n : (protection === 1n && binding && input !== null) ||
+        (protection === 0n && text(step,"state") === "prepared"),"inconsistent-source");
       check((initial === null) === (input === null),"inconsistent-source");
+      const titleSubject = scheduledTitles.get(id);
+      if (titleSubject !== undefined) {
+        check(agent === "thoughtloom-weaver" && text(mode,"tools_json") === titleTools &&
+          (initial === null || initial === protocolJson([titleSubject])),"inconsistent-source");
+      }
       if (initial !== null && input !== null) {
         const ids = stringArray(initial);
         check(ids.every(thoughtId => initialWitnesses.has(pair(id,thoughtId))) &&
@@ -108,6 +125,20 @@ export function validateNativeWorkflowBytes(snapshot: SqlSnapshot, records: Reco
       }
       check(disposition === "accepted" && args !== null && content !== null && nativeWorkflowDigest(args) === digest,"inconsistent-source");
       const argumentsObject = canonicalObject(args);
+      if (scheduledTitles.has(id)) {
+        check(evidence === null,"inconsistent-source");
+        if (tool === "thoughtloom_title_fill") {
+          const receipt = titleReceipts.get(pair(id,operation));
+          const expected = capabilityOperation(parseCapabilityRequest({capability:"title-fill",arguments:argumentsObject}));
+          const result = record(JSON.parse(content));
+          check(receipt && expected?.type === "title-fill" && text(receipt,"format") === "native" &&
+            nullable(receipt,"thought_id") === null && text(receipt,"operation_json") === protocolJson(expected) &&
+            text(receipt,"result_json") === content && (result.status === "filled" || result.status === "unchanged") &&
+            content === protocolJson({type:"title-fill",status:result.status}) && publication === null,"inconsistent-source");
+        } else {
+          check(tool === "thoughtloom_complete_weave" && publication !== null && content === titleStageAck,"inconsistent-source");
+        }
+      }
       if (evidence !== null) {
         const {thoughtId,mediaOriginal} = canonicalObject(evidence);
         if (thoughtId !== undefined) {
@@ -144,18 +175,24 @@ export function validateNativeWorkflowBytes(snapshot: SqlSnapshot, records: Reco
       const last = staged.get(text(row,"run_id"));
       check(last === undefined || integer(row,"ordinal") <= integer(last,"ordinal"),"inconsistent-source");
     }
-    for (const row of rows("run_operation_receipts")) if (text(row,"format") === "native") {
+    for (const row of rows("run_operation_receipts")) if (text(row,"format") === "native" && !paired.has(text(row,"run_id"))) {
       const tool = operations.get(text(row,"operation_id"));
       check(tool && text(tool,"run_id") === text(row,"run_id") && text(tool,"disposition") === "accepted" &&
-        text(tool,"content") === text(row,"result_json"),"inconsistent-source");
+        text(tool,"content") === text(row,"result_json") &&
+        (!scheduledTitles.has(text(row,"run_id")) || text(tool,"tool") === "thoughtloom_title_fill"),"inconsistent-source");
     }
     const searchReplies = new Map(rows("search_messages").filter(row => text(row,"role") === "assistant")
       .map(row => [text(row,"run_id"),row]));
     for (const [id,mode] of modes) {
-      const run = runs.get(id), step = steps.get(id), stage = staged.get(id);
+      const run = runs.get(id), step = steps.get(id), stage = paired.has(id) ? pairedStages.get(id) : staged.get(id);
       check(run && step,"inconsistent-source");
       const completed = text(run,"status") === "completed";
       if (completed) check(stage && text(step,"state") === "completed" && text(step,"native_state") === "completed","inconsistent-source");
+      if (scheduledTitles.has(id) && stage) {
+        nativeWorkflowFields(JSON.parse(text(stage,"arguments_json")),["reply"]);
+        check(text(stage,"tool") === "thoughtloom_complete_weave" &&
+          parseEnvelope(text(stage,"publication_json")).kind === "complete","inconsistent-source");
+      }
       if (text(mode,"agent") === "thoughtloom-search") {
         const assistant = searchReplies.get(id);
         check(completed === (assistant !== undefined),"inconsistent-source");
@@ -175,6 +212,10 @@ function validateSearchCleanupSeals(snapshot: SqlSnapshot, {text,bytes,integer,t
   const nullable = (row: RawRow, column: string): string | null => row.values[column].storage === "null" ? null : text(row,column);
   const runs = new Map(rows("runs").map(row => [text(row,"id"),row]));
   const sessions = new Map(rows("search_sessions").map(row => [text(row,"id"),row]));
+  const ownershipRows = snapshot.tables.find(value => value.shape.name === "native_session_ownership")?.rows;
+  const ledger = new Set(ownershipRows?.map(row => pair(text(row,"installation_id"),text(row,"session_id"))));
+  const bindings = new Map(rows("agent_bindings").map(row => [text(row,"run_id"),row]));
+  const steps = new Map(rows("run_steps").map(row => [text(row,"prompt_id"),row]));
   const byRun = new Map<string,RawRow[]>();
   if (nativeInventory) for (const row of rows("native_workflow_tool_receipts")) {
     const id = text(row,"run_id"), history = byRun.get(id) ?? [];
@@ -184,26 +225,40 @@ function validateSearchCleanupSeals(snapshot: SqlSnapshot, {text,bytes,integer,t
     for (const row of rows("search_native_cleanup")) {
       const bindingJson = text(row,"binding_json"), metadata = record(JSON.parse(bindingJson));
       const manifestJson = nullable(row,"prompt_manifest_json");
-      if (metadata.workflowAgent === undefined && (manifestJson === null || record(JSON.parse(manifestJson)).version !== 2)) continue;
+      const version = manifestJson === null ? null : record(JSON.parse(manifestJson)).version;
+      if (metadata.workflowAgent === undefined && version !== 2 && version !== 3) continue;
       check(nativeInventory && manifestJson !== null,"inconsistent-source");
       const binding = normalizeBinding(metadata), manifest = parseSearchCleanupManifest(manifestJson);
       const focus = searchCleanupFocus(manifest), runId = text(row,"run_id"), sessionId = text(row,"session_id");
       const run = runs.get(runId), session = sessions.get(sessionId), state = text(row,"state");
-      check(binding.workflowAgent === "thoughtloom-search" && manifest.version === 2 && protocolJson(binding) === bindingJson &&
+      check(binding.workflowAgent === "thoughtloom-search" && manifest.version !== 1 && protocolJson(binding) === bindingJson &&
         protocolJson(manifest) === manifestJson && manifest.runId === runId && manifest.searchSessionId === sessionId &&
         manifest.nativeSessionId === binding.sessionId && focus.promptId === text(row,"last_prompt_id") &&
         focus.submitOwnerId === nullable(row,"submit_owner") &&
         (row.values.prompt_sha256.storage === "null" ? null : Buffer.from(bytes(row,"prompt_sha256")).toString("hex")) === focus.inputSha256 &&
         session && (run ? text(run,"kind") === "search" && integer(run,"generation") >= BigInt(manifest.fencedGeneration) :
           nullable(session,"deleted_at") !== null),"inconsistent-source");
-      const names = new Set(workflowBindingToolNames(binding.permissions));
-      check(manifest.receiptIdentities.every(item => names.has(item.tool)),"inconsistent-source");
-      if (run) {
-        const identities = (byRun.get(runId) ?? []).sort((a,b) => Number(integer(a,"ordinal")-integer(b,"ordinal")))
-          .map(item => ({messageId:text(item,"message_id"),toolCallId:text(item,"tool_call_id"),tool:text(item,"tool")}));
-        const prefix = identities.slice(0,manifest.receiptIdentities.length);
-        check(protocolJson(manifest.receiptIdentities) === protocolJson(prefix) &&
-          (state === "pending" || identities.length === prefix.length),"inconsistent-source");
+      if (manifest.version === 3) {
+        check(ownershipRows && ledger.has(pair(manifest.installationId,binding.sessionId)),"inconsistent-source");
+        if (run) {
+          const saved = bindings.get(runId), step = steps.get(focus.promptId);
+          check(saved && step && text(step,"run_id") === runId && text(run,"session_id") === binding.sessionId &&
+            nullable(saved,"installation_id") === manifest.installationId && text(saved,"session_id") === binding.sessionId &&
+            text(saved,"service_url") === binding.serviceUrl && text(saved,"directory") === binding.location.directory &&
+            text(saved,"model_json") === protocolJson(binding.model) && text(saved,"permissions_json") === protocolJson(binding.permissions) &&
+            nullable(saved,"execution_owner_id") === manifest.setupOwnerId && nullable(step,"submit_owner") === focus.submitOwnerId &&
+            (step.values.input.storage === "null" ? null : searchInputHash(text(step,"input"))) === focus.inputSha256,"inconsistent-source");
+        }
+      } else {
+        const names = new Set(workflowBindingToolNames(binding.permissions));
+        check(manifest.receiptIdentities.every(item => names.has(item.tool)),"inconsistent-source");
+        if (run) {
+          const identities = (byRun.get(runId) ?? []).sort((a,b) => Number(integer(a,"ordinal")-integer(b,"ordinal")))
+            .map(item => ({messageId:text(item,"message_id"),toolCallId:text(item,"tool_call_id"),tool:text(item,"tool")}));
+          const prefix = identities.slice(0,manifest.receiptIdentities.length);
+          check(protocolJson(manifest.receiptIdentities) === protocolJson(prefix) &&
+            (state === "pending" || identities.length === prefix.length),"inconsistent-source");
+        }
       }
       const evidence = parseSearchCleanupEvidence({runId,sessionId,binding,bindingJson,manifest,manifestJson},nullable(row,"evidence_json"));
       if (state === "settled" && text(row,"admission_state") === "terminal") {

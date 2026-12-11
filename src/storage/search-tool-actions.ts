@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { NativeWorkflowRefusal, nativeWorkflowOperationId, type NativeWorkflowAcceptedResult, type NativeWorkflowActionContext, type NativeWorkflowActions,
-  type NativeWorkflowEffect, type NativeWorkflowPublication, type NativeWorkflowSettlement, type NativeWorkflowSettlementContext } from "../domain/native-workflow-tools";
+  type NativeWorkflowEffect, type NativeWorkflowSettlement, type NativeWorkflowSettlementContext } from "../domain/native-workflow-tools";
 import { RunConflictError, RunFenceError, RunForbiddenError, type Claim, type RunRecord, type RunSources } from "../domain/run";
 import { ProtocolValidationError, protocolJson } from "../domain/run-protocol";
 import { parseSearchCapabilityRequest, searchCapabilityFields, searchCapabilityIds, type SearchCapabilityRequest,
@@ -10,6 +10,7 @@ import type { DiscoveryProposal, DiscoveryReceipt } from "../domain/search-publi
 import { ValidationError, oneOf } from "../domain/validation";
 import { SqliteSearchCapabilityDispatcher, type SearchReadRequest } from "./search-capability";
 import { SqliteSearchPublication, type SearchReplySubmission } from "./search-publication";
+import { sessionActionId } from "./native-session-actions";
 
 const capabilities = {
   thoughtloom_find_thoughts: "findThoughts",
@@ -75,10 +76,12 @@ export class SqliteSearchToolActions implements NativeWorkflowActions {
   }
   invoke(context: NativeWorkflowActionContext, tool: string, args: unknown): NativeWorkflowEffect {
     this.requireEntered(context);
-    const {claim,run,promptId,requestId,operationId,messageId,toolCallId,results} = context;
+    const {claim,run,promptId,authority,operationId,results} = context;
     if (!this.tools(run).includes(tool)) throw new NativeWorkflowRefusal("tool_not_authorized");
-    if (operationId !== nativeWorkflowOperationId(run.id,{sessionId:run.sessionId,promptId,requestId,messageId,toolCallId,tool,arguments:args})) {
-      throw new RunFenceError("Search native operation does not match the owned occurrence");
+    const expected = authority.mode === "session" ? sessionActionId(run.id,tool,args) :
+      nativeWorkflowOperationId(run.id,{sessionId:run.sessionId,promptId,...authority,tool,arguments:args});
+    if (operationId !== expected) {
+      throw new RunFenceError("Search native action identity does not match");
     }
     let input: SearchReplySubmission | SearchCapabilityRequest;
     try { input = tool === searchReplyTool ? searchToolReply(args) : searchToolRequest(tool,args); }
@@ -94,7 +97,9 @@ export class SqliteSearchToolActions implements NativeWorkflowActions {
         return {content:staged,publication:{...input}};
       }
       if (input.capability === "addDiscovery") {
-        const receipt = this.addDiscovery(claim,promptId,input.arguments,deliveredReads(results),operationId);
+        const receipt = authority.mode === "session" ?
+          this.publication.addNativeDiscovery(claim,promptId,input.arguments,deliveredReads(results),operationId,"session") :
+          this.addDiscovery(claim,promptId,input.arguments,deliveredReads(results),operationId);
         return {content:protocolJson(receipt)};
       }
       const result = this.read(claim,promptId,input);
@@ -113,7 +118,7 @@ export class SqliteSearchToolActions implements NativeWorkflowActions {
     if (outcome === "succeeded" && publication !== null) {
       if (!context.staged || publication.tool !== searchReplyTool) throw new RunConflictError("Native submission differs from Search role");
       const reply = searchToolReply(publication.payload);
-      this.finalizeReply(claim,promptId,reply,deliveredReads(publication.results),() => this.confirmStaged(claim.runId,publication));
+      this.finalizeReply(claim,promptId,reply,deliveredReads(publication.results),publication.verify);
       return "completed";
     }
     this.publication.failNativeReply(claim,promptId);
@@ -124,12 +129,5 @@ export class SqliteSearchToolActions implements NativeWorkflowActions {
         run.promptId !== promptId || !["submitting","running","uncertain"].includes(run.status)) {
       throw new RunFenceError("Search native action requires the entered prompt transaction");
     }
-  }
-  private confirmStaged(runId: string, publication: NativeWorkflowPublication): boolean {
-    // The broker establishes terminal history and the lease witnesses. Bind that proof to the unchanged staged row.
-    return this.db.query(`SELECT 1 FROM native_workflow_tool_receipts WHERE run_id=? AND message_id=? AND tool_call_id=?
-      AND request_id=? AND operation_id=? AND ordinal=? AND tool=? AND disposition='accepted' AND publication_json=?`)
-      .get(runId,publication.messageId,publication.toolCallId,publication.requestId,publication.operationId,publication.ordinal,
-        publication.tool,protocolJson(publication.payload)) !== null;
   }
 }

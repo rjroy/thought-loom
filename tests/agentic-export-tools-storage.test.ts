@@ -210,7 +210,7 @@ test("Stop refuses a late authorized occurrence after reopen without erasing an 
       expect(stores.get("user",f.run.id)?.deletionState).toBe("ready");
       expect(stores.report("user",f.run.id)).toBeNull();
       stores.delete("user",f.run.id);
-      expect(tools.dispatch(f.run.sessionId,serviceUrl,guard)).toEqual({state:"unbound"});
+      expect(tools.dispatch(f.run.sessionId,serviceUrl,guard)).toEqual({state:"inactive"});
       for (const table of ["export_tool_runs","export_tool_requests","export_tool_receipts","run_context"]) {
         expect(db.query(`SELECT * FROM ${table} WHERE run_id=?`).all(f.run.id)).toEqual([]);
       }
@@ -295,7 +295,7 @@ test("JSON-escaped NUL in Export Markdown is refused before staging", () => {
   } finally { db.close(); }
 });
 
-test("logical-13 capture retains staged and published receipts but restore fences staged output", async () => {
+test("logical-14 capture retains staged and published receipts but restore fences staged output", async () => {
   const root = await mkdtemp(join("/tmp/opencode","export-tools-backup-"));
   const path = join(root,"owned.sqlite"), outputDirectory = join(root,"backup"), ids = identity();
   try {
@@ -324,7 +324,7 @@ test("logical-13 capture retains staged and published receipts but restore fence
     } finally { reader.close(); }
     const backup = await captureBackup({databasePath:path,mediaDirectory:`${path}.media`,outputDirectory,logger});
     const {appSchema,tables} = decodeManifest(await readFile(join(backup.snapshotDirectory,"manifest.json")));
-    expect(appSchema).toBe("thoughtloom-logical-13");
+    expect(appSchema).toBe("thoughtloom-logical-14");
     expect(tables.filter(item => item.name.startsWith("export_tool_")).map(({name,rowCount}) => [name,rowCount])).toEqual([
       ["export_tool_receipts","4"],["export_tool_requests","4"],["export_tool_runs","2"],
     ]);

@@ -17,6 +17,7 @@ import { SqliteRunRepository } from "../src/storage/run";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
 import { logger, now, setup } from "./agentic-search-capability-fixture";
 import { NativeSearchClient, nativeReply, nativeSearchConfig, nativeSearchService } from "./agentic-search-native-client";
+import { searchFixtureIds } from "./fixtures/managed-session-id";
 
 const restoredAt = "2031-02-03T04:05:06.000Z";
 const credentials = { user: "user-0123456789-0123456789-abcdef", ai: "agent-0123456789-0123456789-abcdef" };
@@ -89,7 +90,7 @@ async function fixture(action: (fixture: Fixture) => Promise<void>, overflow = f
       if (overflow) db.run("UPDATE runs SET generation=? WHERE id=?", [int64Max, active.id]);
       db.run("INSERT INTO restore_fences VALUES ('run',?,?,?,?)", [terminal.id, "a".repeat(64), now(), "{}\n"]);
 
-      const sessions = store.searchSessions(sources), session = sessions.create("user", "recovery-search", {}).session;
+      const sessions = store.searchSessions({...sources,id:searchFixtureIds(id)}), session = sessions.create("user", "recovery-search", {}).session;
       const token = sessions.openComposer("user", session.id);
       const turn = sessions.admitTurn("user", session.id, "recovery-turn", { text: "owned question", startingThoughtIds: [], requestClock: clock,
         composerId: token.composerId, contextToken: token.contextToken });

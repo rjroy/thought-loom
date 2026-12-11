@@ -9,8 +9,8 @@ const managedDiscovery: AgentDiscovery = {
     // No version equality filter and no service lifecycle operation. Importing this module performs no discovery.
     const endpoint = await Service.discover();
     if (!endpoint) return null;
-    const headers = Service.headers(endpoint);
-    return {url:endpoint.url,...(headers === undefined ? {} : {headers})};
+    // Defer handing out discovery headers until the resolver accepts the endpoint.
+    return {url:endpoint.url,get headers() { return Service.headers(endpoint); }};
   },
 };
 export function requireAgentConfig(config: AgentConfig | null): AgentConfig {
@@ -19,10 +19,17 @@ export function requireAgentConfig(config: AgentConfig | null): AgentConfig {
 }
 export async function resolveAgentService(config: AgentConfig, discovery: AgentDiscovery = managedDiscovery): Promise<ResolvedAgentService> {
   try {
-    if ("url" in config.service) return {url:validateServiceUrl(config.service.url),...(config.service.token === undefined ? {} : {token:config.service.token})};
+    const {service} = config;
+    if ("url" in service && service.discover !== true) {
+      return {url:validateServiceUrl(service.url),...(service.token === undefined ? {} : {token:service.token})};
+    }
+    const pinnedUrl = "url" in service ? validateServiceUrl(service.url) : undefined;
     const endpoint = await discovery.discover();
     if (!endpoint) throw new AgentUnavailableError();
-    const headers = endpoint.headers === undefined ? undefined : Object.fromEntries(new Headers(endpoint.headers));
-    return {url:validateServiceUrl(endpoint.url),...(headers === undefined ? {} : {headers})};
+    const discoveredUrl = validateServiceUrl(endpoint.url);
+    if (pinnedUrl !== undefined && new URL(pinnedUrl).href !== new URL(discoveredUrl).href) throw new AgentUnavailableError();
+    const headers = endpoint.headers;
+    // Keep the configured spelling for exact persisted binding and installation fences.
+    return {url:pinnedUrl ?? discoveredUrl,...(headers === undefined ? {} : {headers:Object.fromEntries(new Headers(headers))})};
   } catch { throw new AgentUnavailableError("Configured agent service is unavailable"); }
 }

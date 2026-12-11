@@ -84,14 +84,16 @@ export class SqliteSearchPublication implements SearchPublication {
     if (outcome.changed) this.logger.info("[search publication] discovery added", { runId: claim.runId, promptId, entryId: outcome.receipt.entryId });
     return outcome.receipt;
   }
-  addNativeDiscovery(claim: Claim, promptId: string, proposal: DiscoveryProposal, delivered: ReadonlySet<string>, operationId: string): DiscoveryReceipt {
+  addNativeDiscovery(claim: Claim, promptId: string, proposal: DiscoveryProposal, delivered: ReadonlySet<string>, operationId: string,
+    mode: "guarded" | "session" = "guarded"): DiscoveryReceipt {
     if (!this.db.inTransaction) throw new RunForbiddenError("Native Search discovery requires its occurrence transaction");
     return this.guarded("add native discovery",claim,promptId,searchNativePublicationOwner,owner => {
       requireSearchDeliveredFullReads(this.db,owner,[proposal.thoughtId,...proposal.evidenceThoughtIds],delivered);
       return this.publishDiscovery(owner,proposal,() => this.recheck(claim,promptId,searchNativePublicationOwner,owner),receipt => {
         if (receipt.outcome !== "added") return;
         // The deferred FK makes this provisional until the broker commits the matching accepted receipt.
-        this.db.run(`INSERT INTO search_discovery_native_origins(discovery_id,run_id,prompt_id,operation_id)
+        const originTable = mode === "session" ? "search_discovery_session_origins" : "search_discovery_native_origins";
+        this.db.run(`INSERT INTO ${originTable}(discovery_id,run_id,prompt_id,operation_id)
           VALUES (CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS TEXT),?)`,[text(receipt.entryId),text(owner.runId),text(promptId),operationId]);
       }).receipt;
     });

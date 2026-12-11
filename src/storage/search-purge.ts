@@ -46,7 +46,7 @@ export function purgeSearchSessionContent(db: Database, sessionId: string): void
   db.run("DELETE FROM search_discoveries WHERE session_id=CAST(? AS TEXT)", [id]);
   db.run("DELETE FROM search_messages WHERE session_id=CAST(? AS TEXT)", [id]);
   // Discoveries cascade to native origins first; those origins reference the accepted tool receipts.
-  for (const table of [...nativeWorkflowOwnedTables,"run_issued_thoughts","run_operation_receipts","run_replies","run_context","agent_bindings","run_steps"]) {
+  for (const table of ["native_session_actions",...nativeWorkflowOwnedTables,"run_issued_thoughts","run_operation_receipts","run_replies","run_context","agent_bindings","run_steps"]) {
     db.run(`DELETE FROM ${table} WHERE run_id IN (${owned})`, [id]);
   }
   // The retained turn still proves each run's kind and tombstone; its FK cascade is deliberately last.

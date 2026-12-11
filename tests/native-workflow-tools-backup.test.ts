@@ -26,6 +26,7 @@ import { immediate } from "../src/storage/transaction";
 import { SqliteEvolveExecution } from "../src/storage/evolve-execution";
 import { SqliteEvolveSessions } from "../src/storage/evolve-sessions";
 import { SqliteWeaveEvolveToolActions } from "../src/storage/weave-evolve-tool-actions";
+import { SqliteScheduledTitles } from "../src/storage/title-scheduling";
 
 const logger = createLogger("error",() => {});
 const now = () => "2031-01-02T03:04:05.000Z", url = "http://127.0.0.1:44998";
@@ -78,7 +79,51 @@ function woven(db: Database, subject: string) {
   return {run,claim:entered.claim,publish:publish.call,settle:entered.settle};
 }
 
-test("logical-13 validates native receipts, archives staged and published roles, and fences restored replay", async () => {
+test("completed native scheduled title survives logical-14 backup and restore", async () => {
+  const root = await mkdtemp(join("/tmp/opencode","native-title-backup-"));
+  try {
+    const databasePath = join(root,"owned.sqlite"), outputDirectory = join(root,"output");
+    await mkdir(outputDirectory,{mode:0o700});
+    const db = new Database(databasePath);
+    let runId: string, receipts: unknown[];
+    try {
+      db.exec("PRAGMA journal_mode=WAL");
+      migrate(db,logger);
+      new SqliteStore(db).saveThought({id:"untitled",text:"Owned title candidate",title:null,titleAuthor:null,author:"user",
+        kind:"captured-original",createdAt:now(),origin:"fixture",parentId:null,sourceIds:[]});
+      const batch = new SqliteScheduledTitles(db,sources).admitDueBatch(now(),true);
+      if (batch.kind !== "admitted" || !batch.runIds[0]) throw new Error("Expected scheduled title run");
+      runId = batch.runIds[0];
+      const run = readRun(db,runId);
+      if (!run) throw new Error("Missing scheduled title run");
+      const entered = enter(db,run,new SqliteWeaveEvolveToolActions(db,sources));
+      const title = entered.invoke("thoughtloom_title_fill",{title:"Owned native title"});
+      entered.invoke("thoughtloom_complete_weave",{reply:"Title saved"},[title.witness]);
+      expect(entered.settle()).toBe("completed");
+      expect(db.query("SELECT title,title_author FROM thought_titles WHERE thought_id='untitled'").get())
+        .toEqual({title:"Owned native title",title_author:"ai"});
+      expect(db.query("SELECT state,envelope_json FROM run_steps WHERE run_id=?").get(runId))
+        .toEqual({state:"completed",envelope_json:null});
+      expect(db.query("SELECT format FROM run_operation_receipts WHERE run_id=?").all(runId)).toEqual([{format:"native"}]);
+      receipts = db.query("SELECT * FROM native_workflow_tool_receipts WHERE run_id=? ORDER BY ordinal").all(runId);
+      expect(receipts).toHaveLength(2);
+    } finally { db.close(); }
+    const backup = await captureBackup({databasePath,mediaDirectory:`${databasePath}.media`,outputDirectory,logger});
+    expect(decodeManifest(await readFile(join(backup.snapshotDirectory,"manifest.json"))).appSchema).toBe("thoughtloom-logical-14");
+    const restored = await restoreBackup({snapshotDirectory:backup.snapshotDirectory,targetDirectory:join(root,"restored"),restoredAt:now(),logger});
+    const recovered = new Database(restored.databasePath,{readonly:true});
+    try {
+      expect(recovered.query("SELECT title,title_author FROM thought_titles WHERE thought_id='untitled'").get())
+        .toEqual({title:"Owned native title",title_author:"ai"});
+      expect(recovered.query("SELECT format FROM run_operation_receipts WHERE run_id=?").all(runId)).toEqual([{format:"native"}]);
+      expect(recovered.query("SELECT * FROM native_workflow_tool_receipts WHERE run_id=? ORDER BY ordinal").all(runId)).toEqual(receipts);
+      expect(recovered.query("SELECT state,envelope_json FROM run_steps WHERE run_id=?").get(runId))
+        .toEqual({state:"completed",envelope_json:null});
+    } finally { recovered.close(); }
+  } finally { await rm(root,{recursive:true,force:true}); }
+},15000);
+
+test("logical-14 validates native receipts, archives staged and published roles, and fences restored replay", async () => {
   const root = await mkdtemp(join("/tmp/opencode","native-workflow-backup-"));
   try {
     const databasePath = join(root,"owned.sqlite"), outputDirectory = join(root,"output");
@@ -102,7 +147,7 @@ test("logical-13 validates native receipts, archives staged and published roles,
     } finally { reader.close(); }
     const backup = await captureBackup({databasePath,mediaDirectory:`${databasePath}.media`,outputDirectory,logger});
     const manifest = decodeManifest(await readFile(join(backup.snapshotDirectory,"manifest.json")));
-    expect(manifest.appSchema).toBe("thoughtloom-logical-13");
+    expect(manifest.appSchema).toBe("thoughtloom-logical-14");
     expect(manifest.tables.filter(item => item.name.startsWith("native_workflow_tool_")).map(({name,rowCount}) => [name,rowCount])).toEqual([
       ["native_workflow_tool_receipts","4"],["native_workflow_tool_requests","4"],["native_workflow_tool_runs","2"],
     ]);

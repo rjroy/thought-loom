@@ -62,11 +62,11 @@ Bun's `--no-env-file` does not disable Next.js's own environment-file loading. K
 
 ### Optional agents
 
-Initially omit `THOUGHTLOOM_AGENT_CONFIG` to bring up capture, search and Simple export without model calls. Evolve and Agentic export require it. Captures can retain queued weave jobs; enabling agents later may process that backlog and incur charges.
+Initially omit `THOUGHTLOOM_AGENT_CONFIG` to bring up capture, keyword search, structural Markdown import and Simple Export without model calls. Captures can retain queued weave jobs; configuring workflow execution later may process that backlog and incur charges.
 
-To enable agents, add the serialized JSON described in [agent configuration](server-startup.md#agent-configuration) to the daemon's environment only. In a systemd environment file, an assignment can wrap the JSON in single quotes, for example `THOUGHTLOOM_AGENT_CONFIG='{"service":{"discover":true},...}'`; the ellipsis is illustrative, not valid configuration. Supply the full approved directory, model and effort mapping.
+Ordinary [agent configuration](server-startup.md#agent-configuration) supports optional Markdown segmentation. Managed library workflows use the separate [native plugin pairing](server-startup.md#native-opencode-workflow-integration) with an explicit OpenCode service URL for new configurations; ordinary service/model settings alone do not enable them. Keep daemon JSON in the daemon's private environment and plugin options at the host. This deployment guide does not authorize installing the plugin, enabling standalone reads, or disclosing private content. OpenCode history may retain text already disclosed.
 
-Verify access from the actual service account and service environment. Interactive-shell discovery and credentials may not be available there. An explicit service endpoint is also supported. Thoughtloom never starts, stops or upgrades the operator-managed OpenCode service. Do not configure Thoughtloom to manage that shared service as a dependency.
+Verify access from the actual service account and environment. Interactive-shell discovery and credentials may not be available there. To pair using managed discovery credentials, set both `service.url` and `service.discover: true` without a `token`; the daemon attaches only if discovery returns that endpoint. The explicit endpoint form without discovery can instead use an optional Bearer token. Thoughtloom never starts, stops or upgrades the operator-managed OpenCode service. Do not configure Thoughtloom to manage that shared service as a dependency.
 
 ## 3. Supervise both processes
 

@@ -192,10 +192,11 @@ export class SqliteRunWorkerState extends SqliteRunScreeningState {
       assertOrdinaryCancellationJournal(this.db,journal);
       const binding = readAgentBinding(this.db,journal.runId);
       if (!binding || !sameBinding(binding,expectedBinding)) throw new RunFenceError("Cancellation binding changed during reconciliation");
-      if (binding.exportAgent !== undefined && (occurrences === undefined || !exportReceiptsMatch(this.db,journal.runId,occurrences,true))) {
+      const paired = this.db.query("SELECT 1 FROM agent_bindings WHERE run_id=? AND installation_id IS NOT NULL").get(journal.runId) !== null;
+      if (!paired && binding.exportAgent !== undefined && (occurrences === undefined || !exportReceiptsMatch(this.db,journal.runId,occurrences,true))) {
         throw new RunFenceError("Native Export cancellation evidence changed");
       }
-      if (binding.workflowAgent !== undefined && (workflowOccurrences === undefined ||
+      if (!paired && binding.workflowAgent !== undefined && (workflowOccurrences === undefined ||
           !nativeWorkflowReceiptsMatch(this.db,journal.runId,workflowOccurrences,true))) {
         throw new RunFenceError("Native workflow cancellation evidence changed");
       }
