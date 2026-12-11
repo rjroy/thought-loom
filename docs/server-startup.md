@@ -271,7 +271,9 @@ With a pin and discovery, the SDK must find an available service whose full norm
 
 #### Native OpenCode workflow integration
 
-Weaver, Classic Evolve, AI replies in Save ideas only, Agentic Search and Agentic Export use the ordinary Thoughtloom plugin on an operator-managed OpenCode service. OpenCode handles providers, API keys, endpoints, tool execution and delivery of tool results. The plugin registers Thoughtloom tools and forwards calls. It does not install a private provider, prune the provider catalog, inspect model traffic, or require an isolated directory. Assistant text or JSON cannot substitute for a workflow tool.
+Weaver, Classic Evolve, AI replies in Save ideas only, Agentic Search and Agentic Export use the `thoughtloom` plugin on an operator-managed OpenCode service. OpenCode handles providers, API keys, endpoints, tool execution and delivery of tool results. The plugin registers Thoughtloom tools and forwards calls. It does not install a private provider, prune the provider catalog, inspect model traffic, or require an isolated directory. Assistant text or JSON cannot substitute for a workflow tool.
+
+The plugin ID was previously `thoughtloom-export`. Update any OpenCode rules that refer to the old plugin ID. The package directory and the separate legacy Export agent ID are unchanged.
 
 **Configuration contract only, not a production enablement procedure.** Installation and disclosure of private library content require separate approval. The historical guarded fixtures do not establish readiness of the ordinary plugin or managed effects in production.
 

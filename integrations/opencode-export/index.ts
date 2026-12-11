@@ -38,7 +38,7 @@ async function resultBytes(stream: ReadableStream<Uint8Array> | null): Promise<U
   }
 }
 
-export default Plugin.define({ id: "thoughtloom-export", async setup(ctx) {
+export default Plugin.define({ id: "thoughtloom", async setup(ctx) {
   const { daemonUrl, standaloneToken } = ctx.options;
   if (typeof daemonUrl !== "string" ||
       (standaloneToken !== undefined && (typeof standaloneToken !== "string" || !standaloneToken.trim()))) {

@@ -8,6 +8,7 @@ mock.module("@opencode/plugin", () => ({
 
 test("daemonUrl alone registers tools and sends a tokenless managed callback", async () => {
   const { default: plugin } = await import("./index");
+  expect(plugin.id).toBe("thoughtloom");
   type Tool = {
     name: string;
     execute(input: unknown, context: { sessionID: string; id: string; messageID: string; agent: string }): Promise<unknown>;
