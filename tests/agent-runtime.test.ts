@@ -309,7 +309,7 @@ test("pinned managed attachment fences new and retained paired bindings before c
     const authorization = `Basic ${btoa("fixture-user:fixture-password")}`;
     const headers = {authorization};
     const paired = (url: string, installationId: string): AgentConfig => ({...agent,service:{url,discover:true},
-      nativeTools:{installationId,callbackToken:"fixture-managed-callback"}});
+      nativeTools:{installationId}});
     const client = new Client(), attachments: ResolvedAgentService[] = [];
     const create = (config: AgentConfig, resolve: (config: AgentConfig) => Promise<ResolvedAgentService>) =>
       new ConfiguredRunWorker({db,...sources,config,resolve,client(service) { attachments.push(service); return client; }});

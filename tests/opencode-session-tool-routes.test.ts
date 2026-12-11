@@ -11,7 +11,6 @@ type Binding =
   | { readonly state: "active"; readonly readableIds: readonly string[]; readonly actions: readonly string[] };
 const readTool = "thoughtloom_read_thought";
 const writeTool = "thoughtloom_development";
-const pluginToken = "synthetic-bound-plugin-token";
 const readToken = "synthetic-standalone-read-token";
 const paired = "synthetic-paired-installation";
 
@@ -51,12 +50,12 @@ function fixture() {
     },
   };
   const app = new Hono().route(exportToolPrefix, createSessionToolRoutes({
-    ...sessionAccess, callbackToken: pluginToken, assertServing: () => {},
+    ...sessionAccess, assertServing: () => {},
   }));
-  const post = (token: string, sessionId: string, tool = readTool, args: unknown = { id: "visible" }) =>
+  const post = (token: string | null, sessionId: string, tool = readTool, args: unknown = { id: "visible" }) =>
     app.request(`${exportToolPrefix}/session-tool-call`, {
       method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      headers: { ...(token === null ? {} : { authorization: `Bearer ${token}` }), "content-type": "application/json" },
       body: JSON.stringify({ sessionId, tool, arguments: args }),
     });
   return { state, post };
@@ -66,7 +65,7 @@ test("paired standalone reads require opt-in and never grant writes or bound-tok
   const f = fixture();
   {
     expect((await f.post("wrong-token", "ses_unmanaged")).status).toBe(401);
-    expect((await f.post(pluginToken, "ses_unmanaged")).ok).toBe(false);
+    expect((await f.post(null, "ses_unmanaged")).ok).toBe(false);
     f.state.optIn = false;
     expect((await f.post(readToken, "ses_unmanaged")).ok).toBe(false);
     f.state.optIn = true;
@@ -83,28 +82,28 @@ test("bound session authority is scoped, explicit, current and cannot fall back"
   {
     f.state.binding = { state: "active", readableIds: ["visible"], actions: [] };
     expect((await f.post(readToken, "ses_bound")).ok).toBe(false);
-    expect((await f.post(pluginToken, "ses_bound")).status).toBe(200);
+    expect((await f.post(null, "ses_bound")).status).toBe(200);
     f.state.installation = "synthetic-other-installation";
-    expect((await f.post(pluginToken, "ses_bound")).ok).toBe(false);
+    expect((await f.post(null, "ses_bound")).ok).toBe(false);
     f.state.installation = paired;
-    expect((await f.post(pluginToken, "ses_bound", readTool, { id: "outside" })).ok).toBe(false);
-    const otherRead = await f.post(pluginToken, "ses_other", readTool, { id: "outside" });
+    expect((await f.post(null, "ses_bound", readTool, { id: "outside" })).ok).toBe(false);
+    const otherRead = await f.post(null, "ses_other", readTool, { id: "outside" });
     expect(otherRead.status).toBe(200);
     expect(await otherRead.json()).toEqual({ id: "outside", text: "synthetic outside thought" });
-    expect((await f.post(pluginToken, "ses_other", readTool, { id: "visible" })).ok).toBe(false);
-    expect((await f.post(pluginToken, "ses_bound", writeTool, {})).ok).toBe(false);
+    expect((await f.post(null, "ses_other", readTool, { id: "visible" })).ok).toBe(false);
+    expect((await f.post(null, "ses_bound", writeTool, {})).ok).toBe(false);
     expect(f.state.writes).toBe(0);
     f.state.binding = { state: "active", readableIds: ["visible"], actions: [writeTool] };
-    const write = await f.post(pluginToken, "ses_bound", writeTool, {});
+    const write = await f.post(null, "ses_bound", writeTool, {});
     expect(write.status).toBe(200);
     expect(await write.json()).toEqual({ content: "synthetic development accepted" });
-    expect((await f.post(pluginToken, "ses_other", writeTool, {})).ok).toBe(false);
+    expect((await f.post(null, "ses_other", writeTool, {})).ok).toBe(false);
     expect(f.state.writes).toBe(1);
     f.state.rejected = true;
-    expect((await f.post(pluginToken, "ses_bound")).ok).toBe(false);
+    expect((await f.post(null, "ses_bound")).ok).toBe(false);
     for (const state of ["pending", "closed"] as const) {
       f.state.binding = { state };
-      expect((await f.post(pluginToken, "ses_bound")).ok).toBe(false);
+      expect((await f.post(null, "ses_bound")).ok).toBe(false);
       expect((await f.post(readToken, "ses_bound")).ok).toBe(false);
     }
     f.state.lookupFails = true;

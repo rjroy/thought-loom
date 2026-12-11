@@ -45,10 +45,10 @@ function sha256(text: string) {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-function request(daemon: RunningDaemon, path: string, data?: unknown, token = user) {
+function request(daemon: RunningDaemon, path: string, data?: unknown, token: string | null = user) {
   return fetch(new URL(path, daemon.url), {
     method: data === undefined ? "GET" : "POST",
-    headers: { authorization: `Bearer ${token}`, ...(data === undefined ? {} : { "content-type": "application/json" }) },
+    headers: { ...(token === null ? {} : { authorization: `Bearer ${token}` }), ...(data === undefined ? {} : { "content-type": "application/json" }) },
     body: data === undefined ? undefined : JSON.stringify(data),
     signal: AbortSignal.timeout(1500),
   });
@@ -301,7 +301,7 @@ async function withOwnedExport(run: (fixture: {
       effort: configure === "native-pair" ? {quick:"fixture-quick",standard:"fixture-standard",thorough:"fixture-thorough"}
         : { quick: null, standard: null, thorough: null }, ...(configure === "native" ? {exportTools:{callbackToken,
         directory:join(dir,"guarded"),model:{providerID:"export-fixture",id:"model"}}} : {}),
-      ...(configure === "native-pair" || configure === "standalone" ? {nativeTools:{callbackToken,installationId:serviceUrl,
+      ...(configure === "native-pair" || configure === "standalone" ? {nativeTools:{installationId:serviceUrl,
         ...(configure === "standalone" ? {standaloneToken,standaloneReads:true} : {})}} : {}) };
     let poll: (() => void) | undefined;
     const owned = await startDaemon({ dbPath, port: 0, credentials: { user, ai }, ...(configure !== "none" ? {agent} : {}) }, () => {}, {
@@ -311,7 +311,8 @@ async function withOwnedExport(run: (fixture: {
     });
     daemon = owned;
     const pulse = () => { if (!poll) throw new Error("Daemon did not install its poll"); poll(); };
-    const post: Post = (path, data, token = callbackToken) => request(owned, `${callback}${path}`, data, token);
+    const post: Post = (path, data, token) => request(owned, `${callback}${path}`, data,
+      token ?? (path === "/session-tool-call" ? null : callbackToken));
     client.callback = post;
     await run({owned,dbPath,client,pulse,post});
   } finally {
@@ -336,7 +337,7 @@ test.each(["none","ordinary"] as const)("Agentic Export rejects admission withou
 test("explicit native pairing is admitted by agent configuration parsing and validation", () => {
   const configured = {service:{url:serviceUrl},directory:"/tmp/opencode/owned-pair",
     model:{providerID:"fixture",id:"model"},effort:{quick:null,standard:null,thorough:null},
-    nativeTools:{callbackToken,installationId:serviceUrl}};
+    nativeTools:{installationId:serviceUrl}};
   const attempts = [
     () => validateAgentConfig(configured),
     () => parseAgentConfig({THOUGHTLOOM_AGENT_CONFIG:JSON.stringify(configured)}),
@@ -347,15 +348,13 @@ test("explicit native pairing is admitted by agent configuration parsing and val
     catch (error) { result = {error:error instanceof Error ? error.message : String(error)}; }
     expect(result).toEqual({config:configured});
   }
-  for (const nativeTools of [{installationId:serviceUrl},{callbackToken}]) {
+  for (const nativeTools of [{callbackToken},{}]) {
     expect(() => validateAgentConfig({...configured,nativeTools})).toThrow();
   }
 });
 
-test.each([
-  {role:"managed",token:callbackToken},
-  {role:"standalone",token:standaloneToken},
-])("native pairing rejects an effective service credential collision with the $role token", ({token}) => {
+test("native pairing rejects an effective service credential collision with the standalone token", () => {
+  const token = standaloneToken;
   const configured = {service:{url:serviceUrl,token:`${token} `},directory:"/tmp/opencode/owned-pair",
     model:{providerID:"fixture",id:"model"},effort:{quick:null,standard:null,thorough:null},
     nativeTools:{callbackToken,installationId:serviceUrl,standaloneToken,standaloneReads:true}};
@@ -403,7 +402,7 @@ test("standalone paired reads allow only eligible content for ordinary unbound O
       {sessionId,tool:"thoughtloom_development",arguments:{parentId:source.id,text:"Not authorized",sourceIds:[]}},
       {sessionId,tool:submitTool,arguments:{markdown:report,sourceThoughtIds:[source.id]}},
     ]) expect((await post("/session-tool-call",call,standaloneToken)).status).toBe(403);
-    expect((await post("/session-tool-call",read,callbackToken)).status).toBe(403);
+    expect((await post("/session-tool-call",read,callbackToken)).status).toBe(401);
     for (const token of [user,ai]) expect((await post("/session-tool-call",read,token)).status).toBe(401);
     expect((await request(owned,"/thoughts",undefined,standaloneToken)).status).toBe(401);
   },[rejected],"standalone");

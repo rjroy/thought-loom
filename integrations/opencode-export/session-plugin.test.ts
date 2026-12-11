@@ -16,9 +16,8 @@ test("ordinary plugin forwards the host session directly without provider interc
   };
   const tools: Tool[] = [];
   const hooks: string[] = [];
-  const token = "synthetic-standalone-token";
   const context = {
-    options: { daemonUrl: "http://127.0.0.1:44999", callbackToken: token },
+    options: { daemonUrl: "http://127.0.0.1:44999" },
     location: { directory: "/synthetic/arbitrary-workspace" },
     tool: { transform: async (transform: (editor: { add(tool: Tool): void }) => void) =>
       transform({ add: tool => { tools.push(tool); } }) },
@@ -58,7 +57,7 @@ test("ordinary plugin forwards the host session directly without provider interc
     expect(requests).toEqual([{
       url: "http://127.0.0.1:44999/internal/opencode/v1/session-tool-call",
       method: "POST",
-      auth: `Bearer ${token}`,
+      auth: null,
       body: { sessionId: "ses_host_owned", tool: "thoughtloom_read_thought", arguments: { id: "visible" } },
     }]);
   } finally { fetchMock.mockRestore(); }
