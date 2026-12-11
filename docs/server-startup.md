@@ -284,8 +284,7 @@ For a new pairing, `THOUGHTLOOM_AGENT_CONFIG` uses `nativeTools`. The following 
   "model": {"providerID": "<provider-id>", "id": "<model-id>"},
   "effort": {"quick": null, "standard": null, "thorough": null},
   "nativeTools": {
-    "installationId": "example-opencode-installation",
-    "callbackToken": "<managed-callback-secret>"
+    "installationId": "example-opencode-installation"
   }
 }
 ```
@@ -293,18 +292,18 @@ For a new pairing, `THOUGHTLOOM_AGENT_CONFIG` uses `nativeTools`. The following 
 | `nativeTools` field | Daemon contract |
 | --- | --- |
 | `installationId` | Required stable, opaque identity for the paired installation (1–256 printable ASCII characters, excluding space). It is not the service URL, a credential, or supplied in a tool call. |
-| `callbackToken` | Required private bearer for managed-session callbacks. |
 | `standaloneToken` | Optional, separate private read-only bearer. Required if `standaloneReads` is `true`. |
 | `standaloneReads` | Optional boolean. Only explicit `true` enables standalone reads; omission or `false` does not. |
 
-Pairing requires an explicit `service.url`, with either SDK discovery as shown or the explicit service form above. The URL identifies OpenCode, not the Thoughtloom daemon. Paired bearer values are nonempty printable ASCII without spaces; callback bearers must differ from each other, both public daemon role tokens, and any retained legacy callback or explicit service token. Keep credentials out of prompts, tool arguments, logs, browser code and commits.
+Pairing requires an explicit `service.url`, with either SDK discovery as shown or the explicit service form above. The URL identifies OpenCode, not the Thoughtloom daemon. The standalone bearer is nonempty printable ASCII without spaces and must differ from both public daemon role tokens, any retained legacy callback and explicit service token. Keep credentials out of prompts, tool arguments, logs, browser code and commits.
+
+Managed callbacks have no bearer token. The daemon listens on `127.0.0.1` over HTTP; the plugin must connect directly on the same host using `http://127.0.0.1:PORT`. Never expose the tokenless callback route through a proxy or tunnel. Local processes able to reach the daemon and identify an active session can exercise its granted tools; loopback is a trust boundary, not process authentication. Existing `nativeTools.callbackToken` is accepted and ignored, not retained; remove it from configuration. Update the plugin and daemon together and use that direct HTTP endpoint: an old plugin sends a bearer that the new daemon rejects, and a new plugin cannot authenticate to an old daemon. Do not replay uncertain work during an upgrade.
 
 The [plugin source](../integrations/opencode-export/index.ts) takes separate OpenCode-side options:
 
 | Plugin option | Meaning |
 | --- | --- |
-| `daemonUrl` | Daemon address reachable from the plugin host, without URL credentials, query or fragment. HTTP is accepted only on loopback; otherwise the plugin requires HTTPS. The callback uses a fixed path at that origin. |
-| `callbackToken` | Same secret as `nativeTools.callbackToken`. |
+| `daemonUrl` | Direct daemon address on the plugin host, `http://127.0.0.1:PORT`, without URL credentials, query or fragment. The callback uses a fixed path at that origin and refuses redirects. HTTPS, IPv6 and hostname aliases are not supported. |
 | `standaloneToken` | Optional same secret as `nativeTools.standaloneToken`; does not turn on daemon opt-in by itself. |
 
 OpenCode **2.5.1** accepts this entry in the `plugins` array of the existing global or project `opencode.json(c)` for the intended scope. This is a synthetic configuration example, not approval to enable the plugin on a live service or disclose private content; those require separate approvals.
@@ -315,16 +314,14 @@ OpenCode **2.5.1** accepts this entry in the `plugins` array of the existing glo
     {
       "package": "/absolute/path/to/thought-loom/integrations/opencode-export",
       "options": {
-        "daemonUrl": "http://127.0.0.1:PORT",
-        "callbackToken": "<managed-callback-secret>",
-        "standaloneToken": "<separate-standalone-secret>"
+        "daemonUrl": "http://127.0.0.1:PORT"
       }
     }
   ]
 }
 ```
 
-Replace the example path, `PORT` (the daemon's listening port), and both token placeholders with the intended values. Omit `standaloneToken` unless standalone reads are separately opted in on the daemon. Use the local package directory, not its `index.ts` file: the host skips configured paths to single files. A local package entry does not need `opencode plugin add`; its declared `@opencode/plugin` **2.5.1** dependency must already be resolvable from the package directory. Do not assume OpenCode installs it for a local entry.
+Replace the example path and `PORT` (the daemon's listening port). Add `standaloneToken` only if standalone reads are separately opted in on the daemon. Remove any obsolete plugin `callbackToken`. Use the local package directory, not its `index.ts` file: the host skips configured paths to single files. A local package entry does not need `opencode plugin add`; its declared `@opencode/plugin` **2.5.1** dependency must already be resolvable from the package directory. Do not assume OpenCode installs it for a local entry.
 
 See the pinned OpenCode source for the [plugin entry schema](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/schema/src/config/plugin.ts#L6-L14), [configuration loader](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/config/plugin/source.ts#L117-L170), and [package entrypoint resolution](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/plugin/src/host.ts#L25-L37).
 

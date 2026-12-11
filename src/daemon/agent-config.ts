@@ -5,7 +5,6 @@ import { validateServiceUrl } from "../agent/binding";
 import { isNativeSessionIdentity } from "../storage/native-session-ownership";
 
 export interface NativeToolsConfig {
-  readonly callbackToken: string;
   readonly installationId: string;
   readonly standaloneToken?: string;
   readonly standaloneReads?: boolean;
@@ -81,19 +80,18 @@ export function validateAgentConfig(input: unknown): AgentConfig {
     let nativeTools: NativeToolsConfig | undefined;
     if (Object.hasOwn(data,"nativeTools")) {
       const tools = record(data.nativeTools);
-      fields(tools,["callbackToken","installationId"],["standaloneToken","standaloneReads"]);
+      fields(tools,["installationId"],["callbackToken","standaloneToken","standaloneReads"]);
       const {installationId,standaloneReads} = tools;
       if (!isNativeSessionIdentity(installationId) || !("url" in selected)) throw new Error("Invalid native installation pairing");
       // HTTP Headers normalizes surrounding whitespace. Paired credentials must compare
       // exactly as sent; keep the non-paired service token contract unchanged.
       if (selected.token !== undefined) callbackCredential(selected.token);
-      const callbackToken = callbackCredential(tools.callbackToken);
       const standaloneToken = Object.hasOwn(tools,"standaloneToken") ? callbackCredential(tools.standaloneToken) : undefined;
       if (Object.hasOwn(tools,"standaloneReads") && typeof standaloneReads !== "boolean") throw new Error("Invalid standalone read opt-in");
       if (standaloneReads === true && standaloneToken === undefined) throw new Error("Standalone reads require a distinct credential");
-      const tokens = [callbackToken,standaloneToken,exportTools?.callbackToken,selected.token].filter(token => token !== undefined);
+      const tokens = [standaloneToken,exportTools?.callbackToken,selected.token].filter(token => token !== undefined);
       if (new Set(tokens).size !== tokens.length) throw new Error("Conflicting native credentials");
-      nativeTools = Object.freeze({callbackToken,installationId,...(standaloneToken === undefined ? {} : {standaloneToken}),
+      nativeTools = Object.freeze({installationId,...(standaloneToken === undefined ? {} : {standaloneToken}),
          ...(typeof standaloneReads !== "boolean" ? {} : {standaloneReads})});
     }
     return Object.freeze({ service: selected, directory, model,

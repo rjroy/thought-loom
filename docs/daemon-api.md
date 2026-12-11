@@ -6,13 +6,13 @@ This is the loopback Hono API. Route definitions are in [`src/daemon/app.ts`](..
 
 ## Authentication
 
-Every request requires:
+Public routes require:
 
 ```http
 Authorization: Bearer <configured-role-token>
 ```
 
-On public routes, the daemon compares the credential with `THOUGHTLOOM_USER_TOKEN` or `THOUGHTLOOM_AI_TOKEN` and assigns the corresponding role. Body fields, query parameters, and `x-role` headers cannot select or elevate that role. The private [OpenCode session callback](#opencode-session-tool-callback) and [legacy callbacks](#private-opencode-workflow-callback) use separate credentials that have neither role.
+On public routes, the daemon compares the credential with `THOUGHTLOOM_USER_TOKEN` or `THOUGHTLOOM_AI_TOKEN` and assigns the corresponding role. Body fields, query parameters, and `x-role` headers cannot select or elevate that role. The private [OpenCode session callback](#opencode-session-tool-callback) uses no bearer for managed calls and a separate read-only bearer for explicitly enabled standalone reads. The [legacy callbacks](#private-opencode-workflow-callback) use a separate bearer. Neither separate bearer grants a public role.
 
 These are server-side service credentials, not user accounts. The browser client calls through Next.js; neither credential belongs in browser code. No permissive CORS access is enabled.
 
@@ -497,7 +497,7 @@ bun run api --role user GET '/exports/agentic/<run-id>'
 
 ## OpenCode session tool callback
 
-`POST /internal/opencode/v1/session-tool-call` is a private plugin-to-daemon callback mounted by [`nativeTools`](server-startup.md#native-opencode-workflow-integration), not a browser or public-role API. Every response from the handler uses `Cache-Control: private, no-store`. The bearer selects the configured installation and either managed or standalone read-only authority. Neither bearer grants a public role.
+`POST /internal/opencode/v1/session-tool-call` is a private plugin-to-daemon callback mounted by [`nativeTools`](server-startup.md#native-opencode-workflow-integration), not a browser or public-role API. Every response from the handler uses `Cache-Control: private, no-store`. The daemon selects its configured installation; absence of Authorization selects managed authority, while the separate standalone bearer selects only standalone read authority. That bearer grants no public role.
 
 The daemon omits model, variant and agent overrides when creating a paired managed session and submitting its prompt. OpenCode resolves its normal defaults at prompt time. The resulting model and agent are not part of Thoughtloom's ownership or permission checks.
 
@@ -511,12 +511,12 @@ Use `application/json` (optional UTF-8 charset) without query parameters or dupl
 
 | Authorization | Scope and response |
 | --- | --- |
-| `Authorization: Bearer <nativeTools.callbackToken>` | A live binding for the paired installation and exact session gets its current named application grants and scoped reads. Production success is `200 {"content":"..."}` with the tool result string. Any call in that active session shares the current scope, even if it comes from a direct continuation; a different session (including a fork or child) does not inherit it. Pending, uncertain or closed work cannot gain authority by reusing a session ID. |
+| No `Authorization` header | A live binding for the paired installation and exact session gets its current named application grants and scoped reads. Production success is `200 {"content":"..."}` with the tool result string. Any call in that active session shares the current scope, even if it comes from a direct continuation; a different session (including a fork or child) does not inherit it. Pending, uncertain or closed work cannot gain authority by reusing a session ID. |
 | `Authorization: Bearer <nativeTools.standaloneToken>` | Requires explicit `standaloneReads:true`, a recognized ordinary OpenCode 2.5.1 session ID, and a successful ownership lookup with no matching binding or ownership record for that session ID. The current standalone capability is only `thoughtloom_read_thought`, returning `200 {id,text}` for an eligible textual thought. It provides no listing, retained-original file access, writes or completion authority. |
 
 Reserved, retained, ambiguous or unavailable ownership cannot authorize standalone access. The plugin tries the standalone credential only after a definite managed `403` for a registered read, never after an uncertain transport failure or for an effect. The daemon still rechecks standalone eligibility. Rejected material cannot be freshly disclosed through either path; this does not clear OpenCode history or prevent it from resending previously delivered text.
 
-Invalid/missing credentials return `401`; malformed input returns `400`; oversized bodies return `413`. Unsupported tools, refused scope/authority, unavailable standalone material and failed ownership checks return an opaque `403`. The response limit is 1 MiB of encoded JSON. Managed tools can return structured application refusals inside `content`; `200` alone does not mean an effect committed or a staged publication became final. An uncertain outcome does not authorize a retry of an effect.
+An invalid Authorization header returns `401`; malformed input returns `400`; oversized bodies return `413`. Browser Origin headers and non-loopback hosts are refused. Never expose this tokenless route through a proxy or tunnel: local processes with an active session ID can use that session's grants. Unsupported tools, refused scope/authority, unavailable standalone material and failed ownership checks return an opaque `403`. The response limit is 1 MiB of encoded JSON. Managed tools can return structured application refusals inside `content`; `200` alone does not mean an effect committed or a staged publication became final. An uncertain outcome does not authorize a retry of an effect.
 
 <a id="private-opencode-export-callback"></a>
 

@@ -26,9 +26,8 @@ export interface SessionToolScope { readonly installation: string; readonly sess
 
 /** Internal port for the paired installation's current ownership and scoped domain operations. */
 export interface SessionToolAccess {
-  readonly callbackToken: string;
   readonly standaloneToken?: string;
-  /** Opaque installation identity attached to this credential, not the service URL. */
+  /** Opaque installation identity, not the service URL. */
   readonly installation: string;
   readonly assertServing: () => void;
   readonly standaloneReadsEnabled: () => boolean;
@@ -85,17 +84,25 @@ async function sessionToolCall(request: Request) {
 
 export function createSessionToolRoutes(sessionAccess: SessionToolAccess): Hono<SearchEnv> {
   const app = new Hono<SearchEnv>();
-  const managed = bearer(sessionAccess.callbackToken);
   const readToken = sessionAccess.standaloneToken;
   const standalone = readToken?.trim() ? bearer(readToken) : null;
-  const conflictingCredentials = matchesBearer(standalone,managed);
 
   app.post(`/${sessionToolEndpoint}`,async c => {
     c.header("cache-control","private, no-store");
+    // The listener is loopback-only. Reject browser origins and non-loopback
+    // Host headers as additional defenses against cross-origin and rebinding calls.
+    const host = c.req.header("host");
+    const loopback = (url: URL) => ["127.0.0.1","[::1]","localhost"].includes(url.hostname);
+    try {
+      if (c.req.header("origin") !== undefined || !loopback(new URL(c.req.url)) ||
+          (host !== undefined && (!loopback(new URL(`http://${host}`)) || /[/?#@\\]/.test(host)))) {
+        return c.json({error:"Forbidden"},403);
+      }
+    } catch { return c.json({error:"Forbidden"},403); }
     const supplied = suppliedBearer(c.req.header("authorization"));
-    const isManaged = matchesBearer(supplied,managed);
+    const isManaged = supplied === null;
     const isStandalone = matchesBearer(supplied,standalone);
-    if (conflictingCredentials || (!isManaged && !isStandalone)) return c.json({error:"Unauthorized"},401);
+    if (!isManaged && !isStandalone) return c.json({error:"Unauthorized"},401);
     const deny = () => c.json({error:"Forbidden"},403);
 
     let call: Awaited<ReturnType<typeof sessionToolCall>>;

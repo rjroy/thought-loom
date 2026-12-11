@@ -149,7 +149,7 @@ export function createApp(options: AppOptions): Hono<AppEnv> {
   }
   const callback = options.exportToolCallbacks;
   const sessionAccess = options.sessionToolAccess;
-  const callbackTokens = [callback?.token,sessionAccess?.callbackToken,sessionAccess?.standaloneToken].filter(token => token !== undefined);
+  const callbackTokens = [callback?.token,sessionAccess?.standaloneToken].filter(token => token !== undefined);
   if (callbackTokens.some(token => !token.trim() || token === credentials.user || token === credentials.ai) ||
       new Set(callbackTokens).size !== callbackTokens.length) throw new Error("Invalid callback credential configuration");
   const app = new Hono<AppEnv>();

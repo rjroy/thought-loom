@@ -12,7 +12,7 @@ const configured = {
   directory: "/owned/workspace", model: { providerID: "fixture-provider", id: "fixture-model" },
   effort: { quick: "fixture-quick", standard: null, thorough: "fixture-thorough" },
 };
-const nativeTools = { installationId: "fixture-managed-installation", callbackToken: "fixture-managed-callback" };
+const nativeTools = { installationId: "fixture-managed-installation" };
 const pinnedService = { url: configured.service.url, discover: true } as const;
 const authorization = `Basic ${btoa("fixture-user:fixture-password")}`;
 

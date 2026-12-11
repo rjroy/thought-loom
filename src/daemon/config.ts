@@ -96,7 +96,7 @@ export function validateConfig(input: unknown): DaemonConfig {
   if (callbackToken !== undefined && (callbackToken === user || callbackToken === ai)) {
     throw new ConfigError("Export callback credential must differ from daemon credentials");
   }
-  if ([agent?.nativeTools?.callbackToken,agent?.nativeTools?.standaloneToken].some(token => token === user || token === ai)) {
+  if ([agent?.nativeTools?.standaloneToken].some(token => token === user || token === ai)) {
     throw new ConfigError("Native callback credentials must differ from daemon credentials");
   }
   const rawLevel = "logLevel" in input ? input.logLevel : undefined;

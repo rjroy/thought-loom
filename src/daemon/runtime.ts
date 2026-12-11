@@ -232,7 +232,7 @@ export async function startDaemon(config: DaemonConfig, logger: (event: DaemonEv
       notifySearchAdmission: () => supervisor?.notifyWork(), searchClockReceipts: receipts, simpleExport, agents, diagnostics, credentials: valid.credentials, logger,
       exportHistory:new ExportHistoryService(new SqliteAgenticExports(db,scheduling)),
       ...(configuredWorker && nativeTools ? {sessionToolAccess:{
-        callbackToken:nativeTools.callbackToken,installation:nativeTools.installationId,
+        installation:nativeTools.installationId,
         ...(nativeTools.standaloneToken === undefined ? {} : {standaloneToken:nativeTools.standaloneToken}),
         standaloneReadsEnabled:() => nativeTools.standaloneReads === true,
         assertServing:() => { if (!acceptingRequests) throw new Error("Daemon stopping"); owner.assertHeld(); },

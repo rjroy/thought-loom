@@ -39,15 +39,15 @@ async function resultBytes(stream: ReadableStream<Uint8Array> | null): Promise<U
 }
 
 export default Plugin.define({ id: "thoughtloom-export", async setup(ctx) {
-  const { daemonUrl, callbackToken, standaloneToken } = ctx.options;
-  if (typeof daemonUrl !== "string" || typeof callbackToken !== "string" || !callbackToken.trim() ||
-      (standaloneToken !== undefined && (typeof standaloneToken !== "string" || !standaloneToken.trim() || standaloneToken === callbackToken))) {
+  const { daemonUrl, standaloneToken } = ctx.options;
+  if (typeof daemonUrl !== "string" ||
+      (standaloneToken !== undefined && (typeof standaloneToken !== "string" || !standaloneToken.trim()))) {
     throw new Error("Invalid Thoughtloom plugin options");
   }
   let daemon: URL;
   try { daemon = new URL(daemonUrl); } catch { throw new Error("Invalid Thoughtloom daemon endpoint"); }
-  if (!["http:", "https:"].includes(daemon.protocol) || daemon.username || daemon.password || daemon.search || daemon.hash ||
-      (daemon.protocol === "http:" && !["127.0.0.1", "[::1]", "localhost"].includes(daemon.hostname))) {
+  if (!/^http:\/\/127\.0\.0\.1:[0-9]+(?:\/|$)/.test(daemonUrl) || daemon.protocol !== "http:" ||
+      daemon.hostname !== "127.0.0.1" || daemon.username || daemon.password || daemon.search || daemon.hash) {
     throw new Error("Invalid Thoughtloom daemon endpoint");
   }
   const endpoint = new URL("/internal/opencode/v1/session-tool-call", daemon);
@@ -61,7 +61,7 @@ export default Plugin.define({ id: "thoughtloom-export", async setup(ctx) {
       async execute(input, context) {
         const body = { sessionId: context.sessionID, tool: name, arguments: input };
         try {
-          let response = await callbackFetch(endpoint, callbackToken, body);
+          let response = await callbackFetch(endpoint, undefined, body);
           // A definite denial of a read can be retried with the distinct read-only
           // credential. Never retry an effect or an uncertain transport failure.
           if (response.status === 403 && standaloneToken !== undefined && readTools.has(name)) {

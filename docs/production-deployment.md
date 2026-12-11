@@ -66,6 +66,8 @@ Initially omit `THOUGHTLOOM_AGENT_CONFIG` to bring up capture, keyword search, s
 
 Ordinary [agent configuration](server-startup.md#agent-configuration) supports optional Markdown segmentation. Managed library workflows use the separate [native plugin pairing](server-startup.md#native-opencode-workflow-integration) with an explicit OpenCode service URL for new configurations; ordinary service/model settings alone do not enable them. Keep daemon JSON in the daemon's private environment and plugin options at the host. This deployment guide does not authorize installing the plugin, enabling standalone reads, or disclosing private content. OpenCode history may retain text already disclosed.
 
+Managed callbacks are tokenless and loopback-only. Never expose their route through a proxy or tunnel. Treat local processes able to reach the daemon as trusted with active session IDs. Follow the paired plugin and daemon upgrade guidance before enabling the integration.
+
 Verify access from the actual service account and environment. Interactive-shell discovery and credentials may not be available there. To pair using managed discovery credentials, set both `service.url` and `service.discover: true` without a `token`; the daemon attaches only if discovery returns that endpoint. The explicit endpoint form without discovery can instead use an optional Bearer token. Thoughtloom never starts, stops or upgrades the operator-managed OpenCode service. Do not configure Thoughtloom to manage that shared service as a dependency.
 
 ## 3. Supervise both processes
