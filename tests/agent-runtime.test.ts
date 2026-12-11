@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { AgentSessionMissingError, AgentUncertainError } from "../src/agent/errors";
 import { ConfiguredRunWorker } from "../src/agent/configured-worker";
-import { OpenCodeAdapter, type AgentBinding, type InboxItem, type NativeMessage, type NativeSession, type PublicClient, type ResolvedAgentService } from "../src/agent/opencode-adapter";
+import { type AgentBinding, type InboxItem, type NativeMessage, type NativeSession, type PublicClient, type ResolvedAgentService } from "../src/agent/opencode-adapter";
 import type { AgentConfig } from "../src/daemon/agent-config";
 import { startDaemon, type DaemonEvent, type RunningDaemon, type RuntimeDependencies } from "../src/daemon/runtime";
 import { RunService } from "../src/domain/run";
@@ -15,11 +15,13 @@ import { SqliteRunRepository } from "../src/storage/run";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
 import { SqliteDailyReviews } from "../src/storage/daily-review";
 import { SqliteRunWorkerState } from "../src/storage/run-worker";
+import { NativeSearchClient, type NativeSearchProgram } from "./agentic-search-native-client";
 
 const user = "test-user-01234567890123456789012345";
 const ai = "test-agent-0123456789012345678901234";
 const secret = "test-owned-native-credential-sentinel";
 const agent: AgentConfig = { service: { url: "http://127.0.0.1:44991", token: secret }, directory: "/tmp/opencode/owned-agent", model: { providerID: "fixture", id: "model" }, effort: { quick: "q", standard: "s", thorough: "t" } };
+const guardedAgent: AgentConfig = {...agent,exportTools:{callbackToken:"owned-search-callback-token-0123456789"}};
 function exportConfig(dir: string) {
   return {...agent,effort:{quick:"brief",standard:null,thorough:"deep"},exportTools:{callbackToken:"owned-native-export-callback",
     directory:join(dir,"guarded"),model:{providerID:"owned-export-provider",id:"owned-export-model"}}};
@@ -87,7 +89,33 @@ class Client implements PublicClient {
   async cancelInbox() { this.cancellations++; }
   async interrupt() { this.cancellations++; return { interrupted: true }; }
 }
-function controlled(client: Client) {
+const nativeProgram: NativeSearchProgram = async ({agent: role,input,call}) => {
+  const context = object(object(JSON.parse(input.text)).context);
+  const job = object(context.job);
+  if (role === "thoughtloom-weaver") {
+    if (job.purpose === "daily-review") {
+      await call("thoughtloom_complete_weave",{titleCheck:"complete",connectionCheck:"complete"});
+    } else {
+      if (job.purpose !== "connection-only") await call("thoughtloom_title_fill",{title:"Fixture generated title"});
+      await call("thoughtloom_complete_weave",{reply:"no further findings"});
+    }
+  } else if (role === "thoughtloom-evolve") {
+    await call("thoughtloom_development",{parentId:string(job.contributionId),text:"fixture development",sourceIds:[]});
+    await call("thoughtloom_title_fill",{title:"Fixture contribution title"});
+    await call("thoughtloom_complete_evolve",{reply:"fixture human reply"});
+  } else throw new Error(`Unexpected native agent ${role}`);
+};
+
+class WorkflowClient extends NativeSearchClient {
+  readonly models: NativeSession["model"][] = [];
+  unavailable = false;
+  constructor(program: NativeSearchProgram = nativeProgram) { super(program); }
+  override async serverInfo() { if (this.unavailable) throw new Error(`offline ${secret}`); return super.serverInfo(); }
+  override async sessionCreate(input: Parameters<PublicClient["sessionCreate"]>[0]) {
+    const session = await super.sessionCreate(input); this.models.push(input.model); return session;
+  }
+}
+function controlled(client: PublicClient) {
   let callback: (() => void) | undefined;
   let cancels = 0;
   const services: ResolvedAgentService[] = [];
@@ -200,18 +228,12 @@ test("bound Export route survives restart; missing protection RPC never sends th
   } finally { if (daemon) await bounded(daemon.stop(), "stop"); }
 }));
 
-for (const kind of ["weave", "evolve"] as const) test(`persisted legacy deny ${kind} recovers after lost acknowledgement without upgrading or resubmitting`, async () => fixture(async dir => {
+for (const kind of ["weave", "evolve"] as const) test(`persisted legacy deny ${kind} is retained without upgrading or resubmitting`, async () => fixture(async dir => {
   const path = join(dir, "legacy-deny.sqlite");
   let db = new Database(path), worker: ConfiguredRunWorker | undefined;
   let sequence = 0;
   const sources = { id: () => `legacy-${++sequence}`, now: () => "2030-01-02T03:04:05.000Z" };
-  class LostAckClient extends Client {
-    override async prompt(input: Parameters<PublicClient["prompt"]>[0]): Promise<InboxItem> {
-      await super.prompt(input);
-      throw new AgentUncertainError("fixture admitted before acknowledgement loss");
-    }
-  }
-  const client = new LostAckClient(); client.completeFirst = true;
+  const client = new Client();
   try {
     migrate(db);
     new SqliteStore(db).saveThought({ id: "legacy-root", text: "test-owned legacy context", title: null, author: "user", kind: "captured-original", createdAt: sources.now(), origin: "fixture", parentId: null, sourceIds: [] });
@@ -224,10 +246,13 @@ for (const kind of ["weave", "evolve"] as const) test(`persisted legacy deny ${k
     // Frozen test-owned predecessor bytes: never regenerate historical inputs using today's renderer.
     const input = JSON.stringify({ version: 1, kind: "job", instructions: ["LEGACY: no native tools; use application capabilities only"],
       context: { job: { kind, ...(kind === "evolve" ? { contributionId: run.inputThoughtId } : { subjectId: "legacy-root" }) } } });
-    new SqliteRunProtocolRepository(db).prepare(claim, { promptId: run.promptId, input });
-    const adapter = new OpenCodeAdapter(client, bindings, bindings.assertActive.bind(bindings));
-    await adapter.ensureSession(claim, legacy);
-    await expect(adapter.submit(claim, legacy, { promptId: run.promptId, input })).rejects.toThrow(AgentUncertainError);
+    const protocol = new SqliteRunProtocolRepository(db);
+    protocol.prepare(claim, { promptId: run.promptId, input });
+    bindings.bind(run.id,legacy,claim);
+    protocol.setStepState(claim,run.promptId,"submitting");
+    protocol.setStepState(claim,run.promptId,"uncertain");
+    client.sessions.set(legacy.sessionId,{id:legacy.sessionId,location:legacy.location,model:legacy.model,permissions:legacy.permissions,metadata:{owner:"thoughtloom",runId:run.id,protocolVersion:"1"}});
+    client.messages.set(legacy.sessionId,[{id:run.promptId,type:"user",text:input,time:{created:10}}]);
     expect(runs.get(run.id)?.status).toBe("uncertain");
     const saved = db.query("SELECT * FROM agent_bindings WHERE run_id=?").get(run.id);
     expect(saved).not.toBeNull();
@@ -235,17 +260,17 @@ for (const kind of ["weave", "evolve"] as const) test(`persisted legacy deny ${k
     worker = new ConfiguredRunWorker({ db, ...sources, config: { ...agent, directory: "/tmp/opencode/new-config-directory", model: { providerID: "new-provider", id: "new-model" } },
       resolve: async () => ({ url: legacy.serviceUrl }), client: () => client });
     const reopened = new SqliteRunRepository(db, sources);
-    for (let i = 0; i < 12 && reopened.get(run.id)?.status !== "failed"; i++) await worker.tick(run.id);
-    expect(reopened.get(run.id)?.status).toBe("failed");
-    expect(reopened.reply(run.id)).toMatchObject({state:"interrupted",text:kind === "evolve" ? "fixture human reply" : "no further findings"});
+    for (let i = 0; i < 12; i++) await worker.tick(run.id);
+    expect(reopened.get(run.id)?.status).toBe("uncertain");
+    expect(reopened.reply(run.id)).toBeNull();
     const subjectId = kind === "weave" ? "legacy-root" : run.inputThoughtId;
     if (!subjectId) throw new Error("Expected legacy subject");
     expect(new SqliteStore(db).getThought(subjectId)?.title).toBeNull();
     expect(db.query("SELECT * FROM agent_bindings WHERE run_id=?").get(run.id)).toEqual(saved);
     expect(new SqliteAgentBindings(db).get(run.id)).toEqual(legacy);
     expect(new SqliteRunProtocolRepository(db).steps(run.id).map(step => ({ promptId: step.promptId, input: step.input }))).toEqual([{ promptId: run.promptId, input }]);
-    expect(client.prompts).toEqual([{ sessionID: legacy.sessionId, id: run.promptId, text: input }]);
-    expect(client.models).toEqual([legacy.model]);
+    expect(client.prompts).toEqual([]);
+    expect(client.models).toEqual([]);
     expect(client.sessions.get(legacy.sessionId)?.permissions).toEqual(legacy.permissions);
   } finally { if (worker) { worker.pause(); await worker.drain(); } db.close(); }
 }));
@@ -269,7 +294,7 @@ test("configured but unreachable export remains durable without a fabricated rep
 }));
 
 test("a failed pre-dispatch history read retries the same persisted prompt without becoming uncertain", async () => fixture(async dir => {
-  class PreflightClient extends Client {
+  class PreflightClient extends WorkflowClient {
     historyCalls = 0;
     failures = 0;
     override async history(input: Parameters<PublicClient["history"]>[0]) {
@@ -288,9 +313,10 @@ test("a failed pre-dispatch history read retries the same persisted prompt witho
     const runs = new SqliteRunRepository(db, sources);
     const steps = new SqliteRunProtocolRepository(db);
     const run = operations.admitWeave("user", { subjectId: "preflight-subject", triggerId: "preflight-trigger" });
-    const client = new PreflightClient(); client.completeFirst = true;
-    const worker = new ConfiguredRunWorker({ db, config: agent, ...sources,
+    const client = new PreflightClient();
+    const worker = new ConfiguredRunWorker({ db, config: guardedAgent, ...sources,
       resolve: async () => ({ url: "http://127.0.0.1:44991", token: secret }), client: () => client });
+    client.connect(worker);
     try {
       for (let i = 0; i < 8 && client.failures === 0; i++) await worker.tick(run.id);
       expect(client.failures).toBe(1);
@@ -320,8 +346,43 @@ test("a failed pre-dispatch history read retries the same persisted prompt witho
       if (!finished) throw new Error("Expected completed run");
       expect(finished.generation).toBeGreaterThan(afterFailure.generation);
       expect(runs.reply(run.id)).toMatchObject({ text: "no further findings", state: "complete", thoughtIds: ["preflight-subject"] });
-    } finally { worker.pause(); }
+    } finally { worker.pause(); await worker.drain(); }
   } finally { db.close(); }
+}));
+
+test("lost guarded admission acknowledgement reconciles after worker replacement without a second dispatch", async () => fixture(async dir => {
+  const db = new Database(join(dir,"lost-ack.sqlite"));
+  let worker: ConfiguredRunWorker | undefined;
+  try {
+    migrate(db);
+    new SqliteStore(db).saveThought({id:"lost-subject",text:"owned context",title:"Owned",author:"user",kind:"captured-original",createdAt:"2031",origin:"fixture",parentId:null,sourceIds:[]});
+    let sequence = 0;
+    const sources = {id:() => `lost-${++sequence}`,now:() => "2031"};
+    const run = new SqliteRunOperations(db,sources).admitWeave("user",{subjectId:"lost-subject",triggerId:"lost-ack"});
+    const runs = new SqliteRunRepository(db,sources), steps = new SqliteRunProtocolRepository(db);
+    const client = new WorkflowClient(async ({call}) => { await call("thoughtloom_complete_weave",{reply:"confirmed once"}); });
+    client.dropNextAck = true;
+    const create = () => {
+      const next = new ConfiguredRunWorker({db,config:guardedAgent,...sources,
+        resolve:async () => ({url:"http://127.0.0.1:44991",token:secret}),client:() => client});
+      client.connect(next);
+      return next;
+    };
+    worker = create();
+    for (let i=0;i<30 && client.prompts.length === 0;i++) await worker.tick(run.id);
+    expect(client.prompts).toHaveLength(1);
+    expect(runs.get(run.id)?.status).toBe("uncertain");
+    const prompt = client.prompts[0], before = steps.steps(run.id);
+    expect(before[0]).toMatchObject({promptId:prompt?.id,input:prompt?.text});
+    worker.pause(); await worker.drain(); worker = create();
+    for (let i=0;i<30 && runs.get(run.id)?.status !== "completed";i++) await worker.tick(run.id);
+    expect(runs.get(run.id)?.status).toBe("completed");
+    expect(runs.reply(run.id)).toMatchObject({text:"confirmed once",state:"complete"});
+    expect(client.prompts).toEqual([prompt]);
+    expect(steps.steps(run.id)).toHaveLength(1);
+    expect(steps.steps(run.id)[0]).toMatchObject({promptId:prompt?.id,input:prompt?.text});
+    expect(client.models).toEqual([{...agent.model,variant:"s"}]);
+  } finally { if (worker) { worker.pause(); await worker.drain(); } db.close(); }
 }));
 
 test("unconfigured Evolve is unavailable before contribution admission and user routes are role-restricted", async () => fixture(async dir => {
@@ -345,8 +406,9 @@ test("unconfigured Evolve is unavailable before contribution admission and user 
 
 test("configured runtime drives scoped weave and Evolve, exposes honest user status and stops locally", async () => fixture(async dir => {
   const path = join(dir, "owned.sqlite");
-  const client = new Client(); const timer = controlled(client); const events: DaemonEvent[] = [];
-  const daemon = await bounded(startDaemon({ dbPath: path, port: 0, credentials: { user, ai }, agent }, event => events.push(event), timer.deps), "start");
+  const client = new WorkflowClient(); const timer = controlled(client); const events: DaemonEvent[] = [];
+  const daemon = await bounded(startDaemon({ dbPath: path, port: 0, credentials: { user, ai }, agent:guardedAgent }, event => events.push(event), timer.deps), "start");
+  client.connectDaemon(daemon.url);
   try {
     expect(timer.services).toEqual([]); // Attaching remains lazy until work is polled.
     const captured = await call(daemon, "/thoughts", "POST", { text: "owned original" });
@@ -372,7 +434,8 @@ test("configured runtime drives scoped weave and Evolve, exposes honest user sta
     if (!Array.isArray(ids) || typeof ids[0] !== "string") throw new Error("Expected issued development");
     expect((await call(daemon, `/thoughts/${ids[0]}`)).data).toMatchObject({ parentId: contributionId, author: "ai", text: "fixture development" });
     const evolveSession = [...client.sessions.values()].find(session => session.metadata.runId === runId);
-    expect(evolveSession?.permissions).toEqual([{ action: "*", resource: "*", effect: "allow" }]);
+    expect(evolveSession?.permissions[0]).toEqual({ action: "*", resource: "*", effect: "allow" });
+    expect(evolveSession?.permissions.some(rule => rule.action === "thoughtloom_complete_evolve" && rule.effect === "allow")).toBe(true);
     expect((await call(daemon, `/runs/${runId}?scope=history`)).status).toBe(400);
     expect((await call(daemon, `/thoughts/${root}/evolve`, "POST", { text: "bad", id: "model-owned" })).status).toBe(400);
     const pending = await call(daemon, `/thoughts/${root}/evolve`, "POST", { text: "stop me" });
@@ -387,16 +450,17 @@ test("configured runtime drives scoped weave and Evolve, exposes honest user sta
     }
   } finally { await bounded(daemon.stop(), "stop"); }
   expect(timer.cancels()).toBe(1);
-  expect(client.cancellations).toBe(0); // Daemon shutdown is not user Stop on unrelated work.
+  expect(client.interrupts).toEqual([]); // Daemon shutdown is not user Stop on unrelated work.
   const db = new Database(path, { readonly: true });
   try { expect(JSON.stringify(db.query("SELECT * FROM agent_bindings").all())).not.toContain(secret); } finally { db.close(); }
 }));
 
 test("a captured URL exposes the completed controlled Weaver outcome as a Full reply", async () => fixture(async dir => {
   const path = join(dir, "weave-outcome.sqlite");
-  const client = new Client(); client.completeFirst = true;
+  const client = new WorkflowClient();
   const timer = controlled(client);
-  const daemon = await bounded(startDaemon({ dbPath: path, port: 0, credentials: { user, ai }, agent }, () => {}, timer.deps), "start");
+  const daemon = await bounded(startDaemon({ dbPath: path, port: 0, credentials: { user, ai }, agent:guardedAgent }, () => {}, timer.deps), "start");
+  client.connectDaemon(daemon.url);
   try {
     const captured = await call(daemon, "/thoughts", "POST", { text: "https://example.test/unavailable", title: "Unavailable link" });
     expect(captured.status).toBe(201);
@@ -417,8 +481,9 @@ test("a captured URL exposes the completed controlled Weaver outcome as a Full r
 }));
 
 test("configured but unreachable native service leaves admitted work honest and durable", async () => fixture(async dir => {
-  const client = new Client(); client.unavailable = true; const timer = controlled(client);
-  const daemon = await bounded(startDaemon({ dbPath: join(dir, "owned.sqlite"), port: 0, credentials: { user, ai }, agent }, () => {}, timer.deps), "start");
+  const client = new WorkflowClient(); client.unavailable = true; const timer = controlled(client);
+  const daemon = await bounded(startDaemon({ dbPath: join(dir, "owned.sqlite"), port: 0, credentials: { user, ai }, agent:guardedAgent }, () => {}, timer.deps), "start");
+  client.connectDaemon(daemon.url);
   try {
     const root = string(object((await call(daemon, "/thoughts", "POST", { text: "offline capture" })).data).id);
     const admission = await call(daemon, `/thoughts/${root}/evolve`, "POST", { text: "retained question" });

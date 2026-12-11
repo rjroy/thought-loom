@@ -1,12 +1,28 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { ConfiguredRunWorker } from "../src/agent/configured-worker";
 import { RejectionService } from "../src/domain/rejection";
 import { RunService } from "../src/domain/run";
 import { SqliteRejectionRepository } from "../src/storage/rejection";
 import { SqliteRunRepository } from "../src/storage/run";
-import { find, fixture, knowledge, logger, now, setup } from "./agentic-search-capability-fixture";
+import { migrate, SqliteStore } from "../src/storage/sqlite";
+import { knowledge, logger, now, setup } from "./agentic-search-capability-fixture";
+import { NativeSearchClient, nativeReply, nativeSearchConfig, nativeSearchService } from "./agentic-search-native-client";
 
 for (const [boundary, fence] of [["create", "rejection"], ["submission", "rejection"], ["submission", "stop"], ["observe", "stop"]] as const) test(`${fence} fences an already authorized held native ${boundary}`, async () => {
-  await fixture(() => find(), async (db, store, worker, client, id) => {
+  const dir = mkdtempSync(join("/tmp/opencode", "search-fences-"));
+  const db = new Database(join(dir, "owned.sqlite"));
+  try {
+    migrate(db);
+    let sequence = 0;
+    const id = () => `fixture${String(++sequence).padStart(24, "0")}`;
+    const store = new SqliteStore(db), client = new NativeSearchClient(nativeReply("unused"));
+    const worker = new ConfiguredRunWorker({ db, config: nativeSearchConfig, id, now, logger,
+      resolve: async () => ({ url: nativeSearchService }), client: () => client });
+    client.connect(worker);
+    try {
     const { runId, session, sessions } = setup(db, store, id, { at: "2030-01-01T12:00:00Z", timeZone: "UTC" }, ["target"]);
     const other = sessions.create("user", "unaffected", {}).session, otherComposer = sessions.openComposer("user", other.id);
     const otherRun = sessions.admitTurn("user", other.id, "unaffected-turn", { text: "Independent work", startingThoughtIds: [],
@@ -53,5 +69,6 @@ for (const [boundary, fence] of [["create", "rejection"], ["submission", "reject
       expect(knowledge(db)).toEqual(afterFence);
       expect(db.query("SELECT status,generation,cancellation_state FROM runs WHERE id=?").get(runId)).toEqual({ status: "interrupted", generation: before.generation + 1, cancellation_state: "pending" });
     } finally { release(); if (held) await held; }
-  });
+    } finally { worker.pause(); await worker.drain(); }
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });

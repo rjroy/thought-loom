@@ -10,7 +10,8 @@ import { SqliteRunOperations } from "../src/storage/run-operations";
 import { SqliteRunWorkerState } from "../src/storage/run-worker";
 import { initialWorkerPrompt } from "./fixtures/legacy-worker-prompts";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
-import { ScriptedClient, config, knowledge, logger, now, setup } from "./agentic-search-capability-fixture";
+import { ScriptedClient, knowledge, logger, now, setup } from "./agentic-search-capability-fixture";
+import { nativeSearchConfig as config } from "./agentic-search-native-client";
 
 async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;

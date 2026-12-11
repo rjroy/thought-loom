@@ -951,46 +951,121 @@ This generic plugin smoke is separate from the multi-workflow tool path below an
 
 ### Synthetic native multi-workflow acceptance
 
-**Unavailable:** the native run is disabled while filesystem, dependency and
-process containment are being verified. The command below fails before
-preloading packages or starting a native service.
-
-The ordinary owned runtime fixture in `tests/agentic-export-tools-runtime.test.ts`
-checks admission refusal without native configuration, callback identity, and
-publication only after one owned prompt and an actual report tool submission.
-`tests/agent-runtime.test.ts` checks pre-content failure without the protection
-RPC. `tests/agentic-export-tools-storage.test.ts` checks that predecessor work
-cannot execute or publish; the history/restore fixtures seed retained
-predecessor records without reviving the old execution path.
+The [sealed launcher](../scripts/opencode-acceptance-isolation.ts) has two
+explicit modes. `--preflight` exercises the launch checks using synthetic
+children; `--native-acceptance` starts the owned OpenCode fixture. Running the
+launcher without a mode or invoking the inner native script directly is refused.
+Neither mode is part of the default suite or the
+[generic plugin compatibility smoke](#synthetic-native-plugin-compatibility-smoke).
 
 ```sh
-OPENCODE_TEST_BINARY=/absolute/verified-install/node_modules/.mise/@opencode+cli@2.4.5/node_modules/@opencode/cli/bin/opencode.exe \
-bun --no-env-file scripts/opencode-acceptance-isolation.ts
+OPENCODE_TEST_BINARY=/tmp/opencode/cli-2.4.5.AkUK9S/fixture/node_modules/@opencode/cli/bin/opencode.exe \
+  bun --no-env-file scripts/opencode-acceptance-isolation.ts --preflight
 ```
 
-Once enabled, select an existing verified direct Linux x86-64 OpenCode 2.4.5 executable and matching platform package; the path is a placeholder, not an installation command. The opt-in fixture is intended to own its native process, Hono daemon, SQLite database, temporary HOME/XDG paths and deterministic loopback provider. Its launcher must preload the pinned public `@opencode/plugin@2.4.5` SDK into a disposable directory outside isolated execution, then copy it into the fixture with the Export plugin. The fixture must not use the operator service, configuration or credentials. Project configuration discovery is disabled, and native `provider.use` policies deny all providers except the fixture's private Export provider.
-
-The separate synthetic containment probe runs without OpenCode or downloads:
+The separate opt-in command selects the launcher’s pinned disposable pair:
 
 ```sh
-bun --no-env-file scripts/opencode-containment-probe.ts
+OPENCODE_TEST_BINARY=/tmp/opencode/cli-2.4.5.AkUK9S/fixture/node_modules/@opencode/cli/bin/opencode.exe \
+  bun --no-env-file scripts/opencode-acceptance-isolation.ts --native-acceptance
 ```
 
-It requires Linux unprivileged user and network namespaces and `bwrap`. It checks private network, PID and mount namespaces, private loopback with no external routes, and host-positive file, Unix socket and IP sentinels that are unreachable inside. An explicitly mounted owned control socket remains usable. It also checks that a separately sessioned helper loses its host witness connection when the PID namespace exits and that its synthetic cancellation worker rejects a later spawn. Its system executable and library mounts are explicitly listed for this host. These checks do not yet establish containment for the real fixture or its dependencies.
+Both modes require Linux x86-64, unprivileged namespaces, `bwrap`, the
+fixture’s fixed system executable/library layout, and a compiler for spellfix.
+They verify the existing direct `@opencode/cli` and matching Linux x64 platform
+package at 2.4.5, including the pinned executable digest. Preflight can select
+an equivalent verified pair under `/tmp/opencode`; native acceptance requires
+the exact path shown. These are fixture prerequisites, not installation commands
+or production version gates. If the owned artifact is unavailable, do not
+substitute an operator installation.
 
-To check the copied-layout preparation separately, run:
+Before entering the sealed namespace, the launcher runs the synthetic
+[containment probe](../scripts/opencode-containment-probe.ts) and
+[stages a disposable source snapshot](../scripts/opencode-acceptance-snapshot.ts).
+Dependency staging can reach the public registry: it uses frozen application
+and fixture SDK lockfiles, including `@opencode/plugin@2.4.5`, with disposable
+HOME/caches and install scripts disabled. Spellfix is built in the snapshot.
+Inside, the launcher verifies the exact mount inventory, read-only staged
+files and snapshot and executable digests. Writable fixture state lives in a
+private `/tmp` tmpfs verified against the host mount devices. Private network,
+PID and mount namespaces, loopback-only routing and host sentinel checks keep
+the fixture separate from the operator service, configuration and credentials.
 
-```sh
-bun --no-env-file scripts/opencode-acceptance-snapshot.ts
-```
+Preflight validates both launch configurations and paths, checks the relocated
+plugin/SDK, worker paths and spellfix, and uses Bun stand-ins to check the
+initial and plugin-free restart namespaces. It exercises the cancellation
+fence: if cleanup starts while preparation is in progress, spawn must be
+refused. Its retained `PREFLIGHT_PASS` receipt, when successful, explicitly
+says `nativeExecutableStarted: false`; it is not evidence of OpenCode startup,
+tool execution or workflow acceptance. The standalone containment and
+copied-layout scripts are narrower diagnostics, not extra steps required by
+either launcher mode.
 
-After the containment probe succeeds, this creates an owned temporary source snapshot from the static import graph and explicit runtime resources. It uses frozen root and fixture SDK lockfiles, an isolated home and caches, and disables install scripts. Those dependency installs can access the public registry. Inside the private namespace it checks daemon and plugin imports, both relative worker paths, private `/proc` access, spellfix loading in an in-memory database, and namespace checks against two synthetic child processes. It does not start OpenCode or a daemon. It is a preparation smoke, not a full native acceptance or a substitute for review of the eventual launcher.
+Native acceptance uses the same per-start validation and cancellation fence
+for two fresh processes: an initial guarded start and a plugin-free restart.
+Both starts use fresh HOME/config roots and must pass namespace and responsive
+server PID checks. The initial start permits only the deterministic loopback
+`thoughtloom-export-provider` and `fixture-model`; project configuration is
+disabled. The restart reopens only fixture-owned native state and uses a
+deny-all provider policy. The suite checks the real daemon, native service and
+plugin with synthetic data: scoped Export, Search, Weaver, Evolve and Ideas
+tools, report publication, stale-call denial, and fork, move and restart
+boundaries. It does not exercise a live provider, an operator deployment or
+model quality.
 
-Both the launcher and direct invocation of `scripts/opencode-export-acceptance.ts` currently reject native acceptance. The planned SDK preload needs access to the public package registry.
+For a moved or plugin-free restarted session, a missing-agent denial is not
+inferred from an empty inbox or a generic error. The fixture requires a
+correlated failure. If OpenCode leaves the admitted synthetic input undelivered,
+the fixture can cancel only the single inbox row matching the admission ID,
+session, type and payload. It requires unchanged history or exactly one new
+failed idle row. A typed missing-agent error naming `thoughtloom-export` on
+that idle can establish the failure; otherwise a fresh drain failure for the
+same exact session and agent is required. A conflicting agent or an idle that
+did not fail is refused. After cancellation, the fixture rechecks the empty
+inbox, unchanged history and terminal evidence, inactive session, same server
+PID and unchanged provider arrivals.
+Each history observation starts in ascending order and follows forward cursors
+through the full history. A reverse link alone does not indicate unseen rows.
+The fixture rejects invalid or repeated forward cursors, duplicate row IDs,
+and histories exceeding eight pages or 256 rows. The receipt's `continuations`
+section records the named check, page and row counts, completion status,
+idle outcome and error type, observed state before and after, and any
+cancellation. This is fixture cleanup, not application cancellation logic.
+Run the synthetic controls without OpenCode using
+`bun --no-env-file test tests/opencode/acceptance-continuation.test.ts`.
 
-The intended tool path exercises the real plugin and daemon with the deterministic provider: Export search, full thought read and report submission, plus Search, Weaver, Evolve and Ideas tool calls. It checks owned input and session routing, cited Markdown publication, stale-call denial, and synthetic fork, move and plugin-free restart boundaries. A synthetic receipt, including redacted setup diagnostics, remains under `/tmp/opencode`. These are intended checks, not a claim that the current guarded acceptance has passed.
+The sealed native run allows 15 minutes of work and an outer 90-second margin
+for cleanup and evidence. The in-namespace bootstrap attests the sealed inputs,
+then spawns only the fixed staged Bun fixture, which repeats attestation before
+starting work. Both fixture output streams go to diagnostic stderr. After
+cleanup, the fixture writes one redacted JSON receipt (at most 64 KiB) to its
+private `/tmp/opencode`. After the fixture exits, the bootstrap relays the exact
+bytes on its dedicated stdout only if the private file is bounded and regular
+(not a symlink) and its contents match the fixture exit and seal. The host waits
+for exit and EOF and atomically retains the validated bytes at a path that is
+not mounted into the sandbox:
+`/tmp/opencode/acceptance-native-receipt-*/receipt.json`, or
+`/tmp/opencode/acceptance-preflight-receipt-*/receipt.json` for preflight.
+A successful native receipt must show both starts responsive. A completed
+failure retains its receipt and exit status. The final native sandbox forwards
+launcher `SIGINT`/`SIGTERM` by a fixed cancellation byte; the fixture can clean up
+and return 130/143, or retain a failure whose work deadline already won (1).
+An interrupted launcher never publishes a success receipt. If cleanup does not
+finish within 30 seconds of a signal or by the outer deadline, the launcher
+forcibly stops the sandbox. A hard stop, an early entry failure, or an interrupt
+after success was finalized can leave no receipt. `SIGKILL` cannot run cleanup
+handlers, so killing the launcher itself may also leave host staging. Missing
+evidence is not a pass. The synthetic
+namespace teardown check verifies its owned helper, not the absence of arbitrary
+host processes.
 
-This is not a live-provider test and does not verify an operator deployment or model quality. A successful synthetic run would not establish those behaviors.
+Run the standalone receipt regression with
+`/usr/bin/bun --no-install --no-env-file tests/opencode/receipt-channel.ts`.
+It uses the namespace bootstrap and a disposable Bun stand-in with a synthetic
+seal, not OpenCode or a provider. It checks exact receipt retention and exit
+status despite noise on both child streams, cancellation delivery and rejection
+of missing, oversized, symlinked or inconsistent receipts. It is not native
+workflow or pinned-artifact validation.
 
 ## Isolated walkthrough
 

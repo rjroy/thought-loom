@@ -19,6 +19,7 @@ import { SqliteRejectionRepository } from "../src/storage/rejection";
 import { SqliteRunRepository } from "../src/storage/run";
 import { migrate } from "../src/storage/sqlite";
 import { localStopLane } from "./fixtures/background-local-stop";
+import { NativeSearchClient } from "./agentic-search-native-client";
 
 const credentials = { user: "test-user-token-0123456789-abcdef012345", ai: "test-agent-token-0123456789-abcdef01234" };
 const history = { actor: "user", mode: "history" } as const;
@@ -387,9 +388,10 @@ async function boundedImportEntry(promise:Promise<void>):Promise<void> {
   try { await Promise.race([promise,timer.promise]); } finally { clearTimeout(timeout); }
 }
 
-async function configured(path: string, client: PublicClient, unavailable = false, onLog: (record: LogRecord) => void = () => {}) {
+async function configured(path: string, client: PublicClient, unavailable = false, onLog: (record: LogRecord) => void = () => {}, guarded = false) {
   const callbacks = new Set<() => void>();
-  const daemon = await startDaemon({ port: 0, dbPath: path, credentials, agent: configuredAgent }, () => {}, {
+  const agent = guarded ? {...configuredAgent,exportTools:{callbackToken:"owned-search-callback-token-0123456789",directory:"/tmp/opencode/import-guarded-fixture",model:{providerID:"guarded-fixture",id:"guarded-model"}}} : configuredAgent;
+  const daemon = await startDaemon({ port: 0, dbPath: path, credentials, agent }, () => {}, {
     logSink: onLog,
     resolveAgentService: async () => { if (unavailable) throw new Error("test-owned service unavailable"); return { url: "http://127.0.0.1:44991" }; },
     createPublicClient: () => client,
@@ -499,21 +501,35 @@ test("failed fallback cancellation stays pending and settles after daemon restar
 }), 5000);
 
 test("held native import does not block a second import or ordinary weave", async () => owned(async ({ path, db, imports }) => {
-  class HeldClient extends FailureClient {
+  class HeldClient extends NativeSearchClient {
+    readonly imports = new FailureClient("invalid-cuts");
     held = false;
     private releaseHold: () => void = () => {};
     private readonly gate = new Promise<void>(resolve => { this.releaseHold = resolve; });
-    constructor() { super("invalid-cuts"); }
+    constructor() { super(async ({call}) => { await call("thoughtloom_complete_weave",{reply:"no findings"}); }); }
     release() { this.releaseHold(); }
+    override async sessionCreate(input: Parameters<PublicClient["sessionCreate"]>[0]) {
+      if (input.agent !== undefined) return super.sessionCreate(input);
+      const session = await this.imports.sessionCreate(input);
+      this.sessions.set(input.id,session);
+      return session;
+    }
     override async prompt(input: Parameters<PublicClient["prompt"]>[0]): Promise<InboxItem> {
+      if (!this.imports.sessions.has(input.sessionID)) return super.prompt(input);
       if (input.text.includes("Held unique content")) { this.held = true; await this.gate; }
-      return super.prompt(input);
+      const result = await this.imports.prompt(input);
+      this.prompts.push(input);
+      return result;
+    }
+    override async history(input: Parameters<PublicClient["history"]>[0]) {
+      return this.imports.sessions.has(input.sessionID) ? this.imports.history(input) : super.history(input);
     }
   }
   const client = new HeldClient(), batch = imports.createBatch("user", "fair-native");
   const held = imports.admitFile("user", batch.id, "held", "held.md", encode("Held unique content"));
   const other = imports.admitFile("user", batch.id, "other", "other.md", encode("Other unique content"));
-  const timer = await configured(path, client);
+  const timer = await configured(path, client, false, () => {}, true);
+  client.connectDaemon(timer.daemon.url);
   try {
     const response = await fetch(new URL("/thoughts", timer.daemon.url), { method: "POST", headers: { authorization: `Bearer ${credentials.user}`, "content-type": "application/json" }, body: JSON.stringify({ text: "Ordinary fixture thought", title: "Ordinary fixture" }), signal: AbortSignal.timeout(1500) });
     expect(response.status).toBe(201);

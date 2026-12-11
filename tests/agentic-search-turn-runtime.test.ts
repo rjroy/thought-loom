@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { SearchComposerView, SearchTurnControlView } from "../src/domain/agentic-search";
 import { startDaemon } from "../src/daemon/runtime";
+import { nativeSearchConfig } from "./agentic-search-native-client";
 
 test("configured runtime commits HTTP admission and wakes supervisor while resolver is unavailable", async () => {
   const dir = await mkdtemp(join("/tmp/opencode", "search-turn-runtime-"));
@@ -16,6 +17,7 @@ test("configured runtime commits HTTP admission and wakes supervisor while resol
     const daemon = await startDaemon({ dbPath, port: 0, credentials: { user, ai }, agent: {
       service: { url: "http://127.0.0.1:44991" }, directory: dir,
       model: { providerID: "owned-provider", id: "owned-model" }, effort: { quick: null, standard: null, thorough: null },
+      exportTools: nativeSearchConfig.exportTools,
     } }, () => {}, {
       startTimer: () => { polls++; return () => {}; }, // Never fires: only the postcommit wake can dispatch.
       resolveAgentService: async () => { resolutions++; entered(); await barrier; throw new Error("owned service unavailable"); },

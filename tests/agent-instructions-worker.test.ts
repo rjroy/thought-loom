@@ -11,15 +11,17 @@ import { SqliteRunOperations } from "../src/storage/run-operations";
 import { RunAdmissionService } from "../src/domain/run";
 import { SqliteRunRepository } from "../src/storage/run";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
-import { ScriptedClient, config, logger, now } from "./agentic-search-capability-fixture";
+import { config, logger, now } from "./agentic-search-capability-fixture";
+import { NativeSearchClient, type NativeSearchProgram } from "./agentic-search-native-client";
 
 type Entry = Awaited<ReturnType<PublicClient["instructionList"]>>[number];
-class InstructionClient extends ScriptedClient {
-  readonly protectedSessions = new Set<string>();
+class InstructionClient extends NativeSearchClient {
+  readonly observedProtection = new Set<string>();
   readonly entries = new Map<string,Map<string,Entry["value"]>>();
   readonly writes: {sessionID:string;key:string;value:Entry["value"]}[] = [];
   readonly atPrompt: {sessionID:string;values:Entry["value"][]}[] = [];
   failWrites = false;
+  constructor(program: NativeSearchProgram) { super(program); }
   override async sessionCreate(input: Parameters<PublicClient["sessionCreate"]>[0]) {
     const session = {...await super.sessionCreate(input),...(input.agent === undefined ? {} : {agent:input.agent})};
     this.sessions.set(input.id,session);
@@ -27,7 +29,8 @@ class InstructionClient extends ScriptedClient {
   }
   async protectExportSession({sessionID}: {sessionID:string}): Promise<void> {
     expect(this.entries.get(sessionID)?.size ?? 0).toBe(0); // No private guidance before protection.
-    this.protectedSessions.add(sessionID);
+    if (this.sessions.get(sessionID)?.agent !== "thoughtloom-export") await super.protectExportSession({sessionID});
+    this.observedProtection.add(sessionID);
   }
   override async instructionList(input: Parameters<PublicClient["instructionList"]>[0]): ReturnType<PublicClient["instructionList"]> {
     return [...(this.entries.get(input.sessionID) ?? new Map<string,Entry["value"]>()).entries()].map(([key,value]) => ({key,value}));
@@ -44,6 +47,10 @@ class InstructionClient extends ScriptedClient {
   }
   override async prompt(input: Parameters<PublicClient["prompt"]>[0]) {
     this.atPrompt.push({sessionID:input.sessionID,values:[...(this.entries.get(input.sessionID)?.values() ?? [])]});
+    if (this.sessions.get(input.sessionID)?.agent === "thoughtloom-export") {
+      this.prompts.push(input);
+      return {id:input.id,sessionID:input.sessionID,type:"user" as const,payload:{text:input.text},delivery:"queue" as const,time:{created:10}};
+    }
     return super.prompt(input);
   }
 }
@@ -52,7 +59,7 @@ async function fixture(action: (f: {
   db:Database; store:SqliteStore; settings:SqliteAgentInstructions; client:InstructionClient;
   worker:ConfiguredRunWorker; sources:{id:() => string;now:typeof now;logger:typeof logger;sessionId:() => string;promptId:() => string};
   restart:() => Promise<ConfiguredRunWorker>;
-}) => Promise<void>, output: (index:number,input:string) => object): Promise<void> {
+}) => Promise<void>, program: NativeSearchProgram): Promise<void> {
   const dir = mkdtempSync(join("/tmp/opencode","agent-instructions-worker-")), db = new Database(join(dir,"owned.sqlite"));
   let worker: ConfiguredRunWorker | undefined;
   try {
@@ -60,10 +67,14 @@ async function fixture(action: (f: {
     let sequence = 0;
     const id = () => `fixture${String(++sequence).padStart(24,"0")}`;
     const sources = {id,now,logger,sessionId:() => `ses_${id()}`,promptId:() => `msg_${id()}`};
-    const store = new SqliteStore(db), settings = new SqliteAgentInstructions(db,logger), client = new InstructionClient(output);
-    const create = () => new ConfiguredRunWorker({db,...sources,config:{...config,
+    const store = new SqliteStore(db), settings = new SqliteAgentInstructions(db,logger), client = new InstructionClient(program);
+    const create = () => {
+      const next = new ConfiguredRunWorker({db,...sources,config:{...config,
       exportTools:{callbackToken:"owned-export-token",directory:join(dir,"guarded"),model:{providerID:"owned-export-provider",id:"owned-export-model"}}},
       resolve:async () => ({url:"http://127.0.0.1:44991"}),client:() => client});
+      client.connect(next);
+      return next;
+    };
     worker = create();
     const initial = worker;
     await action({db,store,settings,client,worker:initial,sources,restart:async () => {
@@ -84,7 +95,13 @@ async function until(worker:ConfiguredRunWorker, id:string, predicate:() => bool
   for (let i=0;i<50 && !predicate();i++) await worker.tick(id);
   expect(predicate()).toBe(true);
 }
-const done = () => ({version:1,kind:"complete",reply:"owned reply"});
+const complete: NativeSearchProgram = async ({agent,call}) => {
+  if (agent === "thoughtloom-weaver") await call("thoughtloom_complete_weave",{reply:"owned reply"});
+  else if (agent === "thoughtloom-evolve") await call("thoughtloom_complete_evolve",{reply:"owned reply"});
+  else if (agent === "thoughtloom-search") await call("thoughtloom_submit_search_reply",{reply:"No findings",disposition:"done",sourceThoughtIds:[]});
+  else if (agent === "thoughtloom-export") await call("thoughtloom_submit_report",{markdown:"Owned report",sourceThoughtIds:[]});
+  else throw new Error(`Unexpected fixture agent ${agent}`);
+};
 
 test("each run kind receives only its own saved guidance before its first native prompt", async () => fixture(async f => {
   seed(f.store);
@@ -100,20 +117,20 @@ test("each run kind receives only its own saved guidance before its first native
     const observed = f.client.atPrompt.find(item => f.client.sessions.get(item.sessionID)?.metadata.runId === run.id);
     expect(observed?.values).toEqual([guidance]);
     const sessionId = observed?.sessionID;
-    expect(sessionId && f.client.sessions.get(sessionId)?.permissions).toEqual(run.kind === "export" ?
-      exportToolPermissions : [{action:"*",resource:"*",effect:permission}]);
+    const permissions = sessionId === undefined ? undefined : f.client.sessions.get(sessionId)?.permissions;
+    if (run.kind === "export") expect(permissions).toEqual(exportToolPermissions);
+    else {
+      expect(permissions?.[0]).toEqual({action:"*",resource:"*",effect:permission});
+      expect(permissions?.some(rule => rule.action === (run.kind === "search" ? "thoughtloom_submit_search_reply" : `thoughtloom_complete_${run.kind}`) && rule.effect === "allow")).toBe(true);
+    }
+    expect(sessionId && f.client.observedProtection.has(sessionId)).toBe(true);
     if (run.kind === "export") {
-      expect(sessionId && f.client.protectedSessions.has(sessionId)).toBe(true);
       expect(f.client.prompts.find(prompt => prompt.sessionID === sessionId)?.text).toContain("owned export");
     }
   }
-}, (_index,input) => {
-  if (input.includes("thoughtloom_submit_report")) return {};
-  const value = JSON.parse(input) as {context?:{job?:{kind?:string}}};
-  return value.context?.job?.kind === "search" ? {version:1,kind:"search-reply",reply:"No findings",disposition:"done",sourceThoughtIds:[]} : done();
-}));
+}, complete));
 
-test("queued work captures the latest settings at preparation and retains them across restart and capability subturns", async () => fixture(async f => {
+test("queued work captures guidance at preparation and retains it across restart and native tool calls", async () => fixture(async f => {
   seed(f.store);
   const run = new SqliteRunOperations(f.db,f.sources).admitWeave("user",{subjectId:"subject",triggerId:"snapshot-test"});
   f.settings.save({weaver:"OLD",evolve:"",search:"",export:"",revision:0});
@@ -124,17 +141,18 @@ test("queued work captures the latest settings at preparation and retains them a
   expect(f.client.prompts).toHaveLength(0);
   f.settings.save({weaver:"NEW",evolve:"",search:"",export:"",revision:1});
   const resumed = await f.restart();
-  await until(resumed,run.id,() => f.client.prompts.length === 2);
+  await until(resumed,run.id,() => f.client.prompts.length === 1);
   expect(step()?.input).toBe(prepared);
   expect(f.client.prompts[0]?.text).toBe(prepared);
-  expect(f.client.atPrompt.map(item => item.values)).toEqual([["OLD"],["OLD"]]);
+  expect(f.client.atPrompt.map(item => item.values)).toEqual([["OLD"]]);
   const sessionId = f.client.prompts[0]?.sessionID;
   if (!sessionId) throw new Error("Expected the owned initial prompt session");
   expect(f.client.writes.filter(item => item.sessionID === sessionId)).toHaveLength(1);
   await until(resumed,run.id,() => state(f.db,run.id) === "completed");
   await resumed.tick(run.id);
-  expect(f.client.prompts).toHaveLength(2);
-}, index => index === 0 ? {version:1,kind:"request",request:{capability:"readThought",arguments:{id:"subject"}}} : done()));
+  expect(f.client.prompts).toHaveLength(1);
+  expect(f.client.messages.get(sessionId)?.some(message => message.type === "assistant" && message.toolCalls?.some(call => call.name === "thoughtloom_read_thought"))).toBe(true);
+}, async context => { await context.call("thoughtloom_read_thought",{id:"subject"}); await complete(context); }));
 
 test("failed instruction synchronization does not submit and retry uses the captured guidance", async () => fixture(async f => {
   seed(f.store);
@@ -148,7 +166,7 @@ test("failed instruction synchronization does not submit and retry uses the capt
   await until(f.worker,run.id,() => f.client.prompts.length === 1);
   expect(f.client.atPrompt[0]?.values).toEqual(["CAPTURED"]);
   expect(f.client.writes).toHaveLength(1);
-}, () => done()));
+}, complete));
 
 test("lost native admission acknowledgement is observed without rewriting guidance or submitting again", async () => fixture(async f => {
   seed(f.store);
@@ -163,7 +181,7 @@ test("lost native admission acknowledgement is observed without rewriting guidan
   expect(f.client.prompts).toHaveLength(1);
   expect(f.client.writes).toHaveLength(1);
   expect(f.client.atPrompt[0]?.values).toEqual(["ONCE"]);
-}, () => done()));
+}, complete));
 
 test("a later turn in an existing saved Search conversation gets the current guidance in a fresh session", async () => fixture(async f => {
   f.settings.save({weaver:"",evolve:"",search:"FIRST",export:"",revision:0});
@@ -181,5 +199,9 @@ test("a later turn in an existing saved Search conversation gets the current gui
   expect(f.client.atPrompt[0]?.sessionID).not.toBe(f.client.atPrompt[1]?.sessionID);
   expect(f.client.prompts[1]?.text).toContain("original question");
   expect(f.client.prompts[1]?.text).toContain("owned clarification");
-  for (const item of f.client.atPrompt) expect(f.client.sessions.get(item.sessionID)?.permissions).toEqual([{action:"*",resource:"*",effect:"deny"}]);
-}, () => ({version:1,kind:"search-reply",reply:"owned clarification",disposition:"awaiting-user",sourceThoughtIds:[]})));
+  for (const item of f.client.atPrompt) {
+    const permissions = f.client.sessions.get(item.sessionID)?.permissions;
+    expect(permissions?.[0]).toEqual({action:"*",resource:"*",effect:"deny"});
+    expect(permissions?.some(rule => rule.action === "thoughtloom_submit_search_reply" && rule.effect === "allow")).toBe(true);
+  }
+}, async ({call}) => { await call("thoughtloom_submit_search_reply",{reply:"owned clarification",disposition:"awaiting-user",sourceThoughtIds:[]}); }));

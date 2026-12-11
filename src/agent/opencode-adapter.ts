@@ -302,8 +302,10 @@ export class OpenCodeAdapter {
       if (binding.exportAgent !== undefined) {
         if (prompts.length !== 1) throw new AgentBindingError("Native Export must own exactly one prompt");
         const observed = exportHistory(binding,current,messages,inbox,active);
-        if (observed.state === "terminal" && observed.publicationReady && this.bindings.exportReceiptsMatch?.(claim.runId,observed.occurrences,true)) {
-          return {state:"export-settled",outcome:observed.outcome,occurrences:observed.occurrences};
+        if (observed.state === "terminal" && this.bindings.exportReceiptsMatch?.(claim.runId,observed.occurrences,true)) {
+          // Export storage treats success as permission to publish; a nonpublishable terminal success must settle as failed.
+          const outcome = observed.outcome === "succeeded" && !observed.publicationReady ? "failed" : observed.outcome;
+          return {state:"export-settled",outcome,occurrences:observed.occurrences};
         }
         const state = observed.state === "terminal" ? "uncertain" : observed.state;
         this.assertActive(claim,current,state);

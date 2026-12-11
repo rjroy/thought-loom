@@ -85,3 +85,25 @@ test("durable call reservations serialize and survive plugin restarts", async ()
   await expect(new DurableCallIds(storage).reserve("ses_a", call)).rejects.toThrow();
   await expect(new DurableCallIds(storage).reserve("ses_b", call)).resolves.toBeUndefined();
 });
+
+test("completed sessions do not exhaust origins while pending calls and durable replay protection survive", async () => {
+  const data = new Map<string, string[]>();
+  const storage = { async get(key: string) { return data.get(key); }, async set(key: string, value: string[]) { data.set(key, value); } };
+  const ledger = new DurableCallIds(storage);
+  const origins = new CallOrigins();
+  const calls = [{ id: "call_0", tool: "thoughtloom_search" }];
+  const pending = { sessionId: "ses_pending", promptId: "msg_pending", requestId: "req_pending" };
+  await ledger.reserve(pending.sessionId, calls);
+  origins.bind(pending, calls);
+
+  for (let i = 0; i < 1025; i++) {
+    const grant = { sessionId: `ses_${i}`, promptId: `msg_${i}`, requestId: `req_${i}` };
+    await ledger.reserve(grant.sessionId, calls);
+    origins.bind(grant, calls);
+    expect(origins.take(grant.sessionId, calls[0].id, calls[0].tool)).toEqual(grant);
+  }
+
+  await expect(ledger.reserve("ses_0", calls)).rejects.toThrow();
+  expect(() => origins.take("ses_0", calls[0].id, calls[0].tool)).toThrow();
+  expect(origins.take(pending.sessionId, calls[0].id, calls[0].tool)).toEqual(pending);
+});

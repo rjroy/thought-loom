@@ -133,31 +133,49 @@ export class DurableCallIds {
   }
 }
 
-/** Session-local tombstones are retained for this process, with hard fail-closed bounds. */
+type OriginSession = {
+  calls: Map<string, { grant: Grant; tool: string } | null>;
+  pending: number;
+};
+
+/** Keep tombstones until capacity requires reclaiming a fully consumed session.
+ * Durable reservation before bind protects against reuse after reclamation. */
 export class CallOrigins {
-  private sessions = new Map<string, Map<string, { grant: Grant; tool: string } | null>>();
+  private sessions = new Map<string, OriginSession>();
   private static readonly MAX_SESSIONS = 1024;
   private static readonly MAX_CALLS_PER_SESSION = 4096;
 
   bind(grant: Grant, calls: readonly Call[]): void {
     if (!calls.length) return;
     let session = this.sessions.get(grant.sessionId);
-    if (!session && this.sessions.size >= CallOrigins.MAX_SESSIONS) throw new Error("Origin session limit");
-    if ((session?.size ?? 0) + calls.length > CallOrigins.MAX_CALLS_PER_SESSION) throw new Error("Origin call limit");
+    if ((session?.calls.size ?? 0) + calls.length > CallOrigins.MAX_CALLS_PER_SESSION) throw new Error("Origin call limit");
     const ids = new Set<string>();
     for (const call of calls) {
-      if (!identifier.test(call.id) || !identifier.test(call.tool) || session?.has(call.id) || ids.has(call.id)) throw new Error("Duplicate or invalid call origin");
+      if (!identifier.test(call.id) || !identifier.test(call.tool) || session?.calls.has(call.id) || ids.has(call.id)) throw new Error("Duplicate or invalid call origin");
       ids.add(call.id);
     }
-    if (!session) { session = new Map(); this.sessions.set(grant.sessionId, session); }
-    for (const call of calls) session.set(call.id, { grant: Object.freeze({ ...grant }), tool: call.tool });
+    if (!session) {
+      if (this.sessions.size >= CallOrigins.MAX_SESSIONS) {
+        for (const [sessionId, candidate] of this.sessions) {
+          if (candidate.pending !== 0) continue;
+          this.sessions.delete(sessionId);
+          break;
+        }
+        if (this.sessions.size >= CallOrigins.MAX_SESSIONS) throw new Error("Origin session limit");
+      }
+      session = { calls: new Map(), pending: 0 };
+      this.sessions.set(grant.sessionId, session);
+    }
+    for (const call of calls) session.calls.set(call.id, { grant: Object.freeze({ ...grant }), tool: call.tool });
+    session.pending += calls.length;
   }
 
   take(sessionId: string, id: string, tool: string): Grant {
     const session = this.sessions.get(sessionId);
-    const entry = session?.get(id);
+    const entry = session?.calls.get(id);
     if (!entry || entry.tool !== tool || !session) throw new Error("Call origin unavailable");
-    session.set(id, null);
+    session.calls.set(id, null);
+    session.pending--;
     return entry.grant;
   }
 }

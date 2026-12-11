@@ -4,9 +4,10 @@ import { CallOrigins, DurableCallIds, readChatResponse } from "./origin";
 import { callbackFetch } from "./callback";
 import { guardedLocation, inputModalities, supportedModel } from "./config";
 import { checkPrivateSource, clearBaseCatalog } from "./catalog";
-import { equal, hash, validateWire, type Dispatch } from "./wire";
+import { equal, hash, validateWire, withSearchClock, type Dispatch, type Witness } from "./wire";
 import { isApplicationTool, isNativeTool, isProfile, nativeToolsAllowed, profileAllows, profiles, schemas } from "./profiles";
 import { checkChildDispatch, matchChild, validateChildMessages, validateChildWire, type ChildBinding } from "./child";
+import { readSearchClockCallback } from "./search-clock";
 
 const PROVIDER = "thoughtloom-export-provider";
 const object = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -66,6 +67,24 @@ export default Plugin.define({ id: "thoughtloom-export", async setup(ctx) {
     if (response.status === 204) return undefined;
     const bytes = await bounded(response.body, 1024 * 1024, 10000);
     return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
+  };
+  const authorizeModelContext = async (grant: { ownerId: string; promptId: string; requestId: string },
+    results: readonly Witness[], allowSearchClock: boolean) => {
+    const response = await callbackFetch(new URL("/internal/opencode/v1/model-context", daemon), callbackToken,
+      { sessionId: grant.ownerId, promptId: grant.promptId, requestId: grant.requestId, results });
+    if (response.status === 204) return undefined;
+    if (!allowSearchClock || response.status !== 200
+        || response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
+      void response.body?.cancel().catch(() => {});
+      throw new Error("Model context callback denied or invalid");
+    }
+    const bytes = await bounded(response.body, 4096, 10000);
+    try {
+      return readSearchClockCallback(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+    } catch {
+      // JSON and Intl errors can quote malformed callback data.
+      throw new Error("Invalid Search clock callback");
+    }
   };
   const dispatch = async (sessionId: string): Promise<Dispatch> => {
     const value = await post("dispatch", { sessionId });
@@ -198,7 +217,7 @@ export default Plugin.define({ id: "thoughtloom-export", async setup(ctx) {
       validateChildWire(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown, child.binding, modelId);
       const grant = Object.freeze({ sessionId: event.sessionID, ownerId: child.binding.parentId, promptId: current.promptId,
         requestId: randomUUID(), agent: event.agent, tools: Object.freeze([]), child: true as const });
-      await post("model-context", { sessionId: grant.ownerId, promptId: grant.promptId, requestId: grant.requestId, results: [] });
+      await authorizeModelContext(grant, [], false);
       requests.set(event.request, grant);
       return;
     }
@@ -211,8 +230,14 @@ export default Plugin.define({ id: "thoughtloom-export", async setup(ctx) {
     const results = validateWire(body, history, current, modelId, modalities);
     const wireTools = typeof body === "object" && body !== null && "tools" in body && Array.isArray(body.tools)
       ? body.tools.map(tool => tool.function.name as string) : [];
-    const grant = Object.freeze({ sessionId: event.sessionID, ownerId: event.sessionID, promptId: current.promptId, requestId: randomUUID(), agent: current.agent, tools: Object.freeze(wireTools) });
-    await post("model-context", { sessionId: grant.sessionId, promptId: grant.promptId, requestId: grant.requestId, results });
+    const search = current.agent === "thoughtloom-search";
+    // Native retries rebuild the request; only the exact pre-attachment wire and witnesses share a Search lease.
+    const requestId = search ? hash(JSON.stringify(["thoughtloom-search-model-context/v1",
+      event.sessionID, current.promptId, current.agent, PROVIDER, modelId, hash(bytes), results])) : randomUUID();
+    const grant = Object.freeze({ sessionId: event.sessionID, ownerId: event.sessionID, promptId: current.promptId,
+      requestId, agent: current.agent, tools: Object.freeze(wireTools) });
+    const clockContext = await authorizeModelContext(grant, results, search);
+    if (clockContext) event.request = withSearchClock(event.request, body, clockContext);
     requests.set(event.request, grant);
   });
   await ctx.session.hook("http.response", async event => {

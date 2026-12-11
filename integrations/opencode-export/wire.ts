@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { isApplicationTool, isNativeTool, isProfile, nativeToolsAllowed, profileAllows } from "./profiles";
 import { nativeProjection } from "./native-projection";
+import type { readSearchClockCallback } from "./search-clock";
 
-export const hash = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+export const hash = (input: string | Uint8Array) => createHash("sha256").update(input).digest("hex");
 const obj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 export const equal = (a: unknown, b: unknown): boolean => {
   if (a === b) return true;
@@ -14,6 +15,24 @@ export const equal = (a: unknown, b: unknown): boolean => {
 
 export type Dispatch = { state: "active"; promptId: string; inputSha256: string; agent: string; tools: string[]; nativeTools?: true };
 export type Witness = { messageId: string; toolCallId: string; contentSha256: string };
+
+/** Add trusted clock data to this provider request only, never to native history. */
+export function withSearchClock(request: Request, body: unknown, clockContext: ReturnType<typeof readSearchClockCallback>): Request {
+  if (!obj(body) || !Array.isArray(body.messages)) throw new Error("Missing authorized Search messages");
+  const content = "Thoughtloom Search clock context: requestAnchor is unchanged and anchors relative dates in the original request. "
+    + "observedNow describes a reported client sample and daemon timing, not a live client clock or authority to change record timestamps.\n"
+    + JSON.stringify({ clockContext });
+  const messages = [...body.messages];
+  const firstNonSystem = messages.findIndex(message => !obj(message) || message.role !== "system");
+  if (firstNonSystem < 0) throw new Error("Missing authorized Search input");
+  messages.splice(firstNonSystem, 0, { role: "system", content });
+  const headers = new Headers(request.headers);
+  for (const name of ["content-length", "transfer-encoding", "content-encoding", "content-md5", "digest", "content-digest", "repr-digest"]) {
+    headers.delete(name);
+  }
+  headers.set("content-type", "application/json");
+  return new Request(request, { headers, body: JSON.stringify({ ...body, messages }) });
+}
 
 /** Restrict this first wire dialect to plain text and direct function calls. */
 export function validateWire(body: unknown, native: unknown, dispatch: Dispatch, model: string, modalities: readonly string[] = ["text"]): Witness[] {

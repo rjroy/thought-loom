@@ -6,8 +6,9 @@ import { startDaemon, type RunningDaemon } from "../src/daemon/runtime";
 import type { SearchComposerView, SearchTurnControlView } from "../src/domain/agentic-search";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
 import { createLogger } from "../src/logging";
-import { ScriptedClient } from "./agentic-search-capability-fixture";
+import { NativeSearchClient, nativeReply, nativeSearchConfig } from "./agentic-search-native-client";
 import { sealDailyReview, sealedReviewNow } from "./fixtures/seal-daily-review";
+import { searchToolNames } from "../src/storage/search-tool-actions";
 
 const credentials = { user: "owned-user-012345678901234567890123456789", ai: "owned-agent-01234567890123456789012345678" };
 const logger = createLogger("error", () => {});
@@ -25,7 +26,7 @@ function readonly<T>(path: string, fn: (db: Database) => T): T {
 
 for (const stopFirst of [false, true]) test(`configless runtime locally deletes qualified bound search ${stopFirst ? "after Stop" : "while active"}`, async () => {
   const dir = await mkdtemp(join("/tmp/opencode", "configless-retention-")), dbPath = join(dir, "owned.sqlite");
-  const client = new ScriptedClient(() => ({ version: 1, kind: "search-reply", reply: "PRIVATE-FAKE-REPLY", disposition: "done", sourceThoughtIds: [] }));
+  const client = new NativeSearchClient(nativeReply("PRIVATE-FAKE-REPLY"));
   client.holdOutput = true;
   let configured: RunningDaemon | undefined, plain: RunningDaemon | undefined, reopened: RunningDaemon | undefined;
   let poll: (() => void) | undefined, forbiddenCalls = 0;
@@ -39,10 +40,11 @@ for (const stopFirst of [false, true]) test(`configless runtime locally deletes 
     } finally { seed.close(); }
     const beforeLibrary = readonly(dbPath, library);
     configured = await startDaemon({ dbPath, port: 0, credentials, agent: { service: { url: "http://127.0.0.1:44991" }, directory: dir,
-      model: { providerID: "owned-provider", id: "owned-model" }, effort: { quick: null, standard: null, thorough: null } } }, () => {}, {
+      model: { providerID: "owned-provider", id: "owned-model" }, effort: { quick: null, standard: null, thorough: null }, exportTools: nativeSearchConfig.exportTools } }, () => {}, {
       startTimer: callback => { poll = callback; return () => {}; }, resolveAgentService: async () => ({ url: "http://127.0.0.1:44991" }),
       createPublicClient: () => client, logSink: () => {}, now: () => sealedReviewNow,
     });
+    client.connectDaemon(configured.url);
     const created = await request(configured, "/search-sessions", { method: "POST", body: {}, key: "session-key" });
     expect(created.status).toBe(201);
     const { session } = await created.json() as { session: { id: string } };
@@ -55,7 +57,10 @@ for (const stopFirst of [false, true]) test(`configless runtime locally deletes 
     for (let i = 0; i < 100 && client.prompts.length === 0; i++) { poll?.(); await Bun.sleep(10); }
     expect(client.prompts).toHaveLength(1); expect(client.scriptErrors).toEqual([]);
     const prompt = client.prompts[0]; if (!prompt) throw new Error("missing admitted native prompt");
-    expect(client.sessions.get(prompt.sessionID)?.permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
+    expect(client.sessions.get(prompt.sessionID)?.permissions).toEqual([
+      { action: "*", resource: "*", effect: "deny" },
+      ...[...searchToolNames].sort().map(action => ({ action, resource: "*", effect: "allow" as const })),
+    ]);
     await configured.stop(); configured = undefined;
     const oldBinding = readonly(dbPath, db => db.query("SELECT execution_owner_id,session_id FROM agent_bindings WHERE run_id=?").get(control.run.id)) as { execution_owner_id: string | null; session_id: string } | null;
     expect(oldBinding?.execution_owner_id).toEqual(expect.any(String)); expect(oldBinding?.session_id).toBe(prompt.sessionID);

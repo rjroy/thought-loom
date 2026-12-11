@@ -10,14 +10,14 @@ import { nativeWorkflowDigest, nativeWorkflowProtocol, type NativeWorkflowOccurr
 import { createLogger } from "../src/logging";
 import { ExecutionOwnerLease } from "../src/storage/execution-owner";
 import { SqliteNativeWorkflowTools } from "../src/storage/native-workflow-tools";
-import { admitNativeWorkflowTools, nativeWorkflowOwnedTables, sealNativeWorkflowInitialThoughts } from "../src/storage/native-workflow-tools-schema";
+import { admitNativeWorkflowTools, nativeSearchClockIssueTable, nativeWorkflowOwnedTables, sealNativeWorkflowInitialThoughts } from "../src/storage/native-workflow-tools-schema";
 import { readRun } from "../src/storage/run-record";
 import { SqliteSearchCleanup } from "../src/storage/search-cleanup";
 import { SqliteSearchRetention } from "../src/storage/search-retention";
 import { SqliteSearchToolActions, searchReplyTool, searchToolNames } from "../src/storage/search-tool-actions";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
 import { immediate } from "../src/storage/transaction";
-import { ScriptedClient } from "./agentic-search-capability-fixture";
+import { knowledge, ScriptedClient } from "./agentic-search-capability-fixture";
 
 const logger = createLogger("error",() => {});
 const now = () => "2030-01-01T12:00:03.000Z";
@@ -109,15 +109,25 @@ test("Delete erases a native Search admission that was never bound or submitted"
 
 test("Delete erases a settled native Search reply and discovery, including their receipt journal", async () => fixture((db,store,lease,id) => {
   const owned = admit(db,store,id), work = enter(db,lease,owned), {run,session,sources} = owned;
+  const anchor = {clock:{at:now(),timeZone:"UTC"},daemonObservedAt:now()};
+  const clockContext = {requestAnchor:anchor,observedNow:{...anchor,daemonNow:now(),ageMs:0,source:"last-reported",
+    clientMinusDaemonMs:0,offsetBasis:"apparent-including-transit-delay",backwardClockDiscontinuity:false}};
+  db.run(`INSERT INTO ${nativeSearchClockIssueTable}(run_id,request_id,clock_context_json) VALUES (?,?,?)`,
+    [run.id,"request-0",JSON.stringify(clockContext)]);
+  expect(db.query(`SELECT clock_context_json FROM ${nativeSearchClockIssueTable} WHERE run_id=?`).get(run.id))
+    .toEqual({clock_context_json:JSON.stringify(clockContext)});
   work.call(2,searchReplyTool,{reply:privateReply,disposition:"done",sourceThoughtIds:["target"]},[work.full]);
   expect(work.settle()).toBe("completed");
   expect(db.query("SELECT why FROM search_discoveries WHERE added_run_id=?").get(run.id)).toEqual({why:privateRationale});
   expect(db.query("SELECT text FROM search_messages WHERE run_id=? AND role='assistant'").get(run.id)).toEqual({text:privateReply});
   const retired: string[] = [];
   const retention = SqliteSearchRetention.forWorker(db,lease,ids => retired.push(...ids),logger);
+  const beforeDelete = knowledge(db);
   store.searchSessions(sources,retention).delete("user",session.id);
   expect(retired).toEqual([run.id]);
   expectErased(db,run.id,session.id);
+  expect(knowledge(db)).toEqual(beforeDelete);
+  expect(JSON.stringify(db.query("SELECT * FROM search_native_cleanup WHERE run_id=?").all(run.id))).not.toContain(now());
 }));
 
 function interruptedHistory(promptId: string, occurrences: readonly NativeWorkflowOccurrence[]): NativeMessage[] {

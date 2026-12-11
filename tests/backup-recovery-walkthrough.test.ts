@@ -16,6 +16,9 @@ import { nativeCompletion, nativeTool } from "./fixtures/native-workflow-worker"
 import { mediaApiCredentials as credentials, object, receipt, text, upload } from "./fixtures/media-import-api";
 import { independentPng } from "./fixtures/media-rasters";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
+import { SqliteScheduledTitles } from "../src/storage/title-scheduling";
+import { SqliteRunRepository } from "../src/storage/run";
+import { SqliteRunWorkerState } from "../src/storage/run-worker";
 import { sealDailyReview, sealedReviewNow } from "./fixtures/seal-daily-review";
 
 const remote = "https://backup.invalid/owned/walkthrough.git";
@@ -175,6 +178,16 @@ test("owned online Git revision restores through the standalone command without 
       new SqliteStore(seed).saveThought({ id: "review-seal-subject", text: "owned review seal subject", title: null,
         author: "user", kind: "captured-original", createdAt: "2030-01-01T00:00:00.000Z", origin: "fixture", parentId: null, sourceIds: [] });
       sealDailyReview(seed);
+      // Seal the separate daily title ledger too, so restored scans cannot admit new fixture work.
+      let sequence = 0;
+      const sources = { id: () => `owned-title-seal-${++sequence}`, now: () => sealedReviewNow };
+      const titles = new SqliteScheduledTitles(seed, sources).admitDueBatch(sealedReviewNow, true);
+      expect(titles.kind).toBe("admitted");
+      if (titles.kind !== "admitted") throw new Error("Expected owned title seal");
+      for (const runId of titles.runIds) {
+        new SqliteRunRepository(seed, sources).stop(runId);
+        expect(new SqliteRunWorkerState(seed, sources).settleUnsubmitted(runId)).toBe(true);
+      }
     } finally { seed.close(); }
 
     // Produce real rowless cleanup using the normal search worker and the owned decoded native client.
@@ -187,6 +200,7 @@ test("owned online Git revision restores through the standalone command without 
     await waitFor(() => read(source, db => db.query<{status:string},[string]>("SELECT status FROM runs WHERE id=?").get(cleanupRun)?.status === "uncertain"),
       "owned Search submission with lost acknowledgement");
     expect(client.prompts).toHaveLength(1);
+    expect(client.prompts.map(prompt => client.sessions.get(prompt.sessionID)?.metadata.runId)).toEqual([cleanupRun]);
     expect(client.scriptErrors).toEqual([]);
     client.historyUnavailable = true;
     expect((await request(`/search-sessions/${sessionId}`, { method: "DELETE" })).status).toBe(204);

@@ -162,10 +162,10 @@ export class RunWorker {
     const role = (run: RunRecord) => run.kind === "search" ? search : writing;
     this.workflowActions = {tools:run => role(run).tools(run),invoke:(context,tool,args) => role(context.run).invoke(context,tool,args),
       settle:context => role(context.run).settle(context)};
-    this.workflowToolBroker = new SqliteNativeWorkflowTools(db,this.workflowActions,this.logger);
+    this.searchClock = new SqliteSearchPromptClock(db,dependencies.now,dependencies.searchClock);
+    this.workflowToolBroker = new SqliteNativeWorkflowTools(db,this.workflowActions,this.logger,this.searchClock);
     this.bindings = new WorkerBindings(db,runId => this.localFence(runId),this.logger,this.workflowToolBroker,dependencies.executionOwner);
     this.runs = new SqliteRunRepository(db,dependencies);
-    this.searchClock = new SqliteSearchPromptClock(db,dependencies.now,dependencies.searchClock);
     this.steps = new SqliteRunProtocolRepository(db,this.logger,this.searchClock);
     this.operations = new SqliteRunOperations(db,dependencies);
     this.state = new SqliteRunWorkerState(db,dependencies,this.searchClock);

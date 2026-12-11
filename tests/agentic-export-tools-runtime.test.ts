@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { AgentSessionMissingError } from "../src/agent/errors";
+import { exportHistory } from "../src/agent/export-tool-history";
 import type { InboxItem, NativeMessage, NativeSession, PublicClient } from "../src/agent/opencode-adapter";
 import type { AgentConfig } from "../src/daemon/agent-config";
 import { startDaemon, type RunningDaemon } from "../src/daemon/runtime";
@@ -62,6 +63,7 @@ class ExportClient implements PublicClient {
   readonly executing = new Set<string>();
   callback?: Post;
   reply?: Reply;
+  finalFinish = "stop";
   failure?: { error: unknown };
 
   async serverInfo() { return { version: "99.0.0-fixture" }; }
@@ -103,7 +105,7 @@ class ExportClient implements PublicClient {
       const output = await this.reply(input, messages);
       const created = nextTime(messages);
       messages.push({ id: `${id}-final`, type: "assistant", time: { created, completed: created + 1 },
-        content: [{ type: "text", text: output }], finish: "stop" },
+        content: [{ type: "text", text: output }], finish: this.finalFinish },
       { id: `${id}-idle`, type: "idle", time: { created: created + 2 }, outcome: "succeeded" });
       return { id, sessionID, type: "user", payload: { text }, delivery: "queue", time: { created: 10 } };
     } catch (error) {
@@ -328,6 +330,57 @@ test("tool-mode Export only publishes a native submission citing a read from a p
     const db = new Database(dbPath, { readonly: true });
     try {
       expect(db.query("SELECT run_id AS runId, markdown FROM export_reports").all()).toEqual([{ runId, markdown }]);
+    } finally { db.close(); }
+  }));
+
+test("reconciled Export with a non-stop final finish fails without publishing its staged report", async () =>
+  withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {
+    client.finalFinish = "length";
+    const admission = admit(owned,"Write a truncated terrace report");
+    const download = async () => request(owned, `/exports/agentic/${await admission}`);
+    let calls: Awaited<ReturnType<typeof exerciseToolExport>> | undefined;
+    client.reply = async (input,messages) => {
+      calls = await exerciseToolExport(post,input,messages,download);
+      return "Truncated final response";
+    };
+    const runId = await admission;
+    const deadline = performance.now() + 3000;
+    do {
+      pulse();
+      if (client.failure) throw client.failure.error;
+      const prompt = client.prompts[0];
+      if (prompt && client.messages.get(prompt.sessionID)?.at(-1)?.type === "idle") break;
+      await Bun.sleep(10);
+    } while (performance.now() < deadline);
+    expect(calls).toBeDefined();
+    expect(client.prompts).toHaveLength(1);
+    const prompt = client.prompts[0];
+    if (!prompt || !calls) throw new Error("Fixture did not execute the native prompt and tools");
+    const messages = client.messages.get(prompt.sessionID);
+    if (!messages) throw new Error("Fixture native history is missing");
+    expect(messages.at(-2)).toMatchObject({id:`${prompt.id}-final`,type:"assistant",finish:"length"});
+    expect(messages.at(-1)).toMatchObject({id:`${prompt.id}-idle`,type:"idle",outcome:"succeeded"});
+    const binding = {sessionId:prompt.sessionID,serviceUrl,location:{directory:"/fixture"},
+      model:{providerID:"fixture",id:"model"},permissions:[],protocolVersion:1 as const};
+    const persisted = {promptId:prompt.id,input:prompt.text};
+    expect(exportHistory(binding,persisted,messages,[],{})).toMatchObject({
+      state:"terminal",occurrences:[
+        {messageId:calls.read.messageId,toolCallId:calls.read.toolCallId,name:readTool,state:"completed"},
+        {messageId:"msg_read",toolCallId:"call_early_submit",name:submitTool,state:"completed"},
+        {messageId:calls.submit.messageId,toolCallId:calls.submit.toolCallId,name:submitTool,state:"completed"},
+      ],
+    });
+    expect(exportHistory(binding,persisted,messages.slice(0,-1),[],{}).state).toBe("uncertain");
+    const idle = messages.at(-1);
+    if (!idle) throw new Error("Fixture idle is missing");
+    expect(exportHistory(binding,persisted,[...messages,{...idle,id:"extra-idle",time:{created:idle.time.created+1}}],[],{}).state)
+      .toBe("uncertain");
+    expect((await download()).status).toBe(409);
+    expect(await settled(owned,runId,pulse,client)).toBe("failed");
+    expect((await download()).status).toBe(409);
+    const db = new Database(dbPath,{readonly:true});
+    try {
+      expect(db.query("SELECT run_id FROM export_reports WHERE run_id=?").all(runId)).toEqual([]);
     } finally { db.close(); }
   }));
 

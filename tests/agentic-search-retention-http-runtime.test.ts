@@ -4,10 +4,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { startDaemon, type RunningDaemon } from "../src/daemon/runtime";
 import type { SearchComposerView, SearchTurnControlView } from "../src/domain/agentic-search";
-import { ScriptedClient } from "./agentic-search-capability-fixture";
+import { NativeSearchClient, nativeReply, nativeSearchConfig } from "./agentic-search-native-client";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
 import { createLogger } from "../src/logging";
 import { sealDailyReview, sealedReviewNow } from "./fixtures/seal-daily-review";
+import { searchToolNames } from "../src/storage/search-tool-actions";
 
 const credentials = { user: "owned-user-012345678901234567890123456789", ai: "owned-agent-01234567890123456789012345678" };
 const libraryTables = ["thoughts", "thought_titles", "thought_sources", "thought_source_seals", "connections", "connection_sources", "responses", "response_thoughts", "response_seals", "rejected_thoughts", "rejected_connections", "thought_search_fts", "response_search_fts"];
@@ -36,17 +37,19 @@ async function admit(daemon: RunningDaemon) {
   const response = await http(daemon, `/search-sessions/${session.id}/turns`, { method: "POST", body: input, key: "owned-turn" });
   expect(response.status).toBe(201); return { session, control: await response.json() as SearchTurnControlView };
 }
-async function start(path: string, dir: string, client: ScriptedClient, setPoll: (poll: () => void) => void) {
-  return startDaemon({ dbPath: path, port: 0, credentials, agent: { service: { url: "http://127.0.0.1:44991" }, directory: dir,
-    model: { providerID: "owned-provider", id: "owned-model" }, effort: { quick: null, standard: null, thorough: null } } }, () => {}, {
+async function start(path: string, dir: string, client: NativeSearchClient, setPoll: (poll: () => void) => void) {
+  const daemon = await startDaemon({ dbPath: path, port: 0, credentials, agent: { service: { url: "http://127.0.0.1:44991" }, directory: dir,
+    model: { providerID: "owned-provider", id: "owned-model" }, effort: { quick: null, standard: null, thorough: null }, exportTools: nativeSearchConfig.exportTools } }, () => {}, {
     startTimer: callback => { setPoll(callback); return () => {}; }, resolveAgentService: async () => ({ url: "http://127.0.0.1:44991" }),
     createPublicClient: () => client, logSink: () => {}, now: () => sealedReviewNow,
   });
+  client.connectDaemon(daemon.url);
+  return daemon;
 }
 
 test("configured HTTP Delete returns before held native admission and retains only cancellation metadata", async () => {
   const dir = await mkdtemp(join("/tmp/opencode", "retention-http-")), path = join(dir, "owned.sqlite");
-  const client = new ScriptedClient(() => ({ version: 1, kind: "search-reply", reply: "PRIVATE-NATIVE-REPLY", disposition: "done", sourceThoughtIds: [] }));
+  const client = new NativeSearchClient(nativeReply("PRIVATE-NATIVE-REPLY"));
   let enter = () => {}, release = () => {}, entered = false, released = false, poll = () => {};
   const reached = new Promise<void>(resolve => { enter = () => { entered = true; resolve(); }; });
   const gate = new Promise<void>(resolve => { release = () => { released = true; resolve(); }; });
@@ -82,7 +85,10 @@ test("configured HTTP Delete returns before held native admission and retains on
     await drive(poll, () => client.prompts.length === 1, "late native admission");
     const prompt = client.prompts[0]; if (!prompt) throw new Error("missing late admitted prompt");
     expect(prompt.sessionID).toBe(binding.session_id);
-    expect(client.sessions.get(prompt.sessionID)?.permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
+    expect(client.sessions.get(prompt.sessionID)?.permissions).toEqual([
+      { action: "*", resource: "*", effect: "deny" },
+      ...[...searchToolNames].sort().map(action => ({ action, resource: "*", effect: "allow" as const })),
+    ]);
     await drive(poll, () => read(path, db => (db.query("SELECT drain_state FROM search_native_cleanup WHERE run_id=?").get(control.run.id) as { drain_state: string } | null)?.drain_state === "drained"), "joined local flight");
     const pending = read(path, db => db.query("SELECT state,admission_state,prompt_manifest_json,evidence_json FROM search_native_cleanup WHERE run_id=?").get(control.run.id)) as { state: string; admission_state: string; prompt_manifest_json: string; evidence_json: string | null };
     expect(pending.state).toBe("pending"); expect(pending.prompt_manifest_json).toBe(outbox.prompt_manifest_json);
@@ -98,7 +104,7 @@ test("configured HTTP Delete returns before held native admission and retains on
 
 test("daemon shutdown holds its execution lease until a held cleanup history call drains", async () => {
   const dir = await mkdtemp(join("/tmp/opencode", "retention-drain-http-")), path = join(dir, "owned.sqlite");
-  const client = new ScriptedClient(() => ({ version: 1, kind: "search-reply", reply: "PRIVATE-NATIVE-REPLY", disposition: "done", sourceThoughtIds: [] }));
+  const client = new NativeSearchClient(nativeReply("PRIVATE-NATIVE-REPLY"));
   client.holdOutput = true;
   let release = () => {}, enter = () => {}, entered = false, poll = () => {};
   const gate = new Promise<void>(resolve => { release = resolve; });

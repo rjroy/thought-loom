@@ -70,7 +70,13 @@ export function createExportToolRoutes({token,tools,workflows,resolveMedia,servi
   app.post("/model-context",async c => {
     const context = exportModelContext(await body(c.req.raw,[...requestFields,"results"],1024 * 1024));
     const matched = await contextFor(context.sessionId);
-    return matched !== null && matched.broker.authorize(context,matched.url,guard) ? c.body(null,204) : c.json({error:"Forbidden"},403);
+    if (matched !== null) {
+      if (workflows && matched.broker === workflows) {
+        const authorization = workflows.authorizeModelContext(context,matched.url,guard);
+        if (authorization !== null) return authorization.clockContext === null ? c.body(null,204) : c.json(authorization,200);
+      } else if (matched.broker.authorize(context,matched.url,guard)) return c.body(null,204);
+    }
+    return c.json({error:"Forbidden"},403);
   });
   app.post("/tool-call",async c => {
     // In JSON the report may be escaped, in addition to occurrence keys and a bounded source-ID list.

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startDaemon, type RunningDaemon } from "../src/daemon/runtime";
 import type { SearchComposerView, SearchTurnControlView } from "../src/domain/agentic-search";
+import { nativeSearchConfig } from "./agentic-search-native-client";
 
 const credentials = { user: "owned-user-012345678901234567890123456789", ai: "owned-agent-01234567890123456789012345678" };
 const childScript = fileURLToPath(new URL("./agentic-search-process-child.ts", import.meta.url));
@@ -29,7 +30,7 @@ test("orderly separate Bun process rotates cursors while preserving admission an
   let childStderr: Promise<string> | undefined;
   try {
     parent = await startDaemon({ dbPath: path, port: 0, credentials, agent: { service: { url: "http://127.0.0.1:44991" }, directory: dir,
-      model: { providerID: "owned-provider", id: "owned-model" }, effort: { quick: null, standard: null, thorough: null } } }, () => {}, {
+      model: { providerID: "owned-provider", id: "owned-model" }, effort: { quick: null, standard: null, thorough: null }, exportTools: nativeSearchConfig.exportTools } }, () => {}, {
       startTimer: () => () => {}, resolveAgentService: async () => { throw new Error("owned unavailable service"); },
       createPublicClient: () => { throw new Error("unexpected owned client"); }, logSink: () => {},
     });

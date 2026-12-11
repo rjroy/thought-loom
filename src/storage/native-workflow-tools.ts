@@ -7,11 +7,13 @@ import { malformedNativeWorkflowCallDigest, nativeWorkflowArgumentsMaxBytes, nat
   type NativeWorkflowSettlement, type NativeWorkflowTerminalEvidence, type NativeWorkflowToolCall } from "../domain/native-workflow-tools";
 import { RunConflictError, RunFenceError, RunForbiddenError, type Claim, type RunRecord, type RunSources } from "../domain/run";
 import { protocolJson, ProtocolValidationError, type RunStep } from "../domain/run-protocol";
+import type { SearchClockContext } from "../domain/search-time";
 import { record, ValidationError } from "../domain/validation";
 import { isRunLocallyStopped } from "./local-work-stop-fence";
-import { readNativeWorkflowPolicy, type SavedNativeWorkflowPolicy } from "./native-workflow-tools-schema";
+import { nativeSearchClockIssueTable, readNativeWorkflowPolicy, type SavedNativeWorkflowPolicy } from "./native-workflow-tools-schema";
 import { isRunRestoreFenced } from "./restore-fences";
 import { SqliteRunAggregate } from "./run-aggregate";
+import { retainedNativeSearchClock, type SqliteSearchPromptClock } from "./search-prompt-clock";
 import { immediate } from "./transaction";
 
 interface ToolRun {
@@ -55,7 +57,8 @@ function acceptedResult(row: Receipt): NativeWorkflowAcceptedResult {
 
 /** One native prompt. Leases, scoped effects, exact replay and terminal publication share the owning run transaction. */
 export class SqliteNativeWorkflowTools extends SqliteRunAggregate {
-  constructor(db: Database, private readonly actions: NativeWorkflowActions, logger?: RunSources["logger"]) { super(db,logger); }
+  constructor(db: Database, private readonly actions: NativeWorkflowActions, logger?: RunSources["logger"],
+    private readonly searchClock?: SqliteSearchPromptClock) { super(db,logger); }
 
   hasSession(sessionId: string): boolean {
     return this.db.query(`SELECT 1 FROM agent_bindings b JOIN native_workflow_tool_runs t ON t.run_id=b.run_id
@@ -164,19 +167,34 @@ export class SqliteNativeWorkflowTools extends SqliteRunAggregate {
   }
 
   authorize(input: NativeWorkflowModelContext, serviceUrl: string, guard: (runId: string) => void): boolean {
+    return this.authorizeModelContext(input,serviceUrl,guard) !== null;
+  }
+
+  authorizeModelContext(input: NativeWorkflowModelContext, serviceUrl: string, guard: (runId: string) => void):
+    {readonly clockContext: SearchClockContext | null} | null {
     const context = nativeWorkflowModelContext(input);
-    return this.transaction("authorize native workflow model request","native-workflow",() => {
+    const authorization = this.transaction("authorize native workflow model request","native-workflow",() => {
       const owner = this.ownedRequest(context,serviceUrl);
-      if (!owner || !this.entered(owner) || !this.live(owner,guard)) return false;
-      const {run} = owner;
-      if (!this.witnesses(run.id,context.requestId,context.results)) return false;
+      if (!owner || !this.entered(owner) || !this.live(owner,guard)) return null;
+      const {run,step} = owner;
+      if (!this.witnesses(run.id,context.requestId,context.results)) return null;
       const json = protocolJson(context.results), toolsEnabled = this.staged(run.id) ? 0 : 1;
       const previous = this.lease(run.id,context.requestId);
-      if (previous) return previous.results === json && previous.toolsEnabled === toolsEnabled;
+      if (previous) {
+        if (previous.results !== json || previous.toolsEnabled !== toolsEnabled) return null;
+        return {clockContext:run.kind === "search" ? retainedNativeSearchClock(this.db,run,context.requestId) : null,prepared:null};
+      }
+      const prepared = run.kind === "search" ? this.searchClock?.prepareNativeBoundary(run,step,context.requestId) : undefined;
+      const clockContext = prepared?.context ?? null;
       this.db.run("INSERT INTO native_workflow_tool_requests(run_id,request_id,results_json,tools_enabled) VALUES (?,?,?,?)",
         [run.id,context.requestId,json,toolsEnabled]);
-      return true;
+      if (clockContext !== null) this.db.run(`INSERT INTO ${nativeSearchClockIssueTable}(run_id,request_id,clock_context_json) VALUES (?,?,?)`,
+        [run.id,context.requestId,protocolJson(clockContext)]);
+      return {clockContext,prepared};
     });
+    if (authorization === null) return null;
+    if (!this.db.inTransaction) authorization.prepared?.committed();
+    return {clockContext:authorization.clockContext};
   }
 
   invoke(call: NativeWorkflowToolCall, serviceUrl: string, guard: (runId: string) => void, rawBody?: Uint8Array): string | null {

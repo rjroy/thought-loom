@@ -22,6 +22,7 @@ import { SqliteRunRepository } from "../src/storage/run";
 import { SqliteRunProtocolRepository } from "../src/storage/run-protocol";
 import { SqliteRunOperations } from "../src/storage/run-operations";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
+import { immediate } from "../src/storage/transaction";
 
 const quiet = { verbose: () => {}, info: () => {}, warning: () => {}, error: () => {} };
 const binding: AgentBinding = { sessionId: "fixture-session", serviceUrl: "http://127.0.0.1:44999", location: { directory: "/owned" }, model: { providerID: "fixture", id: "fixture" }, permissions: [{ action: "*", resource: "*", effect: "deny" }], protocolVersion: 1 };
@@ -88,7 +89,7 @@ test("native-tool bindings allow Weaver/Evolve but storage refuses allow for Sea
   for (const [run,workflowAgent] of [[weave,nativeWorkflowAgents.weave],[evolve,nativeWorkflowAgents.evolve]] as const) {
     const tools = actions.tools(run);
     expect(tools.length).toBeGreaterThan(0);
-    admitNativeWorkflowTools(db,run.id,tools,true);
+    immediate(db, () => admitNativeWorkflowTools(db,run.id,tools,true));
     const actual = { ...binding, sessionId: run.sessionId,workflowAgent,permissions:nativeWorkflowPermissions(tools,true) };
     expect(actual.permissions[0]).toEqual({ action: "*", resource: "*", effect: "allow" });
     bindings.bind(run.id, actual, service.claim(run.id));
@@ -96,10 +97,12 @@ test("native-tool bindings allow Weaver/Evolve but storage refuses allow for Sea
   }
   const sessions = store.searchSessions(sources), session = sessions.create("user", "policy-session", {}).session;
   const composer = sessions.openComposer("user", session.id);
-  const search = sessions.admitTurn("user", session.id, "policy-turn", { text: "find existing thinking", startingThoughtIds: [],
+  const searchView = sessions.admitTurn("user", session.id, "policy-turn", { text: "find existing thinking", startingThoughtIds: [],
     requestClock: { at: sources.now(), timeZone: "UTC" }, composerId: composer.composerId, contextToken: composer.contextToken }).run;
+  const search = runs.get(searchView.id);
+  if (!search) throw new Error("Expected admitted search run");
   const exported = new SqliteAgenticExports(db, sources).admit("user", { request: "test-owned report request" });
-  admitNativeWorkflowTools(db,search.id,searchToolNames,false);
+  immediate(db, () => admitNativeWorkflowTools(db,search.id,searchToolNames,false));
   const restricted: readonly (readonly [typeof search,AgentBinding])[] = [
     [search,{...binding,sessionId:search.sessionId,workflowAgent:nativeWorkflowAgents.search,permissions:nativeWorkflowPermissions(searchToolNames,false)}],
     [exported,{...binding,sessionId:exported.sessionId,exportAgent:exportToolAgent,permissions:exportToolPermissions}],

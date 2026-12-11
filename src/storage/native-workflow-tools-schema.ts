@@ -6,8 +6,9 @@ import { localRunStoppedSql } from "./local-work-stop-fence";
 import { assertRunNotRestoreFenced } from "./restore-fences";
 import { purgeRun } from "./search-schema";
 
+export const nativeSearchClockIssueTable = "native_search_clock_issues";
 export const nativeWorkflowOwnedTables = [
-  "native_workflow_tool_receipts","native_workflow_tool_requests","native_workflow_tool_runs",
+  nativeSearchClockIssueTable,"native_workflow_tool_receipts","native_workflow_tool_requests","native_workflow_tool_runs",
 ] as const;
 
 function nativeOwner(db: Database, runId: string): Pick<RunRecord,"kind" | "inputThoughtId"> | null {
@@ -84,6 +85,16 @@ export function migrateNativeWorkflowTools(db: Database): void {
       tools_enabled INTEGER NOT NULL CHECK(tools_enabled IN (0,1)),
       PRIMARY KEY(run_id,request_id)
     );
+    -- Operational authorization state only: logical restores fence the run instead of resuming it.
+    CREATE TABLE IF NOT EXISTS ${nativeSearchClockIssueTable} (
+      issue_order INTEGER PRIMARY KEY CHECK(issue_order>0),
+      run_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      clock_context_json TEXT NOT NULL CHECK(json_valid(clock_context_json) AND json_type(clock_context_json)='object'),
+      UNIQUE(run_id,request_id),
+      FOREIGN KEY(run_id,request_id) REFERENCES native_workflow_tool_requests(run_id,request_id)
+    );
+    CREATE INDEX IF NOT EXISTS native_search_clock_issue_order ON ${nativeSearchClockIssueTable}(run_id,issue_order);
     CREATE TABLE IF NOT EXISTS native_workflow_tool_receipts (
       run_id TEXT NOT NULL,
       message_id TEXT NOT NULL CHECK(length(message_id) BETWEEN 1 AND 256),
@@ -163,6 +174,18 @@ export function migrateNativeWorkflowTools(db: Database): void {
           AND NEW.tools_enabled=NOT EXISTS (SELECT 1 FROM native_workflow_tool_receipts c
             WHERE c.run_id=r.id AND c.publication_json IS NOT NULL))
     BEGIN SELECT RAISE(ABORT,'native workflow request requires a live dispatch'); END;
+    CREATE TRIGGER IF NOT EXISTS native_search_clock_issue_authority BEFORE INSERT ON ${nativeSearchClockIssueTable}
+    WHEN EXISTS (SELECT 1 FROM ${nativeSearchClockIssueTable} i WHERE i.issue_order=NEW.issue_order
+      OR (i.run_id=NEW.run_id AND i.request_id=NEW.request_id))
+      OR NOT EXISTS (SELECT 1 FROM native_workflow_tool_requests q JOIN runs r ON r.id=q.run_id
+        JOIN native_workflow_tool_runs t ON t.run_id=r.id
+        JOIN run_steps s ON s.run_id=r.id AND s.position=0 AND s.prompt_id=r.prompt_id
+        JOIN search_turns turn ON turn.run_id=r.id JOIN search_sessions sess ON sess.id=turn.session_id
+        WHERE q.run_id=NEW.run_id AND q.request_id=NEW.request_id AND r.kind='search' AND t.protected=1
+          AND r.cancellation_state='none' AND r.status IN ('submitting','running','uncertain')
+          AND s.state IN ('submitting','uncertain') AND s.input IS NOT NULL
+          AND turn.open_slot=1 AND sess.deleted_at IS NULL AND NOT ${historicalFence("r")})
+    BEGIN SELECT RAISE(ABORT,'native Search clock requires a live request lease'); END;
     CREATE TRIGGER IF NOT EXISTS native_workflow_tool_receipt_authority BEFORE INSERT ON native_workflow_tool_receipts
     WHEN EXISTS (SELECT 1 FROM native_workflow_tool_receipts c WHERE c.rowid=NEW.rowid OR c.operation_id=NEW.operation_id OR
         (c.run_id=NEW.run_id AND (c.ordinal=NEW.ordinal OR (c.message_id=NEW.message_id AND

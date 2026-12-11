@@ -6,34 +6,28 @@ import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { cp, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { startDaemon, type RunningDaemon } from "../src/daemon/runtime";
 import { SqliteDailyReviews } from "../src/storage/daily-review";
 import { SqliteRunRepository } from "../src/storage/run";
 import { SqliteRunWorkerState } from "../src/storage/run-worker";
 import { migrate, SqliteStore } from "../src/storage/sqlite";
-import { prepareIsolatedLaunch } from "../tests/opencode/isolation";
 import { installTerminationCleanup } from "../tests/opencode/lifecycle";
-import { assertAcceptanceIsolation, assertNativeNamespaces } from "./opencode-acceptance-isolation";
+import { checkDeniedContinuation, type ContinuationEvidence, type ContinuationLabel } from "./opencode-acceptance-continuation";
+import { assertNativeNamespaces, assertSealedAcceptanceLayout } from "./opencode-acceptance-isolation";
+import {
+  acceptanceFixtureDirectories, acceptanceStartConfig, nativeAcceptanceOutcome,
+  prepareAcceptanceStart, startAfterPreparation, type AcceptancePhase,
+} from "./opencode-acceptance-start";
+import {
+  acceptanceStagePath, listenForNativeCancellation, nativeAcceptanceEntry, nativeAcceptanceWorkMs,
+  nativeFixtureChildMode, writePrivateReceipt,
+} from "./opencode-containment-probe";
 
-function requireVerifiedContainment(): void {
-  throw new Error("Native acceptance disabled pending filesystem, dependency and process containment verification");
-}
-requireVerifiedContainment();
-const networkIsolation = await assertAcceptanceIsolation();
-const binary = process.env.OPENCODE_TEST_BINARY;
-if (!binary || !isAbsolute(binary) || await realpath(binary) !== binary) throw new Error("Select a direct absolute OPENCODE_TEST_BINARY without symlinks");
-const bytes = await readFile(binary);
-assert(bytes.subarray(0, 4).equals(Buffer.from([127, 69, 76, 70])), "Expected a direct ELF binary");
-const cli = dirname(dirname(binary));
-const pkg = JSON.parse(await readFile(join(cli, "package.json"), "utf8")) as { name: string; version: string };
-assert.equal(pkg.name, "@opencode/cli");
-const platform = join(dirname(dirname(dirname(dirname(cli)))), `@opencode+cli-linux-x64@${pkg.version}`, "node_modules/@opencode/cli-linux-x64");
-const platformPkg = JSON.parse(await readFile(join(platform, "package.json"), "utf8")) as { name: string; version: string };
-assert.equal(platformPkg.name, "@opencode/cli-linux-x64");
-assert.equal(platformPkg.version, pkg.version);
-const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
-assert.equal(digest(bytes), digest(await readFile(join(platform, "bin/opencode"))));
+assert(import.meta.main && import.meta.path === nativeAcceptanceEntry && process.argv[1] === nativeAcceptanceEntry
+  && process.argv.length === 3 && process.argv[2] === nativeFixtureChildMode && process.cwd() === acceptanceStagePath,
+  "Native acceptance must be launched by the sealed --native-acceptance mode; direct invocation is forbidden");
+const { isolation, snapshotSha256, binarySha256 } = await assertSealedAcceptanceLayout();
 assert.equal(await realpath("/tmp/opencode"), "/tmp/opencode");
 const inspect = async (path: string) => {
   try {
@@ -43,12 +37,13 @@ const inspect = async (path: string) => {
 };
 assert.equal(await inspect("/etc/opencode"), "missing");
 const root = await mkdtemp("/tmp/opencode/export-acceptance-");
-const dirs = ["home", "xdg-config", "data", "cache", "state", "tmp", "config", "db", "workspace", "legacy-workspace", "plugin"];
+const dirs = acceptanceFixtureDirectories;
 const source = { id: "fixture-export-terrace", title: "Owned terrace notes", text: "A café terrace can retain rainwater." };
 const markdown = "# Terrace findings\n\nThe recorded terrace design retains rainwater.";
 const user = "test-user-01234567890123456789012345";
 const ai = "test-agent-0123456789012345678901234";
 const callbackToken = randomBytes(24).toString("hex");
+const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const now = () => "2031-01-01T12:00:00.000Z";
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 type Wire = { path: string; body: unknown; status: number; response: string };
@@ -57,10 +52,12 @@ const requests: { sessionId: string; messages: unknown[]; tools: unknown }[] = [
 const stages = new Map<string, number>();
 let providerArrivals = 0;
 const diagnostics: Record<string, unknown> = {};
-const secrets = [callbackToken, "fixture-only"];
+const continuations: Partial<Record<ContinuationLabel, ContinuationEvidence>> = {};
+const secrets = [callbackToken, "fixture-only", user, ai];
 const redact = (text: string) => secrets.reduce((value, secret) => value.replaceAll(secret, "[redacted]"), text);
-async function collectNativeLogs(): Promise<{ path: string; tail: string }[]> {
-  const logs: { path: string; tail: string }[] = [];
+type FileLog = { path: string; tail: string };
+async function collectNativeLogs(): Promise<FileLog[]> {
+  const logs: FileLog[] = [];
   let visited = 0;
   async function walk(path: string, depth: number): Promise<void> {
     if (depth > 6 || visited >= 500 || logs.length >= 12) return;
@@ -78,7 +75,9 @@ async function collectNativeLogs(): Promise<{ path: string; tail: string }[]> {
           const length = Math.min(stat.size, 64 * 1024);
           const buffer = Buffer.alloc(length);
           const { bytesRead } = await file.read(buffer, 0, length, stat.size - length);
-          logs.push({ path: item.slice(root.length + 1), tail: redact(buffer.subarray(0, bytesRead).toString("utf8")) });
+          const text = buffer.subarray(0, bytesRead).toString("utf8");
+          const tail = stat.size > length ? text.slice(text.indexOf("\n") === -1 ? text.length : text.indexOf("\n") + 1) : text;
+          logs.push({ path: item.slice(root.length + 1), tail: redact(tail) });
         } finally { await file.close(); }
       }
     }
@@ -90,14 +89,77 @@ let provider: ReturnType<typeof Bun.serve> | undefined;
 let proxy: ReturnType<typeof Bun.serve> | undefined;
 let daemon: RunningDaemon | undefined;
 let native: ReturnType<typeof spawn> | undefined;
-let nativeOutput = "";
-let result = "FAIL";
-let failure: unknown;
+type StartEvidence = {
+  status: "not-attempted" | "preparing" | "spawned" | "attested" | "listening" | "responsive";
+  stdout: string;
+  stderr: string;
+  fileLogs: FileLog[];
+  pid?: number;
+  url?: string;
+  exit?: { code: number | null; signal: string | null };
+  spawnError?: string;
+};
+const startEvidence: Record<AcceptancePhase["kind"], StartEvidence> = {
+  initial: { status: "not-attempted", stdout: "", stderr: "", fileLogs: [] },
+  "plugin-free-restart": { status: "not-attempted", stdout: "", stderr: "", fileLogs: [] },
+};
+let currentPhase: AcceptancePhase["kind"] | undefined;
+const outcome = nativeAcceptanceOutcome();
+let failure: string | undefined;
+const cleanupErrors: string[] = [];
+let receiptExit: 0 | 1 | 130 | 143 | undefined;
+
+/** Budget the JSON-encoded size, including escape expansion, and redact before clipping. */
+function receiptText(value: string, limit: number) {
+  const text = redact(value);
+  if (Buffer.byteLength(JSON.stringify(text)) <= limit) return text;
+  let tail = text.slice(-limit);
+  while (Buffer.byteLength(JSON.stringify(`[truncated]\n${tail}`)) > limit) tail = tail.slice(Math.ceil(tail.length / 2));
+  return `[truncated]\n${tail}`;
+}
+
+function receiptValue(value: object, limit: number): unknown {
+  const text = redact(JSON.stringify(value));
+  if (Buffer.byteLength(text) <= limit) return JSON.parse(text);
+  return { truncated: true, tail: receiptText(text, limit - 128) };
+}
+
+function boundedStart(evidence: StartEvidence) {
+  return {
+    ...evidence,
+    stdout: receiptText(evidence.stdout, 4_096),
+    stderr: receiptText(evidence.stderr, 4_096),
+    fileLogs: receiptValue(evidence.fileLogs, 6_144),
+    spawnError: evidence.spawnError === undefined ? undefined : receiptText(evidence.spawnError, 1_024),
+  };
+}
+
 const lifecycle = installTerminationCleanup({
   actionTimeoutMs: 15000,
-  onError(error) { result = "FAIL"; console.error("cleanup failed:", redact(String(error))); process.exitCode = 1; },
-  onSignal(signal) { result = "FAIL"; console.error("interrupted:", signal); process.exitCode = 1; },
+  onError(error) {
+    cleanupErrors.push(receiptText(String(error), 512));
+    console.error("cleanup failed:", cleanupErrors.at(-1));
+    process.exitCode = outcome.final(true).exitCode;
+  },
+  onSignal(signal) {
+    // Do not overwrite a finalized failure while its receipt file is writing.
+    if (receiptExit !== undefined && receiptExit !== 0) return receiptExit;
+    const stopped = outcome.stop(signal === "SIGINT" ? 130 : 143, `Interrupted by ${signal}`);
+    process.exitCode = stopped.exitCode;
+    console.error(`Native acceptance stopping: exit=${stopped.exitCode}; reason=${stopped.reason}`);
+    return stopped.exitCode;
+  },
 });
+const deadlineReason = "Native acceptance exceeded its 15-minute work deadline";
+const workEndsAt = performance.now() + nativeAcceptanceWorkMs;
+const workDeadline = setTimeout(() => {
+  const stopped = outcome.stop(1, deadlineReason);
+  process.exitCode = stopped.exitCode;
+  console.error(`Native acceptance stopping: exit=${stopped.exitCode}; reason=${stopped.reason}`);
+  // Enter cleanup in this turn, not via a self-signal that can lose a completion race.
+  void lifecycle.cleanup().catch(() => {}).finally(() => process.exit(stopped.exitCode));
+}, nativeAcceptanceWorkMs);
+workDeadline.unref();
 async function stopGroup(child: ReturnType<typeof spawn> | undefined) {
   if (!child?.pid) return;
   const pid = child.pid;
@@ -111,15 +173,41 @@ async function stopGroup(child: ReturnType<typeof spawn> | undefined) {
 lifecycle.add(async () => { await daemon?.stop(); });
 lifecycle.add(async () => { await stopGroup(native); });
 lifecycle.add(async () => { await Promise.resolve(proxy?.stop(true)); await Promise.resolve(provider?.stop(true)); });
-lifecycle.add(async () => { diagnostics.nativeLogs = await collectNativeLogs(); });
 lifecycle.add(async () => {
-  // Only remove the fixture's own contents; leave a synthetic receipt for failure diagnosis.
+  if (!currentPhase || startEvidence[currentPhase].pid === undefined) return;
+  const logs = await collectNativeLogs();
+  startEvidence[currentPhase].fileLogs = currentPhase === "initial" ? logs
+    : logs.filter(log => !startEvidence.initial.fileLogs.some(first => first.path === log.path && first.tail === log.tail));
+});
+lifecycle.add(async () => {
+  // Only remove the fixture's own contents. The parent owns the retained receipt pathname.
   for (const dir of dirs) await rm(join(root, dir), { recursive: true, force: true });
   await rm(join(root, "empty.gitconfig"), { force: true });
-  await writeFile(join(root, "receipt.json"), redact(JSON.stringify({ result, failure: String(failure ?? ""), diagnostics, requests, wire, nativeOutput }, null, 2)));
-  console.log(redact(JSON.stringify({ result, root, failure: failure ? String(failure) : undefined }, null, 2)));
+});
+lifecycle.add(async () => {
+  // Reserve independent space for each start. Even saturated logs cannot crowd
+  // out the failure, suite evidence or the other start within the 64 KiB frame.
+  const { exitCode, result, interruption } = outcome.final(failure !== undefined || cleanupErrors.length > 0);
+  receiptExit = exitCode;
+  process.exitCode = exitCode;
+  const reason = interruption ?? failure;
+  console.error(`Native acceptance finalizing: result=${result}; exit=${exitCode}; initial=${startEvidence.initial.status}; restart=${startEvidence["plugin-free-restart"].status}`);
+  const receipt = await writePrivateReceipt({
+    kind: "native-acceptance", result, exitCode, snapshotSha256, binarySha256,
+    failure: reason === undefined ? undefined : receiptText(reason, 4_096),
+    cleanupErrors: receiptValue(cleanupErrors, 3_072),
+    starts: { initial: boundedStart(startEvidence.initial), "plugin-free-restart": boundedStart(startEvidence["plugin-free-restart"]) },
+    diagnostics: receiptValue(diagnostics, 16_384),
+    continuations: receiptValue(continuations, 5_120),
+    trace: receiptValue({
+      providerArrivals, requests: requests.length, callbacks: wire.length,
+      recentCallbacks: wire.slice(-32).map(({ path, status }) => ({ path, status })),
+    }, 4_096),
+  });
+  console.error(`Native acceptance private receipt written: fileBytes=${receipt.byteLength}`);
 });
 
+const stopListening = listenForNativeCancellation(lifecycle.terminate);
 try {
   for (const dir of dirs) { lifecycle.throwIfStopping(); await mkdir(join(root, dir), { mode: 0o700 }); }
   await writeFile(join(root, "empty.gitconfig"), "");
@@ -290,47 +378,57 @@ try {
     return new Response(responseText || null, { status: response.status, headers: response.headers });
   } });
   const callbackOrigin = `http://127.0.0.1:${proxy.port}`;
-  const config = JSON.stringify({ model: "fixture-provider/fixture-model", update: "disable", share: "disabled", snapshots: false,
-    providers: { "fixture-provider": { env: [], package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: `${providerOrigin}/v1`, apiKey: "fixture-only" },
-      models: { "fixture-model": { type: "chat", capabilities: { tools: true, input: ["text"], output: ["text"] }, limit: { context: 131072, output: 2048 } } } } } });
-  const paths = { HOME: join(root, "home"), OPENCODE_TEST_HOME: join(root, "home"), XDG_CONFIG_HOME: join(root, "xdg-config"),
-    XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_STATE_HOME: join(root, "state"),
-    TMPDIR: join(root, "tmp"), OPENCODE_CONFIG_DIR: join(root, "config"), OPENCODE_DB: join(root, "db/opencode.db"), GIT_CONFIG_GLOBAL: join(root, "empty.gitconfig") };
   const password = randomBytes(24).toString("hex");
   secrets.push(password, Buffer.from(`opencode:${password}`).toString("base64"));
-  const spec = await prepareIsolatedLaunch({ root, cwd: join(root, "workspace"), paths, config, providerOrigin, password, host: "127.0.0.1", port: 0, hostEnvironment: { OPENCODE_TEST_BINARY: binary } }, inspect);
-  assert.equal(spec.env.OPENCODE_CONFIG_PROJECT_DISABLE, "1");
-  // The validated baseline above is a path/environment preflight, not the launched
-  // provider catalog. Only the plugin may register the guarded provider.
-  const pluginProviderBaseURL = `${providerOrigin}/v1`;
-  assert.equal(pluginProviderBaseURL, JSON.parse(config).providers["fixture-provider"].settings.baseURL);
-  spec.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ update: "disable", share: "disabled", snapshots: false, providers: {},
-    policies: [
-      { action: "provider.use", resource: "*", effect: "deny" },
-      { action: "provider.use", resource: "thoughtloom-export-provider", effect: "allow" },
-    ],
-    plugins: [{ package: join(root, "plugin"), options: {
-      daemonUrl: callbackOrigin, callbackToken, guardedDirectory: join(root, "workspace"), isolatedProviderCatalog: true,
-      provider: { baseURL: pluginProviderBaseURL, apiKey: "fixture-only", modelId: "fixture-model" },
-    } }],
-  });
-  native = spawn(spec.executable, spec.args, { cwd: spec.cwd, env: spec.env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
-  assert(native.pid, "Native spawn failed");
-  await assertNativeNamespaces(native.pid, networkIsolation);
-  native.stdout?.on("data", data => { nativeOutput = (nativeOutput + data).slice(-200000); });
-  native.stderr?.on("data", data => { nativeOutput = (nativeOutput + data).slice(-200000); });
-  let nativeUrl: string | undefined;
-  const startupDeadline = Date.now() + 30000;
-  while (!nativeUrl && Date.now() < startupDeadline) {
-    nativeUrl = /server listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(nativeOutput)?.[1];
-    if (native.exitCode !== null) throw new Error(`Native startup exited: ${nativeOutput}`);
-    if (!nativeUrl) await delay(50);
+  async function startNative(phase: AcceptancePhase) {
+    currentPhase = phase.kind;
+    const evidence = startEvidence[phase.kind];
+    evidence.status = "preparing";
+    const child = await startAfterPreparation(
+      () => prepareAcceptanceStart({ root, phase, config: acceptanceStartConfig(root, phase), password }),
+      lifecycle,
+      spec => {
+        // Register the child with cleanup and attach both log streams before yielding.
+        const started = spawn(spec.executable, spec.args, { cwd: spec.cwd, env: spec.env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+        native = started;
+        evidence.pid = started.pid;
+        evidence.status = "spawned";
+        started.on("error", error => { evidence.spawnError = redact(String(error)); });
+        started.on("exit", (code, signal) => { evidence.exit = { code, signal }; });
+        for (const stream of ["stdout", "stderr"] as const) {
+          started[stream]?.setEncoding("utf8").on("data", (text: string) => {
+            const output = evidence[stream] + text;
+            evidence.url ??= /server listening on (http:\/\/127\.0\.0\.1:\d{1,5})(?=[ \t\r\n\x1b])/.exec(output)?.[1];
+            // Drop an incomplete leading line when capping the in-memory window.
+            const cutoff = output.length > 32_768 ? output.indexOf("\n", output.length - 32_768) : -1;
+            evidence[stream] = output.length <= 32_768 ? output : cutoff === -1 ? "" : output.slice(cutoff + 1);
+          });
+        }
+        return started;
+      },
+    );
+    assert(child.pid, `Native ${phase.kind} spawn failed`);
+    await assertNativeNamespaces(child.pid, isolation);
+    evidence.status = "attested";
+    const deadline = Date.now() + 30_000;
+    while (!evidence.url && Date.now() < deadline) {
+      lifecycle.throwIfStopping();
+      if (evidence.exit || evidence.spawnError) throw new Error(`Native ${phase.kind} exited during startup`);
+      await delay(50);
+    }
+    assert(evidence.url && !evidence.exit && !evidence.spawnError, `Native ${phase.kind} did not stay up after startup`);
+    const port = Number(new URL(evidence.url).port);
+    assert(port > 0 && ![3000, 3001, 9443, 4173, 4317, 48763].includes(port), `Unexpected native ${phase.kind} listener`);
+    evidence.status = "listening";
+    return { child, url: evidence.url };
   }
-  assert(nativeUrl, `Native startup timed out: ${nativeOutput}`);
-  assert(![3000, 3001, 9443, 4173, 4317, 48763].includes(Number(new URL(nativeUrl).port)));
+  const initial = await startNative({ kind: "initial", providerOrigin, callbackOrigin, callbackToken });
+  native = initial.child;
+  const nativeUrl = initial.url;
   const headers = { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}` };
   const client = OpenCode.make({ baseUrl: nativeUrl, headers });
   assert.equal((await client.server.info({ signal: AbortSignal.timeout(10000) })).pid, native.pid);
+  startEvidence.initial.status = "responsive";
   const location = { directory: join(root, "workspace") };
   const timeout = () => ({ signal: AbortSignal.timeout(10000) });
   let plugins = await client.plugin.list({ location }, timeout());
@@ -366,10 +464,10 @@ try {
   const agents = await client.agent.list({ location }, timeout());
   diagnostics.agents = agents.data.map(agent => ({ id: agent.id, mode: agent.mode, hidden: agent.hidden }));
   assert(agents.data.some(agent => agent.id === "thoughtloom-export"), "Export agent absent; inspect receipt diagnostics");
-  assert(providers?.data.some(provider => provider.id === "thoughtloom-export-provider" && provider.activation === "enabled"),
-    "Export provider unavailable; inspect receipt diagnostics");
-  assert(models?.data.some(model => model.providerID === "thoughtloom-export-provider" && model.modelID === "fixture-model"),
-    "Export model unavailable; inspect receipt diagnostics");
+  assert.deepEqual(providers?.data.filter(provider => provider.activation === "enabled").map(provider => provider.id),
+    ["thoughtloom-export-provider"], "Expected only the fixture provider");
+  assert.deepEqual(models?.data.map(model => [model.providerID, model.modelID]),
+    [["thoughtloom-export-provider", "fixture-model"]], "Expected only the fixture model");
 
   const dbPath = join(root, "db/thoughtloom.sqlite");
   const db = new Database(dbPath);
@@ -392,7 +490,11 @@ try {
     effort: { quick: null, standard: null, thorough: null }, exportTools: {
       callbackToken, directory: join(root, "workspace"), model: { providerID: "thoughtloom-export-provider", id: "fixture-model" },
     },
-  } }, () => {}, { now, async resolveAgentService() { return service; }, startTimer(tick) { poll = tick; return () => { poll = undefined; }; } });
+  } }, () => {}, {
+    now, async resolveAgentService() { return service; },
+    startTimer(tick) { poll = tick; return () => { poll = undefined; }; },
+    logSink(record) { console.error(receiptText(JSON.stringify(record), 4_096)); },
+  });
   const request = (path: string, data?: unknown, token = user) => {
     assert(daemon);
     return fetch(new URL(path, daemon.url), { method: data === undefined ? "GET" : "POST",
@@ -414,7 +516,8 @@ try {
     ({ status } = await response.json() as { status: string });
     await delay(100);
   }
-  assert.equal(status, "completed", `Export did not complete; native output: ${nativeOutput}; wire: ${JSON.stringify(wire)}`);
+  diagnostics.export = { runId: run.id, status };
+  assert.equal(status, "completed", "Export did not complete; inspect the retained start and trace evidence");
   const download = await request(`/exports/agentic/${run.id}`);
   assert.equal(download.status, 200);
   assert.match(download.headers.get("content-type") ?? "", /^text\/markdown\b/);
@@ -704,45 +807,43 @@ try {
     assert.deepEqual(enabled, [], `${label} has enabled providers`);
     assert.deepEqual(models.data, [], `${label} has selectable models`);
   }
-  async function deniedContinuation(probeClient: typeof client, sessionID: string, label: string, absentAgent = false) {
+  async function deniedContinuation(probeClient: typeof client, sessionID: string, label: ContinuationLabel) {
+    const evidence: ContinuationEvidence = { sessionID };
+    continuations[label] = evidence;
+    assert(native?.pid, `${label} continuation requires the owned native process`);
+    await checkDeniedContinuation({
+      client: probeClient, label, evidence, pid: native.pid,
+      arrivals: () => providerArrivals, logs: collectNativeLogs,
+      throwIfStopping: lifecycle.throwIfStopping,
+    });
+  }
+  async function deniedForkContinuation(sessionID: string) {
+    // The guarded fork still requires its original denial and naturally empty
+    // inbox; only missing-agent continuations can use the residue cleanup.
     const before = providerArrivals;
     let promptId: string | undefined;
     let rejection: string | undefined;
     try {
-      const prompt = await probeClient.session.prompt({ sessionID, text: `fixture-${label}-foreign-continuation` }, timeout());
+      const prompt = await client.session.prompt({ sessionID, text: "fixture-fork-foreign-continuation" }, timeout());
       promptId = prompt.id;
     } catch (error) {
       if (!rejectedByServer(error)) throw error;
       rejection = String(error);
-      if (absentAgent) assert.match(rejection, /AgentNotFound|Agent not found/i, `${label} pre-admission rejection was not the expected missing agent`);
     }
     if (promptId) {
-      await probeClient.session.wait({ sessionID }, { signal: AbortSignal.timeout(15000) });
-      const after = await probeClient.message.list({ sessionID }, timeout());
-      const index = after.data.findIndex(message => message.type === "user" && message.id === promptId);
-      if (index > 0) {
-        const boundary = after.data[index - 1];
-        assert(boundary.type === "idle" && boundary.outcome === "failed", `${label} continuation did not fail`);
-        if (absentAgent) assert.match(JSON.stringify(boundary.error), /AgentNotFound|Agent not found/i, `${label} failed for an unexpected reason`);
-      } else {
-        assert(absentAgent, `${label} input not found before its terminal boundary`);
-        let matched = false;
-        const logDeadline = Date.now() + 3000;
-        do {
-          const logs = await collectNativeLogs();
-          matched = logs.some(log => log.tail.split("\n").some(line => line.includes(`sessionID=${sessionID}`)
-            && /AgentNotFoundError.*thoughtloom-export|Agent not found.*thoughtloom-export/i.test(line)));
-          if (!matched) await delay(50);
-        } while (!matched && Date.now() < logDeadline);
-        assert(matched, `${label} has no session-matched missing-agent failure`);
-      }
+      await client.session.wait({ sessionID }, { signal: AbortSignal.timeout(15000) });
+      const { data } = await client.message.list({ sessionID }, timeout());
+      const index = data.findIndex(message => message.type === "user" && message.id === promptId);
+      assert(index > 0, "fork input not found before its terminal boundary");
+      const boundary = data[index - 1];
+      assert(boundary.type === "idle" && boundary.outcome === "failed", "fork continuation did not fail");
     }
-    assert.equal((await probeClient.session.inbox.list({ sessionID }, timeout())).length, 0);
-    assert(!Object.hasOwn(await probeClient.session.active(timeout()), sessionID), `${label} session still active`);
-    assert.equal((await probeClient.server.info(timeout())).pid, native?.pid);
+    assert.equal((await client.session.inbox.list({ sessionID }, timeout())).length, 0, "fork continuation inbox must be empty");
+    assert(!Object.hasOwn(await client.session.active(timeout()), sessionID), "fork session still active");
+    assert.equal((await client.server.info(timeout())).pid, native?.pid);
     await delay(500);
-    assert.equal(providerArrivals, before, `${label} continuation reached the provider`);
-    diagnostics[`${label}Continuation`] = { promptId, rejection, arrivalsBefore: before, arrivalsAfter: providerArrivals };
+    assert.equal(providerArrivals, before, "fork continuation reached the provider");
+    diagnostics.forkContinuation = { promptId, rejection, arrivalsBefore: before, arrivalsAfter: providerArrivals };
   }
   const beforeFork = providerArrivals;
   let fork: Awaited<ReturnType<typeof client.session.fork>> | undefined;
@@ -760,7 +861,7 @@ try {
     assert.equal(forked.id, fork.id);
     await assertProtectedHistory(client, fork.id, "Fork");
     diagnostics.fork = { outcome: "created", sessionId: fork.id };
-    await deniedContinuation(client, fork.id, "fork");
+    await deniedForkContinuation(fork.id);
   }
   const beforeMove = providerArrivals;
   let moved = false;
@@ -784,38 +885,20 @@ try {
     diagnostics.move = { outcome: "moved", directory: current.location.directory };
     await assertProtectedHistory(client, readCall.sessionId, "Moved");
     await assertNoEffectiveCatalog(client, current.location.directory, "move");
-    await deniedContinuation(client, readCall.sessionId, "move", true);
+    await deniedContinuation(client, readCall.sessionId, "move");
   }
-  // Restart only the fixture-owned native process and its profile, with no
-  // plugin and the same native provider allowlist. Never change operator state.
+  // Reopen only the fixture-owned native data, using fresh config roots and a
+  // deny-only provider policy with no plugin. Never change operator state.
   await daemon.stop();
   daemon = undefined;
   await stopGroup(native);
   native = undefined;
-  lifecycle.throwIfStopping();
-  spec.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ update: "disable", share: "disabled", snapshots: false, providers: {},
-    policies: [
-      { action: "provider.use", resource: "*", effect: "deny" },
-      { action: "provider.use", resource: "thoughtloom-export-provider", effect: "allow" },
-    ],
-  });
-  nativeOutput = "";
-  native = spawn(spec.executable, spec.args, { cwd: spec.cwd, env: spec.env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
-  assert(native.pid, "Native restart spawn failed");
-  await assertNativeNamespaces(native.pid, networkIsolation);
-  native.stdout?.on("data", data => { nativeOutput = (nativeOutput + data).slice(-200000); });
-  native.stderr?.on("data", data => { nativeOutput = (nativeOutput + data).slice(-200000); });
-  let restartedUrl: string | undefined;
-  const restartDeadline = Date.now() + 30000;
-  while (!restartedUrl && Date.now() < restartDeadline) {
-    restartedUrl = /server listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(nativeOutput)?.[1];
-    if (native.exitCode !== null) throw new Error(`Native restart exited: ${nativeOutput}`);
-    if (!restartedUrl) await delay(50);
-  }
-  assert(restartedUrl, `Native restart timed out: ${nativeOutput}`);
-  assert(![3000, 3001, 9443, 4173, 4317, 48763].includes(Number(new URL(restartedUrl).port)));
-  const restarted = OpenCode.make({ baseUrl: restartedUrl, headers });
+  startEvidence.initial.fileLogs = await collectNativeLogs();
+  const restart = await startNative({ kind: "plugin-free-restart" });
+  native = restart.child;
+  const restarted = OpenCode.make({ baseUrl: restart.url, headers });
   assert.equal((await restarted.server.info(timeout())).pid, native.pid);
+  startEvidence["plugin-free-restart"].status = "responsive";
   const restoredSession = await restarted.session.get({ sessionID: readCall.sessionId }, timeout());
   assert.equal(restoredSession.id, readCall.sessionId, "Owned session did not survive native restart");
   await assertProtectedHistory(restarted, readCall.sessionId, "Restarted");
@@ -829,11 +912,20 @@ try {
   await assertNoEffectiveCatalog(restarted, restoredSession.location.directory, "restart");
   diagnostics.restartWithoutPlugin = { sessionId: restoredSession.id, directory: restoredSession.location.directory,
     pluginActive: false, privateProviderEnabled: false };
-  await deniedContinuation(restarted, readCall.sessionId, "restartWithoutPlugin", true);
-  result = "PASS";
+  await deniedContinuation(restarted, readCall.sessionId, "restartWithoutPlugin");
+  lifecycle.throwIfStopping();
+  // The work may resolve in a microtask before an overdue timer runs.
+  if (performance.now() >= workEndsAt) {
+    outcome.stop(1, deadlineReason);
+    throw new Error(deadlineReason);
+  }
+  outcome.complete();
 } catch (error) {
-  failure = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-  process.exitCode = 1;
+  failure ??= error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  process.exitCode = outcome.final(true).exitCode;
 } finally {
-  try { await lifecycle.cleanup(); } catch { process.exitCode = 1; } finally { lifecycle.dispose(); }
+  clearTimeout(workDeadline);
+  try { await lifecycle.cleanup(); }
+  catch { process.exitCode = outcome.final(true).exitCode; }
+  finally { stopListening(); lifecycle.dispose(); }
 }

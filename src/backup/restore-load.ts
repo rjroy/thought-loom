@@ -1,6 +1,7 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { Logger } from "../logging";
+import { nativeSearchClockIssueTable } from "../storage/native-workflow-tools-schema";
 import { migrate } from "../storage/sqlite";
 import { rebuildResponseSearch, rebuildThoughtSearch } from "../storage/search-projections";
 import { assertRestoreFenceSchema } from "../storage/restore-fences-schema";
@@ -90,7 +91,7 @@ export function loadRestoreDatabase(file: RestoreDatabaseFile, decoded: readonly
   try {
     file.check(); guard(); db.exec("PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;");
     validateSourceSchema(db); const schema = schemaObjects(db), triggers = schema.filter(object => object.type === "trigger");
-    const tables = new Set([...backupTableShapes.map(table => table.name),"search_revision","thought_search_fts","response_search_fts"]);
+    const tables = new Set([...backupTableShapes.map(table => table.name),nativeSearchClockIssueTable,"search_revision","thought_search_fts","response_search_fts"]);
     check(triggers.every(trigger => tables.has(trigger.tbl_name)),"inconsistent-source");
     db.exec("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys=ON;");
     for (const trigger of triggers) db.exec(`DROP TRIGGER ${quote(trigger.name)}`);
@@ -111,6 +112,7 @@ export function loadRestoreDatabase(file: RestoreDatabaseFile, decoded: readonly
     for (const trigger of triggers) db.exec(trigger.sql);
     db.exec("ANALYZE");
     check(restoreSchemaFingerprint(db) === JSON.stringify(schema),"inconsistent-source"); assertRestoreFenceSchema(db);
+    check(db.query(`SELECT 1 FROM main.${nativeSearchClockIssueTable} LIMIT 1`).get() === null,"inconsistent-source");
     const loaded = readSqlSnapshot(db,guard); validateBytes(loaded);
     const sourceSchema = manifest.appSchema ?? "thoughtloom-logical-1";
     if (sourceSchema !== currentBackupSchema) {

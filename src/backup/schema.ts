@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { nativeSearchClockIssueTable } from "../storage/native-workflow-tools-schema";
 import type { TableShape } from "./format";
 
 interface Column { readonly type: "TEXT" | "INTEGER" | "BLOB"; readonly notNull: 0 | 1 }
@@ -241,6 +242,11 @@ const definitions: readonly Definition[] = [
 ];
 
 const spellingRevision = definition("search_revision", { id: integerKey, revision: integer }, ["id"]);
+// Physical operational state is optional on older databases and is not a logical payload table.
+const nativeSearchClockIssues = definition(nativeSearchClockIssueTable,
+  {issue_order:integerKey,run_id:text,request_id:text,clock_context_json:text},["issue_order"],{
+    unique:[unique(["run_id","request_id"])],references:[reference(["run_id","request_id"],"native_workflow_tool_requests",["run_id","request_id"])],
+  });
 const virtualTables = new Set(["thought_search_fts", "response_search_fts"]);
 const shadowTables = new Set([...virtualTables].flatMap(name => ["data", "idx", "content", "docsize", "config"].map(suffix => `${name}_${suffix}`)));
 const bookkeeping = new Set(["sqlite_schema", "sqlite_sequence", "sqlite_stat1", "sqlite_stat4"]);
@@ -340,12 +346,15 @@ function validateForeignKeys(db: Database, expected: Definition): void {
  * Defaults/CHECK expressions and trigger SQL are application-owned migration concerns, not executable backup payload.
  */
 export function validateSourceSchema(db: Database): readonly TableShape[] {
-  const expected = new Map([...definitions, spellingRevision].map(table => [table.name, table]));
+  const expected = new Map([...definitions, spellingRevision, nativeSearchClockIssues].map(table => [table.name, table]));
   const required = new Set([...expected.keys(), ...virtualTables, ...shadowTables, "sqlite_sequence"]);
+  required.delete(nativeSearchClockIssueTable);
   for (const table of db.query<TableInfo, []>("PRAGMA main.table_list").all()) {
     if (table.schema !== "main") continue;
-    if (expected.has(table.name)) {
+    const definition = expected.get(table.name);
+    if (definition) {
       if (table.type !== "table" || smallInteger(table.wr) !== 0 || smallInteger(table.strict) !== 0) invalid();
+      validateColumns(db, definition); validateUniqueKeys(db, definition); validateForeignKeys(db, definition);
     } else if (virtualTables.has(table.name)) {
       if (table.type !== "virtual") invalid();
     } else if (shadowTables.has(table.name)) {
@@ -354,9 +363,6 @@ export function validateSourceSchema(db: Database): readonly TableShape[] {
     required.delete(table.name);
   }
   if (required.size !== 0) invalid();
-  for (const table of expected.values()) {
-    validateColumns(db, table); validateUniqueKeys(db, table); validateForeignKeys(db, table);
-  }
   return backupTableShapes;
 }
 
