@@ -269,6 +269,8 @@ Daemon source-copy allowlists must include `storage/restore-fences-schema.ts`, `
 
 The shared-record integration copy also includes the Export tool runtime and backup dependencies: `domain/export-tools.ts`, `backup/export-tool-records.ts`, `daemon/export-tool-routes.ts`, `agent/export-tool-history.ts`, `storage/export-tools.ts` and `storage/export-tools-schema.ts`.
 
+The shared-record integration copy also includes the native-session ownership and action runtime closure: `storage/native-session-ownership.ts`, `storage/native-session-actions.ts`, `storage/native-session-actions-schema.ts` and `backup/native-session-action-records.ts`. The daemon runtime imports these through `storage/sqlite.ts`, `storage/export-tools.ts`, `daemon/agent-config.ts` and `backup/native-workflow-tool-records.ts`, so the owned copy cannot resolve its imports without them.
+
 The shared-record source copy also includes `domain/local-work-stop.ts` and
 `storage/local-work-stop.ts`, `storage/local-work-stop-schema.ts`,
 `storage/local-work-stop-fence.ts` for the actual runtime/backup import closure.
