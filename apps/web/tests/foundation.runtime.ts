@@ -63,6 +63,7 @@ async function createFixture(temp: string): Promise<string> {
     "apps/web/src/features/export/controller.ts", "apps/web/src/features/export/download.ts", "apps/web/src/features/export/location.ts",
     "apps/web/src/app/api/export/agentic/[id]/metadata/route.ts",
     "apps/web/src/app/globals.css", "apps/web/src/app/layout.tsx", "apps/web/src/app/page.tsx",
+    "apps/web/src/app/favicon.ico", "apps/web/src/app/icon.svg", "apps/web/src/app/apple-icon.png",
     "apps/web/src/app/explore/page.tsx", "apps/web/src/app/capture/page.tsx",
     "apps/web/src/app/settings/page.tsx", "apps/web/src/app/api/settings/agent-instructions/route.ts",
     "apps/web/src/components/settings-view.tsx", "apps/web/src/components/settings.module.css",
@@ -191,6 +192,32 @@ async function assertStaticClean(dir: string, secrets: string[]): Promise<void> 
       const content = await readFile(path);
       for (const secret of secrets) assert.equal(content.includes(Buffer.from(secret)), false, `Client asset contains sentinel: ${path}`);
     }
+  }
+}
+
+async function checkAppIcons(origin: string, fixtureWeb: string): Promise<void> {
+  const page = await fetch(`${origin}/`, { signal: AbortSignal.timeout(5000), redirect: "error" });
+  assert.equal(page.status, 200, "Root page must serve icon metadata");
+  const head = /<head\b[^>]*>([\s\S]*?)<\/head>/i.exec(await page.text())?.[1];
+  assert.ok(head, "Root page must serve an HTML head");
+  const links: { rel: string; url: URL }[] = [];
+  for (const [tag] of head.matchAll(/<link\s[^>]*>/gi)) {
+    const rel = /\srel="([^"]+)"/i.exec(tag)?.[1];
+    const href = /\shref="([^"]+)"/i.exec(tag)?.[1];
+    if (rel && href) links.push({ rel, url: new URL(href.replaceAll("&amp;", "&"), origin) });
+  }
+
+  for (const [file, rel, mime] of [
+    ["favicon.ico", "icon", /^image\/(?:x-icon|vnd\.microsoft\.icon)(?:;|$)/i],
+    ["icon.svg", "icon", /^image\/svg\+xml(?:;|$)/i],
+    ["apple-icon.png", "apple-touch-icon", /^image\/png(?:;|$)/i],
+  ] as const) {
+    const link = links.find(link => link.rel === rel && link.url.origin === origin && link.url.pathname === `/${file}`);
+    assert.ok(link, `Root head must link ${file} with rel="${rel}"`);
+    const response = await fetch(link.url, { signal: AbortSignal.timeout(5000), redirect: "error" });
+    assert.equal(response.status, 200, `${file} must be served at its advertised URL`);
+    assert.match(response.headers.get("content-type") ?? "", mime, `${file} must be served as an image of the expected type`);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), await readFile(resolve(fixtureWeb, "src/app", file)), `${file} must retain its source bytes`);
   }
 }
 
@@ -353,6 +380,11 @@ async function main(): Promise<void> {
       await delay(100);
     }
     assert.ok(ready, `Owned Next server did not become ready:\n${output()}`);
+    if (process.env.THOUGHTLOOM_TEST_APP_ICONS === "1") {
+      await checkAppIcons(origin, fixtureWeb);
+      console.log("App icon metadata and served bytes passed");
+      return;
+    }
     if (process.env.THOUGHTLOOM_TEST_EVOLVE_RECOVERY === "1") {
       const browser = await chromium.launch({ executablePath: "/usr/bin/chromium", headless: true });
       try {
@@ -590,6 +622,7 @@ async function main(): Promise<void> {
       } finally { await browser.close(); }
       return;
     }
+    await checkAppIcons(origin, fixtureWeb);
     const trusted = await probe("GET", "/explore", `Host: ${host}\r\n`);
     assert.equal(trusted.status, 200);
     assert.match(trusted.headers, /cache-control:.*(?:private|no-store)/i);

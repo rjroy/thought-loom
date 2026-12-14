@@ -141,6 +141,8 @@ The global keyboard ring is a 3px solid focus outline, separated by 5px. Header 
 
 ## Shapes
 
+The [application icon](../../design/icon-candidate/README.md) uses cream and gold ribbons on a night teal square with a 22% corner radius. Keep the outer corners transparent. Waystation and the browser use the same SVG, with raster exports for the ICO fallback and Apple touch icon.
+
 Reading surfaces, details and dialogs use gently rounded 12px corners. Most Capture/Explore/Idea/Evolve and Explore Exports controls use 8px; compact fields and Simple export controls use 6px. Badges use 4px. Borders are 1px. These are deliberate local variants in current CSS, not a single shared button component API.
 
 Search, back and disclosure icons are simple SVG geometry, with a consistent thin stroke where authored. Native details markers remain native. The approved cream/gold glyph family in `public/glyphs/` includes the exact lantern/sprout pair from the [approved SVG source packet](../../.impeccable/candidates/glyphs/content-family/README.md) and the [nine approved content/relationship assets](../../.impeccable/candidates/glyphs/content-family/README.md). All runtime files are byte-identical copies of their approved production sources. The sprout's separated gold leaf is explicitly accepted; do not redraw or reconnect it. The two approved relationship PNGs retain their accepted shading; do not substitute the rejected relationship SVG attempts.
