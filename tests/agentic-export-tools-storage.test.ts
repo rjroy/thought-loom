@@ -84,7 +84,7 @@ function occurrence(call: ExportToolCall, name: ExportNativeOccurrence["name"], 
   return {messageId:call.messageId,toolCallId:call.toolCallId,name,state};
 }
 
-test("new native Export and Weaver use the guarded directory, named agents and private model", async () => {
+test("new legacy guarded Export and Weaver keep their directory and named agents but use the top-level model", async () => {
   const db = new Database(":memory:"), ids = identity();
   seed(db);
   const shared = {directory:"/owned/default",model:{providerID:"owned-shared-provider",id:"owned-shared-model"}};
@@ -101,12 +101,12 @@ test("new native Export and Weaver use the guarded directory, named agents and p
     expect(new SqliteRunRepository(db,ids).get(legacy.id)).toEqual(legacy);
     const weaver = bindings.get(weave.id);
     expect(weaver?.location.directory).toBe(directory);
-    expect(weaver?.model).toEqual({...model,variant:"normal"});
+    expect(weaver?.model).toEqual({...shared.model,variant:"normal"});
     expect(weaver?.workflowAgent).toBe("thoughtloom-weaver");
     expect(weaver?.exportAgent).toBeUndefined();
     const native = bindings.get(modern.id);
     expect(native?.location.directory).toBe(directory);
-    expect(native?.model).toEqual({...model,variant:"low"});
+    expect(native?.model).toEqual({...shared.model,variant:"low"});
     expect(native?.exportAgent).toBe(exportToolAgent);
     expect(native?.permissions).toEqual(exportPermissions);
     if (!native) throw new Error("Missing native Export binding");

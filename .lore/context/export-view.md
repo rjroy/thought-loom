@@ -27,7 +27,7 @@ Skip rejected thoughts without cutting off traversal: active descendants beyond 
 
 The user provides a question or request and an effort level. The agent investigates relevant, non-rejected material and builds a Markdown report that gathers and connects existing thinking. The purpose is export, not new idea development.
 
-The effort levels are **Quick**, **Standard** (default), and **Thorough**. They request the model's effort/thoroughness and may map to a supported model effort setting or variant. They do not impose application-defined turn, token, cost, search-count, or note-count quotas. “Investigation budget” is not the intended contract. Normal transport failure detection and user-requested cancellation are separate from effort.
+The effort levels are **Quick**, **Standard** (default), and **Thorough**. They select the corresponding optional variant of the [installation's configured model](../../docs/server-startup.md#agent-configuration), not a different model. They do not impose application-defined turn, token, cost, search-count, or note-count quotas. “Investigation budget” is not the intended contract. Normal transport failure detection and user-requested cancellation are separate from effort.
 
 Effort is not a request for more speculative analysis or new developments. Exact supported model/variant mappings are deployment configuration rather than extra investigation limits.
 

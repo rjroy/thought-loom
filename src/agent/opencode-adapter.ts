@@ -195,9 +195,9 @@ export class OpenCodeAdapter {
       try {
         const agent = managedToolAgent(owned);
         const transport = paired ? pairedNativeProtocol : managedToolProtocol(owned);
-        // The ordinary host resolves both selections. The paired binding's legacy model field is not an override.
+        // Paired sessions select the saved model while leaving the agent to the ordinary host.
         const session = await this.call(claim,"session.create",() => this.client.sessionCreate({id:owned.sessionId,location:owned.location,permissions:owned.permissions,
-          ...(paired ? {} : {model:owned.model,...(agent === undefined ? {} : {agent})}),
+          model:owned.model,...(!paired && agent !== undefined ? {agent} : {}),
           metadata:{owner:"thoughtloom",runId:claim.runId,protocolVersion:"1",...(transport === undefined ? {} : {transport})}}));
         this.verify(claim.runId,owned,session);
       } catch (error) {

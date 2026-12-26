@@ -23,6 +23,7 @@ const callbackToken = "test-owned-export-callback-0123456789";
 const standaloneToken = "test-owned-standalone-read-0123456789";
 const callback = "/internal/opencode/v1";
 const serviceUrl = "http://127.0.0.1:44991";
+const configuredModel = {providerID:"fixture",id:"model"};
 const now = () => "2031-01-01T12:00:00.000Z";
 const source = { id: "export-tool-source", title: "Owned terrace notes", text: "A café terrace can retain rainwater." };
 const forged = "# Fabricated assistant report";
@@ -70,7 +71,7 @@ class ExportClient implements PublicClient {
   finalFinish = "stop";
   failure?: { error: unknown };
   legacyProtection = true;
-  assertHostDefaults = true;
+  expectedPairedModel: NativeSession["model"];
   queuePrompt = false;
   dropQueuedAck = false;
   queuedDelivery: InboxItem["delivery"] = "queue";
@@ -81,15 +82,16 @@ class ExportClient implements PublicClient {
   async serverInfo() { return { version: "99.0.0-fixture" }; }
   async sessionCreate(input: SessionCreate): Promise<NativeSession> {
     const { id, location, model, permissions, metadata, agent } = input;
-    if (!this.legacyProtection && this.assertHostDefaults) {
+    if (!this.legacyProtection) {
       try {
-        expect(input).not.toHaveProperty("model");
+        expect(input.model).toEqual(this.expectedPairedModel);
+        if (this.expectedPairedModel?.variant === undefined) expect(input.model).not.toHaveProperty("variant");
         expect(input).not.toHaveProperty("variant");
         expect(input).not.toHaveProperty("agent");
       } catch (error) { this.failure = {error}; throw error; }
     }
-    // OpenCode's blank SessionInfo does not report the model or agent it will resolve at prompt time.
-    const session: NativeSession = this.legacyProtection || !this.assertHostDefaults
+    // Paired recovery must continue to accept blank SessionInfo without model or agent readback.
+    const session: NativeSession = this.legacyProtection
       ? {id,location,model,permissions,metadata,...(agent === undefined ? {} : {agent})}
       : {id,location,permissions,metadata};
     this.sessions.set(id, session);
@@ -122,7 +124,7 @@ class ExportClient implements PublicClient {
       const messages = this.messages.get(sessionID);
       if (!messages || (!this.reply && !this.queuePrompt)) throw new Error("Unscripted native prompt");
       if (this.legacyProtection) expect(this.protected.has(sessionID)).toBe(true);
-      else if (this.assertHostDefaults) {
+      else {
         expect(input).not.toHaveProperty("model");
         expect(input).not.toHaveProperty("variant");
         expect(input).not.toHaveProperty("agent");
@@ -303,8 +305,9 @@ async function withOwnedExport(run: (fixture: {
     client.legacyProtection = configure !== "native-pair" && configure !== "discovery" && configure !== "standalone";
     const service: AgentConfig["service"] = unpinned ? {discover:true}
       : configure === "native-pair" ? {url:serviceUrl,discover:true} : {url:serviceUrl};
-    const agent: AgentConfig = { service, directory: dir, model: { providerID: "fixture", id: "model" },
-      effort: configure === "native-pair" || configure === "discovery" ? {quick:"fixture-quick",standard:"fixture-standard",thorough:"fixture-thorough"}
+    client.expectedPairedModel = configure === "native-pair" ? {...configuredModel,variant:"fixture-standard"} : configuredModel;
+    const agent: AgentConfig = { service, directory: dir, model: configuredModel,
+      effort: configure === "native-pair" ? {quick:"fixture-quick",standard:"fixture-standard",thorough:"fixture-thorough"}
         : { quick: null, standard: null, thorough: null }, ...(guarded ? {exportTools:{callbackToken,
         directory:join(dir,"guarded"),model:{providerID:"export-fixture",id:"model"}}} : {}),
       ...(configure === "native-pair" || configure === "standalone" ? {nativeTools:{installationId:serviceUrl,
@@ -420,8 +423,6 @@ test.each([
   {delivery:"steer",active:true},
 ] as const)("acknowledged paired Export keeps its grant while the exact prompt waits in the native inbox ($delivery, active=$active)", async ({delivery,active}) =>
   withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {
-    // This test isolates queue liveness from the separate host-default session-create contract.
-    client.assertHostDefaults = false;
     client.queuePrompt = true;
     client.queuedDelivery = delivery;
     client.queuedActive = active;
@@ -472,7 +473,6 @@ test.each([
 
 test("paired Export does not grant a queued prompt after its delivery ACK is lost", async () =>
   withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {
-    client.assertHostDefaults = false;
     client.queuePrompt = true;
     client.dropQueuedAck = true;
     client.queuedDelivery = "steer";

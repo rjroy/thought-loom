@@ -147,6 +147,9 @@ test("configured daemon sends a local Noul pair judgment before Weaver and nomin
     const questions = Object.values(request?.body.questions ?? {});
     expect(questions).toEqual([{type:"noul",instructions,criteria}]);
     expect(client.prompts).toHaveLength(1);
+    const nativeSession = client.sessions.get(client.prompts[0]?.sessionID ?? "");
+    const variant = agent.effort.standard;
+    expect(nativeSession?.model).toEqual({...agent.model,...(variant === null ? {} : {variant})});
     const prompt = JSON.parse(client.prompts[0]?.text ?? "null") as {nominations:{id:string;text:string}[]};
     expect(prompt.nominations).toEqual([expect.objectContaining({id:"candidate",text:"owned candidate content"})]);
     expect(JSON.stringify(prompt.nominations)).not.toMatch(/noul|score|probability/i);

@@ -21,12 +21,22 @@ Use the maintained `@opencode/client` from the daemon to discover the running op
 
 Weaver, Classic Evolve, Save ideas only, Agentic Search and Agentic Export use
 native tools. For new configurations the ordinary plugin registers Thoughtloom
-tools and forwards calls; OpenCode handles model/provider configuration,
+tools and forwards calls; OpenCode handles provider configuration, model availability,
 endpoints, credentials, execution and result delivery. There is no private
 provider, catalog pruning, guarded directory or provider-request interception.
 Optional Markdown segmentation is separate. Without a workflow transport,
 fresh Classic Evolve, Search turns and Export are refused before admission;
 weaving can queue and Save ideas only records messages without an agent run.
+
+New Thoughtloom-managed OpenCode work explicitly selects the top-level
+configured model on both transports and for segmentation. Search and Export
+use the chosen effort's configured model variant; Weaver, both Evolve modes
+and segmentation use Standard. A null effort mapping omits only the variant.
+The ordinary plugin leaves agent selection to OpenCode; the legacy guarded
+transport still uses named profiles, but `exportTools.model` is accepted only
+for compatibility and does not select a model for new work. Connection
+screening uses its own configuration. Do not rewrite saved bindings or
+retarget existing sessions to apply these settings.
 
 Discovery defaults to native workflows and a stable internal installation ID
 for saved session ownership, not authentication. The plugin must still be

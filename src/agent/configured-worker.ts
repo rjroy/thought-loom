@@ -104,8 +104,7 @@ export class ConfiguredRunWorker implements SupervisedWorker {
       const paired = pairing !== undefined;
       if ((!paired && exportRoute === undefined) || (exportAgent === undefined && workflow === null)) return null;
       return normalizeBinding({sessionId:run.sessionId,serviceUrl:service.url,location:{directory:(paired ? undefined : exportRoute?.directory) ?? config.directory},
-        // The stored shape still requires a model reference; paired execution never sends it to OpenCode.
-        model:paired ? config.model : {...(exportRoute?.model ?? config.model),...(variant === null ? {} : {variant})},
+        model:{...config.model,...(variant === null ? {} : {variant})},
         permissions:workflow === null ? exportToolPermissions : nativeWorkflowPermissions(workflow.tools,workflow.nativeTools === true),
         protocolVersion:1,
         ...(exportAgent === undefined ? {} : {exportAgent}),...(workflow === null ? {} : {workflowAgent:workflow.agent})});

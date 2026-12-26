@@ -221,7 +221,7 @@ Use conversational search to investigate existing thinking without adding new th
 5. Read the conversation and its discoveries. On narrow screens, expand the discoveries disclosure.
 6. Use **Preview** to inspect a discovery or **Open idea** for its normal reading page.
 
-With the paired OpenCode integration, Thoughtloom records your effort choice with the question. The choice does not change OpenCode's model or variant.
+Thoughtloom records your effort choice with the question and uses the corresponding variant of the installation's configured model, if one is set for that effort. The choice does not switch models or set an investigation quota.
 
 **Remove from search** removes only that discovery occurrence, not the library thought. A later search may find it again. Use Evolve instead if you want to create developments from something you find.
 
@@ -253,7 +253,7 @@ Simple previews are not saved in export history. A full reload returns to setup 
 3. Choose **Create report**. Keep the confirmed report page's bookmarkable link.
 4. When **Report ready** appears, review it and choose **Download Markdown** to save `thoughtloom-report.md`.
 
-With the paired OpenCode integration, Thoughtloom records your effort choice with the request. The choice does not change OpenCode's model or variant.
+Thoughtloom records your effort choice with the request and uses the corresponding variant of the installation's configured model, if one is set for that effort. The choice does not switch models or set an investigation quota.
 
 Reopening the saved report reads the same export; it does not start another investigation. Closing the browser does not stop admitted work. A completed run alone does not mean the report has been successfully read, and failed or interrupted work does not promise a partial report.
 

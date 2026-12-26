@@ -23,6 +23,7 @@ export interface AgentConfig {
   readonly model: { readonly providerID: string; readonly id: string };
   readonly effort: { readonly quick: string | null; readonly standard: string | null; readonly thorough: string | null };
   readonly nativeTools?: NativeToolsConfig | false;
+  /** Legacy guarded setup. Its model field is retained for compatibility; new sessions use the top-level model. */
   readonly exportTools?: { readonly callbackToken: string } & (
     | { readonly directory?: never; readonly model?: never }
     | { readonly directory: string; readonly model: { readonly providerID: string; readonly id: string } }
@@ -82,7 +83,7 @@ export function validateAgentConfig(input: unknown): AgentConfig {
       const callbackToken = callbackCredential(tools.callbackToken);
       if (Object.hasOwn(tools,"directory") || Object.hasOwn(tools,"model")) {
         const guardedDirectory = resolve(location(tools.directory)), guardedModel = modelRef(tools.model);
-        if (guardedDirectory === resolve(directory) || guardedModel.providerID === model.providerID) throw new Error("Native Export must use a separate route");
+        if (guardedDirectory === resolve(directory)) throw new Error("Native Export must use a separate directory");
         exportTools = Object.freeze({callbackToken,directory:guardedDirectory,model:guardedModel});
       } else exportTools = Object.freeze({callbackToken});
     }

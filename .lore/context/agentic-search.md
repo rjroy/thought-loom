@@ -13,6 +13,8 @@ Help the user find existing thinking, including ideas they cannot yet name preci
 
 The agent steers the investigation: interpret the request, choose searches, read candidates, follow eligible connections, change direction, and ask clarifying questions when useful. The user need not choose a strategy or translate their request into keywords.
 
+**Quick**, **Standard** (default) and **Thorough** select the corresponding optional variant of the [installation's configured model](../../docs/server-startup.md#agent-configuration) for each new turn. They do not switch models or set an investigation quota.
+
 Representative requests include topics from yesterday morning, a half-remembered investigation about ambition, and useful starting notes for exploring a proposition such as “Conflict is necessary.” These are examples of intent, not a fixed set of search modes. Relevant starting points may include complementary or contradictory thoughts.
 
 ## Library-only investigation

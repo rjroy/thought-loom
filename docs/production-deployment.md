@@ -70,6 +70,8 @@ Without `THOUGHTLOOM_AGENT_CONFIG`, capture, keyword search, structural Markdown
 
 For managed library workflows, the ordinary [discovery configuration](server-startup.md#agent-configuration) uses the running OpenCode service and its authentication headers. The [Thoughtloom plugin](server-startup.md#native-opencode-workflow-integration) must be installed there and point at the daemon's direct loopback URL; never proxy or tunnel its tokenless callback. Discovery runs in the daemon's service environment, which may differ from an interactive shell. Thoughtloom does not manage the shared OpenCode service's lifecycle. This guide does not authorize installing the plugin, enabling standalone reads or disclosing private content.
 
+New managed work selects the top-level Thoughtloom model and its applicable effort variant, not the host's default model. Verify that the service can use the configured model and variants before enabling new work. Existing OpenCode sessions are not retargeted.
+
 **Upgrading an existing discovery-only configuration?** It no longer limits the daemon to Markdown segmentation. On daemon startup, queued library work can send private content to your provider and incur charges. Use top-level `"nativeTools": false` without `exportTools` to keep segmentation only, or omit `THOUGHTLOOM_AGENT_CONFIG` for no model calls.
 
 ## 3. Supervise both processes

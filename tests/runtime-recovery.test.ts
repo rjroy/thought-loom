@@ -5,7 +5,8 @@ import { join } from "node:path";
 import type { AgentConfig } from "../src/daemon/agent-config";
 import { startDaemon, type RunningDaemon, type RuntimeDependencies } from "../src/daemon/runtime";
 import { EvolveNativeClient } from "./fixtures/evolve-native-client";
-import type { PublicClient } from "../src/agent/opencode-adapter";
+import type { NativeSession, PublicClient } from "../src/agent/opencode-adapter";
+import { parseAgentConfig } from "../src/daemon/agent-config";
 
 const user = "test-runtime-user-0123456789-abcdef0123";
 const ai = "test-runtime-agent-0123456789-abcdef012";
@@ -33,8 +34,8 @@ function manualTimer() {
   const deps: RuntimeDependencies = { startTimer(poll) { callback = poll; return () => { callback = undefined; }; } };
   return { deps, tick() { if (!callback) throw new Error("Timer not started"); callback(); } };
 }
-async function http(daemon: RunningDaemon, path: string, method = "GET", value?: unknown) {
-  const response = await fetch(new URL(path, daemon.url), { method, signal: AbortSignal.timeout(1500), headers: { authorization: `Bearer ${user}`, ...(value === undefined ? {} : { "content-type": "application/json" }) }, body: value === undefined ? undefined : JSON.stringify(value) });
+async function http(daemon: RunningDaemon, path: string, method = "GET", value?: unknown, key?: string) {
+  const response = await fetch(new URL(path, daemon.url), { method, signal: AbortSignal.timeout(1500), headers: { authorization: `Bearer ${user}`, ...(value === undefined ? {} : { "content-type": "application/json" }), ...(key === undefined ? {} : { "idempotency-key": key }) }, body: value === undefined ? undefined : JSON.stringify(value) });
   return { status: response.status, value: await bound(response.json() as Promise<unknown>, "daemon JSON") };
 }
 function query(path: string, sql: string, ...params: string[]) {
@@ -47,7 +48,7 @@ async function drive(daemon: RunningDaemon, timer: ReturnType<typeof manualTimer
 }
 
 /** Owned wire fixture shaped like the maintained SDK's actual decoded API. */
-function serviceFixture() {
+function serviceFixture(mode: "legacy" | "paired" = "legacy") {
   const calls: { path: string; method: string; authorization: string | null; body: unknown }[] = [];
   const promptFlights: Promise<{error:unknown} | null>[] = [];
   const historyEntered = deferred(); const historyRelease = deferred();
@@ -61,13 +62,17 @@ function serviceFixture() {
     expect(completed.status).toBe(200);
   });
   script.holdOutput = true;
+  const pairedSessions = new Map<string, NativeSession>();
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const path = new URL(req.url).pathname;
     const raw = await req.text(); const body: unknown = raw ? JSON.parse(raw) : null;
     calls.push({ path, method: req.method, authorization: req.headers.get("authorization"), body });
     if (path === "/api/info") return Response.json({ version: "99.0.0-fixture", pid: 1, urls: [], paths: { tmp: "/owned" } });
     if (path === "/api/session" && req.method === "POST") {
-      const session = await script.sessionCreate(body as Parameters<PublicClient["sessionCreate"]>[0]);
+      const input = body as Parameters<PublicClient["sessionCreate"]>[0];
+      const session = mode === "legacy" ? await script.sessionCreate(input) :
+        { id:input.id,location:input.location,permissions:input.permissions,metadata:input.metadata };
+      if (mode === "paired") pairedSessions.set(input.id,session);
       return Response.json({data:{...session,projectID:"fixture-project",cost:0,tokens:{},time:{created:1,updated:1}}});
     }
     if (path === "/api/rpc/thoughtloom_export/protect_session" && req.method === "POST") {
@@ -75,11 +80,14 @@ function serviceFixture() {
       return Response.json({output:{}});
     }
     if (path === "/api/session/active") return Response.json({ data: await script.active() });
-    const parts = path.split("/"); const id = parts[3] ?? ""; const session = script.sessions.get(id);
+    const parts = path.split("/"); const id = parts[3] ?? ""; const session = (mode === "paired" ? pairedSessions : script.sessions).get(id);
     if (!session) return Response.json({ _tag: "SessionNotFoundError", sessionID: id, message: "Native session is absent" }, { status: 404 });
     if (parts.length === 4 && req.method === "GET") return Response.json({ data: {...session,projectID:"fixture-project",cost:0,tokens:{},time:{created:1,updated:1}} });
     if (parts[4] === "prompt" && req.method === "POST") {
       const data = record(body);
+      if (mode === "paired") {
+        return Response.json({data:{id:text(data.id),sessionID:id,type:"user",payload:{text:text(data.text)},delivery:"queue",time:{created:1}}});
+      }
       const flight = script.prompt({sessionID:id,id:text(data.id),text:text(data.text)});
       promptFlights.push(flight.then(() => null, error => ({error})));
       const item = await flight;
@@ -106,6 +114,63 @@ function serviceFixture() {
       if (failed) throw failed.error;
     } };
 }
+
+test("new paired workflow sessions send the configured model and resolved effort over the OpenCode SDK", async () => {
+  const dir = await mkdtemp(join("/tmp/opencode", "paired-session-model-"));
+  const path = join(dir,"owned.sqlite"), service = serviceFixture("paired"), timer = manualTimer();
+  const now = () => "2031-01-01T12:00:00.000Z";
+  const model = {providerID:"owned-top-level-provider",id:"owned-top-level-model"};
+  const effort = {quick:"low",standard:"medium",thorough:"high"};
+  let daemon: RunningDaemon | undefined;
+  try {
+    const {url} = service.server;
+    const agent = parseAgentConfig({THOUGHTLOOM_AGENT_CONFIG:JSON.stringify({
+      service:{url:url.origin,token:oldToken},directory:dir,model,effort,nativeTools:{installationId:"owned-paired-fixture"},
+    })});
+    if (!agent) throw new Error("Expected explicit agent configuration");
+    const owned = await startDaemon({dbPath:path,port:0,credentials:{user,ai},agent},() => {},{...timer.deps,now});
+    daemon = owned;
+    const post = async (route: string, data: object, key?: string) => {
+      const response = await http(owned,route,"POST",data,key);
+      expect(response.status).toBe(201);
+      return record(response.value);
+    };
+    const anchor = text((await post("/thoughts",{text:"Owned anchor",title:"Owned title"})).id);
+    const weave = text(record(query(path,"SELECT id FROM runs WHERE kind='weave' AND weave_subject_id=?",anchor)[0]).id);
+    const evolve = await post(`/thoughts/${anchor}/evolve`,{text:"Owned classic turn"});
+    const ideas = text(record((await post("/evolve-sessions",{anchorThoughtId:anchor})).session).id);
+    const ideasTurn = await post(`/evolve-sessions/${ideas}/turns`,{parentId:anchor,text:"Owned ideas-only turn"},"ideas-turn");
+    const search = text(record((await post("/search-sessions",{},"search-session")).session).id);
+    const composer = await post(`/search-sessions/${search}/composer-contexts`,{});
+    const searchTurn = await post(`/search-sessions/${search}/turns`,{
+      text:"Owned search turn",startingThoughtIds:[],requestClock:{at:now(),timeZone:"UTC"},
+      composerId:composer.composerId,contextToken:composer.contextToken,effort:"quick",
+    },"search-turn");
+    const report = await post("/exports/agentic",{request:"Owned report",effort:"thorough"});
+
+    const byRun = () => new Map(service.calls.filter(call => call.path === "/api/session" && call.method === "POST")
+      .map(call => record(call.body)).map(body => [text(record(body.metadata).runId),body] as const));
+    const variants = [
+      [weave,effort.standard],
+      [text(record(evolve.run).id),effort.standard],
+      [text(record(ideasTurn.run).id),effort.standard],
+      [text(record(searchTurn.run).id),effort.quick],
+      [text(record(report.run).id),effort.thorough],
+    ] as const;
+    await drive(owned,timer,() => variants.every(([runId]) => byRun().has(runId)));
+    const created = byRun();
+    for (const [runId,variant] of variants) {
+      const body = created.get(runId);
+      expect(body?.model).toEqual({...model,variant});
+      expect(body).not.toHaveProperty("agent");
+      expect(body).not.toHaveProperty("variant");
+      expect(body?.metadata).toMatchObject({runId,transport:"session-tools-v1"});
+    }
+  } finally {
+    try { await daemon?.stop(); }
+    finally { try { await service.server.stop(true); } finally { await rm(dir,{recursive:true,force:true}); } }
+  }
+},20000);
 
 test("daemon file reopen observes ambiguous admission and settles committed native result without duplicate effect", async () => {
   const dir = await mkdtemp(join("/tmp/opencode", "runtime-recovery-"));
@@ -165,7 +230,7 @@ test("daemon file reopen observes ambiguous admission and settles committed nati
     expect(service.calls.every(call => call.authorization === `Bearer ${oldToken}`)).toBe(true);
     const creates = service.calls.filter(call => call.path === "/api/session" && call.method === "POST");
     expect(creates).toHaveLength(1);
-    expect(record(record(creates[0]?.body).model)).toEqual({ providerID: "guarded-fixture", id: "guarded-old-model", variant: "standard" });
+    expect(record(record(creates[0]?.body).model)).toEqual({ providerID: "fixture", id: "old-model", variant: "standard" });
   } finally {
     service.historyRelease.release();
     try { if (daemon) await bound(daemon.stop(), "daemon cleanup"); }

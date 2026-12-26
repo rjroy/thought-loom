@@ -182,7 +182,7 @@ test("unconfigured Export still protects historical download and never partially
 
 test.each([
   { effort: "quick", variant: "brief" }, { effort: "standard", variant: null }, { effort: "thorough", variant: "deep" },
-] as const)("export $effort binds only its configured native variant", async ({ effort, variant }) => fixture(async dir => {
+] as const)("legacy guarded Export $effort uses the top-level model and its configured native variant", async ({ effort, variant }) => fixture(async dir => {
   const path = join(dir, "effort.sqlite"); seedExport(path);
   const client = new Client(), timer = controlled(client);
   const configured = exportConfig(dir);
@@ -192,7 +192,7 @@ test.each([
     expect(admitted.status).toBe(201);
     const runId = string(object(object(admitted.data).run).id);
     await progress(daemon, timer, async () => { await call(daemon, `/runs/${runId}`); return client.models.length > 0; });
-    expect(client.models[0]).toEqual({ ...configured.exportTools.model, ...(variant === null ? {} : { variant }) });
+    expect(client.models[0]).toEqual({ ...configured.model, ...(variant === null ? {} : { variant }) });
     expect((await call(daemon, "/exports/agentic", "POST", { request: "bad effort", effort: "maximum" })).status).toBe(400);
     expect((await call(daemon, "/exports/agentic", "POST", { request: "bad authority", model: "forged" })).status).toBe(400);
     expect((await call(daemon, "/exports/agentic?scope=history", "POST", { request: "bad query" })).status).toBe(400);
@@ -204,6 +204,7 @@ test("bound Export route survives restart; missing protection RPC never sends th
   const client = new Client(); // Deliberately no native protection RPC.
   let timer = controlled(client);
   const first = exportConfig(dir), second = {...exportConfig(join(dir,"changed")),
+    model:{providerID:"new-top-level",id:"changed"},
     effort:{quick:"changed-quick",standard:"changed-standard",thorough:"changed-thorough"},
     exportTools:{...first.exportTools,directory:join(dir,"new-guarded"),model:{providerID:"new-export",id:"changed"}}};
   let daemon: RunningDaemon | undefined;
@@ -213,7 +214,7 @@ test("bound Export route survives restart; missing protection RPC never sends th
     expect(admitted.status).toBe(201);
     const runId = string(object(object(admitted.data).run).id);
     await progress(daemon, timer, async () => { if (!daemon) throw new Error("Missing daemon"); await call(daemon, `/runs/${runId}`); return client.models.length > 0; });
-    expect(client.models).toEqual([{ ...first.exportTools.model, variant: "deep" }]);
+    expect(client.models).toEqual([{ ...first.model, variant: "deep" }]);
     const before = new Database(path, { readonly: true }); let binding: unknown;
     try { binding = before.query("SELECT * FROM agent_bindings WHERE run_id=?").get(runId); expect(binding).not.toBeNull(); } finally { before.close(); }
     await bounded(daemon.stop(), "first stop"); daemon = undefined;
@@ -222,7 +223,7 @@ test("bound Export route survives restart; missing protection RPC never sends th
     await progress(daemon, timer, async () => { if (!daemon) throw new Error("Missing daemon"); return object((await call(daemon, `/runs/${runId}`)).data).status === "interrupted"; });
     const after = new Database(path, { readonly: true });
     try { expect(after.query("SELECT * FROM agent_bindings WHERE run_id=?").get(runId)).toEqual(binding); } finally { after.close(); }
-    expect(client.models).toEqual([{ ...first.exportTools.model, variant: "deep" }]);
+    expect(client.models).toEqual([{ ...first.model, variant: "deep" }]);
     expect(client.prompts).toEqual([]);
     expect((await markdown(daemon, `/exports/agentic/${runId}`)).status).toBe(409);
   } finally { if (daemon) await bounded(daemon.stop(), "stop"); }
@@ -345,6 +346,12 @@ test.each(["pinned","discovery-only"] as const)("%s managed attachment fences re
     expect(client.sessions.get(run.sessionId)?.metadata.transport).toBe("session-tools-v1");
     expect(client.prompts).toEqual([]);
 
+    // An already bound host session can predate explicit model selection. Missing model
+    // readback is not grounds to rewrite the reservation or recreate the session.
+    const original = client.sessions.get(run.sessionId);
+    if (!original) throw new Error("Missing owned fixture session");
+    const { model: _model, ...withoutModel } = original;
+    client.sessions.set(run.sessionId,withoutModel);
     for (const [nextUrl,nextInstallation] of [
       [otherUrl,mode === "pinned" ? installationId : undefined], [url,"different-installation"],
     ] as const) {
@@ -359,13 +366,17 @@ test.each(["pinned","discovery-only"] as const)("%s managed attachment fences re
     }
 
     await worker.drain();
-    worker = create(paired(url,mode === "pinned" ? installationId : undefined),config =>
+    worker = create({...paired(url,mode === "pinned" ? installationId : undefined),
+      model:{providerID:"changed-provider",id:"changed-model"},effort:{quick:null,standard:"changed-standard",thorough:null}},config =>
       resolveAgentService(config,{async discover() { return {url,headers}; }}));
     await worker.tick(run.id);
     expect(attachments).toEqual([{url,headers},{url,headers}]);
     expect(bindings.get(run.id)).toEqual(saved);
     expect(bindings.installation(run.id)).toBe(installationId);
     expect(client.sessions.size).toBe(1);
+    const variant = owned.effort.standard;
+    expect(client.models).toEqual([{...owned.model,...(variant === null ? {} : {variant})}]);
+    expect(client.sessions.get(run.sessionId)).toEqual(withoutModel);
     expect(client.prompts).toEqual([]);
   } finally { try { await worker?.drain(); } finally { db.close(); } }
 }));

@@ -14,7 +14,7 @@ export interface AgentBinding {
   readonly sessionId: string;
   readonly serviceUrl: string;
   readonly location: { readonly directory: string };
-  /** Required by the stored format; only legacy/guarded transports use it to select or verify a native model. */
+  /** Sent when creating a native session; paired recovery does not require model readback. */
   readonly model: ModelRef;
   readonly permissions: readonly { readonly action: string; readonly resource: string; readonly effect: "allow" | "deny" }[];
   readonly protocolVersion: 1;

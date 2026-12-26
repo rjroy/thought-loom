@@ -125,7 +125,7 @@ describe("optional agent configuration", () => {
       expect(validateConfig(daemonConfig(agent)).agent).toEqual(agent);
     }
   });
-  test("validates a paired routing override and normalizes only the Export location", () => {
+  test("validates legacy guarded settings and normalizes the guarded directory", () => {
     const callbackToken = "fixture-export-callback-secret";
     const model = {providerID:"fixture-guarded-provider",id:"fixture-export-model"};
     const exportTools = {callbackToken,directory:"/owned/isolated/../guarded",model};
@@ -133,11 +133,20 @@ describe("optional agent configuration", () => {
     expect(parseConfig(env(exportTools)).agent).toEqual({...configured,exportTools:{...exportTools,directory:"/owned/guarded"}});
     for (const routing of [{callbackToken,model},{callbackToken,directory:"/owned/guarded"},
       {...exportTools,directory:"/owned/path/../workspace/"},{...exportTools,directory:"relative"},
-      {...exportTools,model:{...model,providerID:configured.model.providerID}},{...exportTools,model:{...model,token:"unallowed"}}]) {
+      {...exportTools,model:{...model,token:"unallowed"}}]) {
       expect(() => parseConfig(env(routing))).toThrow(ConfigError);
     }
   });
-  test("real daemon transport cannot enable Export on its shared location or provider", async () => {
+  test.each(["fixture-legacy-model", "fixture-selected-model"])("legacy guarded settings may retain %s from the same provider as the top-level model", legacyId => {
+    const model = {providerID:"fixture-provider",id:"fixture-selected-model"};
+    const agent = {...configured,model,exportTools:{callbackToken:"fixture-export-callback-secret",
+      directory:"/owned/guarded",model:{providerID:model.providerID,id:legacyId}}};
+    const parsed = parseConfig(agentEnv(agent));
+    expect(parsed.agent).toEqual(agent);
+    expect(validateConfig(parsed).agent).toEqual(agent);
+    expect(validateConfig(daemonConfig(agent)).agent).toEqual(agent);
+  });
+  test("real daemon transport requires the legacy guarded routing settings, not just a callback token", async () => {
     const config = parseConfig({...base,THOUGHTLOOM_AGENT_CONFIG:JSON.stringify({
       ...configured,exportTools:{callbackToken:"fixture-export-callback-secret"},
     })});

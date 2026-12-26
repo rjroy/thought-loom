@@ -486,9 +486,9 @@ try {
   const service = { url: nativeUrl, headers };
   assert.equal(await inspect(join(root, "legacy-workspace")), "directory");
   daemon = await startDaemon({ dbPath, port: 0, credentials: { user, ai }, agent: {
-    service: { url: nativeUrl }, directory: join(root, "legacy-workspace"), model: { providerID: "fixture-provider", id: "legacy-model" },
+    service: { url: nativeUrl }, directory: join(root, "legacy-workspace"), model: { providerID: "thoughtloom-export-provider", id: "fixture-model" },
     effort: { quick: null, standard: null, thorough: null }, exportTools: {
-      callbackToken, directory: join(root, "workspace"), model: { providerID: "thoughtloom-export-provider", id: "fixture-model" },
+      callbackToken, directory: join(root, "workspace"), model: { providerID: "fixture-provider", id: "legacy-model" },
     },
   } }, () => {}, {
     now, async resolveAgentService() { return service; },
