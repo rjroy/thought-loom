@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { AgentSessionMissingError, AgentUncertainError } from "../src/agent/errors";
 import { exportHistory } from "../src/agent/export-tool-history";
-import type { InboxItem, NativeMessage, NativeSession, PublicClient } from "../src/agent/opencode-adapter";
+import { resolveAgentService, type InboxItem, type NativeMessage, type NativeSession, type PublicClient } from "../src/agent/opencode-adapter";
 import { captureBackup } from "../src/backup/capture";
 import { decodeManifest } from "../src/backup/decode";
 import { restoreBackup } from "../src/backup/restore-staging";
@@ -287,25 +287,32 @@ async function settled(daemon: RunningDaemon, runId: string, pulse: () => void, 
   throw new Error(`Export did not settle (last status: ${status})`);
 }
 
+type ExportConfiguration = "native" | "guarded-discovery" | "native-pair" | "discovery" | "discovery-opt-out" | "standalone" | "ordinary" | "none";
+
 async function withOwnedExport(run: (fixture: {
   owned: RunningDaemon; dbPath: string; client: ExportClient; pulse: () => void; post: Post;
-}) => Promise<void>, extraThoughts: readonly TextThought[] = [], configure: "native" | "native-pair" | "standalone" | "ordinary" | "none" = "native") {
+}) => Promise<void>, extraThoughts: readonly TextThought[] = [], configure: ExportConfiguration = "native") {
   const dir = await mkdtemp(join("/tmp/opencode", "export-tools-runtime-"));
   let daemon: RunningDaemon | undefined;
   try {
     const dbPath = join(dir, "export.sqlite");
     seed(dbPath,extraThoughts);
     const client = new ExportClient();
-    client.legacyProtection = configure !== "native-pair" && configure !== "standalone";
-    const agent: AgentConfig = { service: { url: serviceUrl }, directory: dir, model: { providerID: "fixture", id: "model" },
-      effort: configure === "native-pair" ? {quick:"fixture-quick",standard:"fixture-standard",thorough:"fixture-thorough"}
-        : { quick: null, standard: null, thorough: null }, ...(configure === "native" ? {exportTools:{callbackToken,
+    const unpinned = configure === "discovery" || configure === "discovery-opt-out" || configure === "guarded-discovery";
+    const guarded = configure === "native" || configure === "guarded-discovery";
+    client.legacyProtection = configure !== "native-pair" && configure !== "discovery" && configure !== "standalone";
+    const service: AgentConfig["service"] = unpinned ? {discover:true}
+      : configure === "native-pair" ? {url:serviceUrl,discover:true} : {url:serviceUrl};
+    const agent: AgentConfig = { service, directory: dir, model: { providerID: "fixture", id: "model" },
+      effort: configure === "native-pair" || configure === "discovery" ? {quick:"fixture-quick",standard:"fixture-standard",thorough:"fixture-thorough"}
+        : { quick: null, standard: null, thorough: null }, ...(guarded ? {exportTools:{callbackToken,
         directory:join(dir,"guarded"),model:{providerID:"export-fixture",id:"model"}}} : {}),
       ...(configure === "native-pair" || configure === "standalone" ? {nativeTools:{installationId:serviceUrl,
-        ...(configure === "standalone" ? {standaloneToken,standaloneReads:true} : {})}} : {}) };
+        ...(configure === "standalone" ? {standaloneToken,standaloneReads:true} : {})}} : {}),
+      ...(configure === "discovery-opt-out" ? {nativeTools:false as const} : {}) };
     let poll: (() => void) | undefined;
     const owned = await startDaemon({ dbPath, port: 0, credentials: { user, ai }, ...(configure !== "none" ? {agent} : {}) }, () => {}, {
-      now, async resolveAgentService() { return { url: serviceUrl }; },
+      now, resolveAgentService: config => resolveAgentService(config, { async discover() { return {url:serviceUrl}; } }),
       createPublicClient() { return client; },
       startTimer(tick) { poll = tick; return () => { poll = undefined; }; },
     });
@@ -320,7 +327,7 @@ async function withOwnedExport(run: (fixture: {
   }
 }
 
-test.each(["none","ordinary"] as const)("Agentic Export rejects admission without a native integration (%s)", async configure =>
+test.each(["none","ordinary","discovery-opt-out"] as const)("Agentic Export rejects admission without a native integration (%s)", async configure =>
   withOwnedExport(async ({owned,dbPath,client}) => {
     const response = await request(owned,"/exports/agentic",{request:"Do not admit a JSON Export"});
     expect(response.status).toBe(503);
@@ -508,8 +515,8 @@ test("paired Export does not grant a queued prompt after its delivery ACK is los
     finally { db.close(); client.executing.delete(prompt.sessionID); }
   },[],"native-pair"));
 
-test("paired Export stages a same-session submission after a read and publishes only on settlement", async () =>
-  withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {
+function pairedExportSettlement(configure: "native-pair" | "discovery") {
+  return withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {
     client.reply = async () => JSON.stringify({version:1,kind:"report",markdown:forged,sourceThoughtIds:[]});
     const forgedId = await admit(owned,"Attempt a report using assistant prose alone");
     expect(await settled(owned,forgedId,pulse,client)).toBe("failed");
@@ -530,6 +537,12 @@ test("paired Export stages a same-session submission after a read and publishes 
         const denied = await post("/session-tool-call",{...submit,sessionId});
         expect(denied.status).toBe(403);
       }
+      // A syntactically ordinary, unbound native session has no default standalone access.
+      const unbound = await post("/session-tool-call",{
+        sessionId:"ses_0123456789abAbCdEf01234567",tool:readTool,arguments:{id:source.id},
+      });
+      expect(unbound.status).toBe(403);
+      expect(await unbound.text()).not.toContain(source.text);
       expect((await request(owned,`/exports/agentic/${runId}`)).status).toBe(409);
       const read = await post("/session-tool-call",{sessionId:sessionID,tool:readTool,arguments:{id:source.id}});
       expect(read.status).toBe(200);
@@ -554,6 +567,8 @@ test("paired Export stages a same-session submission after a read and publishes 
     };
     const runId = await admission;
     expect(await settled(owned,runId,pulse,client)).toBe("completed");
+    expect(client.prompts).toHaveLength(2);
+    expect(client.sessions.size).toBe(2);
     const published = await request(owned,`/exports/agentic/${runId}`);
     expect(published.status).toBe(200);
     const markdown = await published.text();
@@ -574,6 +589,7 @@ test("paired Export stages a same-session submission after a read and publishes 
       expect(original.query("SELECT * FROM export_tool_receipts WHERE run_id=?").all(runId)).toEqual([]);
       expect(original.query("SELECT * FROM export_tool_requests WHERE run_id=?").all(runId)).toEqual([]);
     } finally { original.close(); }
+    if (configure === "discovery") return; // Backup compatibility is covered by the pinned case.
     const root = dirname(dbPath), outputDirectory = join(root,"backup");
     await mkdir(outputDirectory,{mode:0o700});
     const backup = await captureBackup({databasePath:dbPath,mediaDirectory:`${dbPath}.media`,outputDirectory});
@@ -588,9 +604,13 @@ test("paired Export stages a same-session submission after a read and publishes 
       expect(recovered.query("SELECT * FROM export_tool_requests WHERE run_id=?").all(runId)).toEqual([]);
       expect(recovered.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally { recovered.close(); }
-  },[],"native-pair"),15000);
+  },[],configure);
+}
 
-test("tool-mode Export only publishes a native submission citing a read from a prior model request", async () =>
+test("paired Export stages a same-session submission after a read and publishes only on settlement", () => pairedExportSettlement("native-pair"),15000);
+test("discovery-only Export admits and settles through managed session tools", () => pairedExportSettlement("discovery"),15000);
+
+test("guarded discovery Export still requires a native submission citing a read from a prior model request", async () =>
   withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {
     const unbound = await post("/dispatch", { sessionId: "ses_unowned" });
     expect(unbound.status).toBe(200);
@@ -635,7 +655,7 @@ test("tool-mode Export only publishes a native submission citing a read from a p
     try {
       expect(db.query("SELECT run_id AS runId, markdown FROM export_reports").all()).toEqual([{ runId, markdown }]);
     } finally { db.close(); }
-  }));
+  },[],"guarded-discovery"));
 
 test("reconciled Export with a non-stop final finish fails without publishing its staged report", async () =>
   withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {

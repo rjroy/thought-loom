@@ -927,12 +927,14 @@ Search tests exercise actual FTS5 and spellfix1 using test-owned records. Retain
 Use synthetic calls at Thoughtloom's own boundaries. Start with the normal build prerequisites [above](#run-the-checks), then run:
 
 ```sh
+bun --no-env-file test tests/agent-config.test.ts
 bun --no-env-file test tests/agentic-export-tools-runtime.test.ts --test-name-pattern '^(native pairing mounts session tool calls with a managed credential distinct from public roles|standalone paired reads allow only eligible content for ordinary unbound OpenCode sessions)$'
 bun --no-env-file test tests/agentic-export-tools-runtime.test.ts --test-name-pattern '^paired Export stages a same-session submission after a read and publishes only on settlement$'
 bun --no-env-file test tests/opencode-session-tool-routes.test.ts
 bun --no-env-file test integrations/opencode-export/session-plugin.test.ts
 ```
 
+- **Configuration:** Synthetic inputs check the discovery default, optional URL pins, stable internal installation identity, explicit opt-out and legacy-only behavior. These checks do not attach to the operator's service.
 - **Daemon runtime:** The first filter uses owned HTTP and SQLite fixtures to check that the paired route is mounted, its credentials are separate from public roles, and opted-in standalone sessions can read eligible material but cannot read rejected material, act as managed sessions, or write.
 - **Paired Export:** The second filter uses an owned HTTP daemon and SQLite database with a fake at the decoded OpenCode transport boundary. It checks that creation and prompt submission omit model, variant and agent overrides; a same-session read supports staging; and the staged report is not downloadable until successful owned settlement. It checks the settled Markdown download and a logical-14 capture and restore of the report and session actions, with no legacy request leases or occurrence receipts in either database. This filter does not select the separate acknowledged-prompt inbox case.
 - **Route authorization:** The route suite uses controlled binding lookups and synthetic read/effect callbacks. Keep positive controls for scope and explicit named grants, and refusals for the wrong installation or session, out-of-scope or rejected reads, absent grants, pending or closed bindings, and lookup failure. The write callback verifies authorization, not durable application effects.
@@ -1142,6 +1144,8 @@ The second scenario starts a fresh Bun process on the same owned database. Exact
 
 ## Rough local agent setup
 
+**Starting the generated daemon can send private library content to your provider and incur charges before any browser action.** Existing launchers with discovery-only configuration now enable managed workflows and can dispatch queued work on startup. Setup itself starts no services or browser. For Markdown segmentation only, supply explicit JSON with `"nativeTools": false` and no `exportTools` before generating the launchers. For no model calls, use manual startup without `THOUGHTLOOM_AGENT_CONFIG`; leaving it unset when running the helper selects discovery, not no-agent mode.
+
 ```sh
 bash scripts/setup-test.sh
 # In one terminal:
@@ -1153,9 +1157,9 @@ scripts/web.local.sh
 scripts/demo.local.sh
 ```
 
-Setup builds spellfix and runs checks, then writes private matching daemon, web and demo launchers without resetting `.data/thoughtloom.sqlite`. The web launcher runs the Next.js development server with the matching user token and daemon URL, plus `THOUGHTLOOM_WEB_ORIGIN=http://127.0.0.1:3000`; it does not embed the AI token, database path or agent configuration. Setup itself starts no services or browser. It preserves an explicit `THOUGHTLOOM_AGENT_CONFIG`; otherwise this historical helper supplies service discovery and `openai/gpt-6.1-sol` with `quick: low`, `standard: medium`, and `thorough: high`. That generated configuration can be used for optional Markdown segmentation if the service provides the model and standard variant; it does not configure either workflow transport. The helper's model and variants are not fallbacks for paired sessions. Validation checks exclude agent configuration and do not use the live model.
+Setup builds spellfix and runs checks without agent configuration, then writes matching private launchers without resetting `.data/thoughtloom.sqlite`. It preserves an explicit `THOUGHTLOOM_AGENT_CONFIG`; otherwise it supplies discovery and `openai/gpt-6.1-sol` with `quick: low`, `standard: medium` and `thorough: high` for segmentation. Ordinary managed sessions use OpenCode's defaults. Managed tools still require the [Thoughtloom plugin](server-startup.md#native-opencode-workflow-integration) configured with the right `daemonUrl`. The web launcher uses `web:dev` and does not embed agent configuration, the AI token or the database path.
 
-**With a configured workflow transport, starting the generated daemon can process queued weaving, and captures, Evolve actions or the demo can trigger real model work and incur charges.** The smoke client waits up to 45 seconds per run, then prints an inspection hint without stopping the daemon-owned work. Rerunning setup generates new daemon credentials, so restart both the test daemon and web client with their matching new launchers. Setup does not start or change the OpenCode service.
+The optional smoke client triggers real work and waits up to 45 seconds per run without stopping work that is still pending. Rerunning setup generates new daemon credentials; use the matching daemon and web launchers. Setup does not start or change OpenCode.
 
 ## Manual testing against a running daemon
 

@@ -6,6 +6,8 @@ Thoughtloom can run as two persistent processes: the Bun daemon and the built Ne
 
 This guide covers a **single-operator deployment on Linux**, with both listeners bound to `127.0.0.1`. Access can remain local or use a privately controlled HTTPS proxy such as Tailscale Serve. There is no built-in account/login system, and origin checks and bearer credentials are not a substitute for one. Control HTTPS and tailnet access externally. Do not enable Tailscale Funnel, publish the ports, or otherwise expose the application publicly.
 
+> **Generic reference, not a host record.** This guide describes a generic manual Linux/systemd arrangement for a new single-operator installation. It is not proof of any existing host's production topology, installation layout, or management source, and it does not authorize deploying to or reconfiguring a host. Do not treat any particular config-management repository or checkout as authoritative for a host unless that authority and its current state have been verified for that host.
+
 ## 1. Prepare a release
 
 Use a stable checkout owned by the account that will run the services, rather than a disposable worktree. Keep persistent data and private configuration outside that checkout. Install Bun and the [native extension prerequisites](server-startup.md#native-spelling-extension). Record the Bun version and release commit used for deployment.
@@ -26,6 +28,8 @@ Install the full frozen workspace dependencies, including build tools. Rebuild `
 Do not use `scripts/setup-test.sh` as a deployment installer. It generates new credentials, points at checkout-local data, configures a real agent by default, and generates a launcher for `web:dev`.
 
 ## 2. Store persistent configuration
+
+> **New standalone installs only.** The directory and environment-file creation below is for a new standalone install. On an existing host, do not create or replace credentials or configuration by inference from this guide.
 
 Create private configuration and data directories owned by the service account. For example, use `~/.config/thoughtloom/` and `~/.local/share/thoughtloom/`, with directory permissions `700` and configuration-file permissions `600`. Use absolute paths in configuration and service definitions.
 
@@ -62,17 +66,15 @@ Bun's `--no-env-file` does not disable Next.js's own environment-file loading. K
 
 ### Optional agents
 
-Initially omit `THOUGHTLOOM_AGENT_CONFIG` to bring up capture, keyword search, structural Markdown import and Simple Export without model calls. Captures can retain queued weave jobs; configuring workflow execution later may process that backlog and incur charges.
+Without `THOUGHTLOOM_AGENT_CONFIG`, capture, keyword search, structural Markdown import and Simple Export work without model calls.
 
-Ordinary [agent configuration](server-startup.md#agent-configuration) supports optional Markdown segmentation. Managed library workflows use the separate [native plugin pairing](server-startup.md#native-opencode-workflow-integration) with an explicit OpenCode service URL for new configurations; ordinary service/model settings alone do not enable them. Keep daemon JSON in the daemon's private environment and plugin options at the host. This deployment guide does not authorize installing the plugin, enabling standalone reads, or disclosing private content. OpenCode history may retain text already disclosed.
+For managed library workflows, the ordinary [discovery configuration](server-startup.md#agent-configuration) uses the running OpenCode service and its authentication headers. The [Thoughtloom plugin](server-startup.md#native-opencode-workflow-integration) must be installed there and point at the daemon's direct loopback URL; never proxy or tunnel its tokenless callback. Discovery runs in the daemon's service environment, which may differ from an interactive shell. Thoughtloom does not manage the shared OpenCode service's lifecycle. This guide does not authorize installing the plugin, enabling standalone reads or disclosing private content.
 
-Managed callbacks are tokenless and loopback-only. Never expose their route through a proxy or tunnel. Treat local processes able to reach the daemon as trusted with active session IDs. Follow the paired plugin and daemon upgrade guidance before enabling the integration.
-
-Verify access from the actual service account and environment. Interactive-shell discovery and credentials may not be available there. To pair using managed discovery credentials, set both `service.url` and `service.discover: true` without a `token`; the daemon attaches only if discovery returns that endpoint. The explicit endpoint form without discovery can instead use an optional Bearer token. Thoughtloom never starts, stops or upgrades the operator-managed OpenCode service. Do not configure Thoughtloom to manage that shared service as a dependency.
+**Upgrading an existing discovery-only configuration?** It no longer limits the daemon to Markdown segmentation. On daemon startup, queued library work can send private content to your provider and incur charges. Use top-level `"nativeTools": false` without `exportTools` to keep segmentation only, or omit `THOUGHTLOOM_AGENT_CONFIG` for no model calls.
 
 ## 3. Supervise both processes
 
-The following are **templates**, not installed units. Replace every `/absolute/...` path, including the Bun executable path (`command -v bun` can locate it) and its containing directory in `PATH`. A service manager does not inherit your interactive shell's PATH or exported variables. The nested package scripts also invoke `bun`, so setting only an absolute `ExecStart` path is not enough.
+The following are **templates**, not installed units. Replace every `/absolute/...` path, including the Bun executable path (`command -v bun` can locate it) and its containing directory in `PATH`. A service manager does not inherit your interactive shell's PATH or exported variables. The nested package scripts also invoke `bun`, so setting only an absolute `ExecStart` path is not enough. `/absolute/path/to/existing-thought-loom-checkout` is only a placeholder meaning "the absolute path of an existing Thoughtloom checkout on this host": do not create a directory at that placeholder path, or any new release or installation directory, to satisfy the sample. These manual templates and the `systemctl` commands below apply only to an explicitly authorized manual deployment; they must not overwrite or override units or configuration on a host managed by another mechanism, and must not be applied there without explicit authorization and verified current state for that host.
 
 For user services, place these under `~/.config/systemd/user/` for the chosen account.
 
@@ -84,7 +86,7 @@ Description=Thoughtloom daemon
 
 [Service]
 Type=simple
-WorkingDirectory=/absolute/thoughtloom-release
+WorkingDirectory=/absolute/path/to/existing-thought-loom-checkout
 EnvironmentFile=/absolute/private/config/daemon.env
 Environment=PATH=/absolute/bun-directory:/usr/local/bin:/usr/bin:/bin
 ExecStart=/absolute/path/to/bun --no-env-file run daemon
@@ -106,7 +108,7 @@ After=thoughtloom-daemon.service
 
 [Service]
 Type=simple
-WorkingDirectory=/absolute/thoughtloom-release
+WorkingDirectory=/absolute/path/to/existing-thought-loom-checkout
 EnvironmentFile=/absolute/private/config/web.env
 Environment=PATH=/absolute/bun-directory:/usr/local/bin:/usr/bin:/bin
 ExecStart=/absolute/path/to/bun --no-env-file run web:start
@@ -131,20 +133,24 @@ systemctl --user status thoughtloom-daemon.service thoughtloom-web.service
 journalctl --user -u thoughtloom-daemon.service -u thoughtloom-web.service -n 50
 ```
 
-`After=` orders startup, not readiness. Check the daemon's successful startup event and actual browser operations. A user manager normally follows login sessions; if services must start at boot and survive logout, have the host administrator configure the account's user-manager persistence, or deploy equivalent system services under an unprivileged account. Merely enabling these user units does not guarantee unattended boot availability.
+`After=` orders startup, not readiness. Verification is covered in §4 below, starting with the daemon's successful startup event. The optional browser smoke test in §4 persists real data and requires a separate explicit request for that host; starting the units above does not by itself imply running it. A user manager normally follows login sessions; if services must start at boot and survive logout, have the host administrator configure the account's user-manager persistence, or deploy equivalent system services under an unprivileged account. Merely enabling these user units does not guarantee unattended boot availability.
 
 ## 4. Verify the deployment
 
-1. Confirm the daemon emits its successful startup event with `http://127.0.0.1:3001/`, and that both services remain running without restart loops.
-2. Open `/capture` at the configured browser origin (for the default, `http://127.0.0.1:3000/capture`). Capture a clearly identified verification thought, find it in Explore, open it, and try Simple export. These operations persist real data; they are not an isolated fixture.
-3. Cleanly restart both services and verify the same thought remains available. Check that each listener remains loopback-only.
-4. If agents are intentionally enabled, perform a small Evolve or Agentic export and inspect its final status. This calls a real model and may incur charges. Without agent configuration, lack of these features is expected, not a deployment failure.
+Verification here is operator-only and follows an explicitly authorized deployment. By default, agents do not run service restarts, live writes, or real model checks; the mutating steps below are only for an operator who explicitly requests them for that host.
+
+1. Confirm the daemon emits its successful startup event with `http://127.0.0.1:3001/`, that both services remain running without restart loops, and that each listener remains loopback-only.
+2. **Optional, explicitly mutating smoke test — an agent must not run this automatically on production.** Open `/capture` at the configured browser origin (for the default, `http://127.0.0.1:3000/capture`). Capture a clearly identified verification thought, find it in Explore, open it, and try Simple export. These operations persist real data; they are not an isolated fixture. Run this only when explicitly requested for that host.
+3. **Optional and conditional — do not restart services automatically.** Only if step 2 was explicitly run and a clean restart is explicitly requested, restart both services and verify that the same thought remains available. Finishing a code change in a development checkout does not call for restarting deployed services.
+4. **Optional, explicitly mutating, and charge-incurring — an agent must not run this automatically on production.** If agents are intentionally enabled and this check is explicitly requested for that host, perform a small Evolve or Agentic export and inspect its final status. This calls a real model and may incur charges. Without agent configuration, lack of these features is expected, not a deployment failure.
 
 There is no dedicated health endpoint in this procedure. A listening port or rendered page alone does not verify authenticated web-to-daemon access or optional agent availability. Avoid copying private search URLs, tokens or thought content into monitoring logs.
 
 For isolated pre-deployment browser checks, use the existing [`web:test:runtime` and `web:test:integration` harnesses](testing.md#web-foundation-checks) with their documented prerequisites. They build production Next.js servers against owned fixtures, not your persistent database or operator-managed model service. They do not establish real-provider readiness.
 
 ## 5. Back up, upgrade and recover
+
+> **Disruptive, operator-only operations.** Stopping services, copying data sets, and restoring backups are disruptive and are not authorized by this guide. A database-and-sidecars snapshot without its matching media directory is not a complete rollback copy; the matching media directory must be paired with it. This guide does not identify any particular host's backup as authoritative.
 
 The stopped-file procedure below supports paired-copy inspection and upgrade rollback. It is not portable recovery with inert historical work: a raw database copy can resume retained jobs when agents are enabled. For portable backup and offline recovery, use [Backup and restore](backup-restore.md), including its [standalone restore command](backup-restore.md#standalone-offline-installation). Protect backup copies like the original library, including rejected material.
 

@@ -13,7 +13,7 @@ import { SqliteTitleRepository } from "../storage/title";
 import { migrate, SqliteStore } from "../storage/sqlite";
 import { createApp, type BoundaryEvent } from "./app";
 import { validateConfig, type DaemonConfig } from "./config";
-import type { AgentConfig } from "./agent-config";
+import { getNativeTools, type AgentConfig } from "./agent-config";
 import type { PublicClient, ResolvedAgentService } from "../agent/opencode-adapter";
 import { createPublicClient, resolveAgentService } from "../agent/opencode-adapter";
 import { ConfiguredRunWorker } from "../agent/configured-worker";
@@ -128,7 +128,7 @@ export async function startDaemon(config: DaemonConfig, logger: (event: DaemonEv
   try {
     const valid = validateConfig(config);
     const exportTools = valid.agent?.exportTools;
-    const nativeTools = valid.agent?.nativeTools;
+    const nativeTools = getNativeTools(valid.agent);
     if (exportTools && exportTools.directory === undefined && !dependencies.createPublicClient) {
       throw new ConfigError("Native Export requires isolated exportTools.directory and exportTools.model");
     }

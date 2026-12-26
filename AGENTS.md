@@ -78,6 +78,14 @@ See [testing concepts](docs/testing.md) for focused checks and manual scripts. R
 - Validate the affected boundaries, not just a green test count. Record commands, results, and limitations; do not claim checks you did not run.
 - Use the shared [leveled logger](src/logging.ts) for daemon/backend diagnostics: routine polls/reads are Verbose, meaningful changes are Info, recoverable conditions are Warning, and terminal failures are Error. Pass the instance logger through dependencies instead of changing global console methods. See [logging configuration](docs/server-startup.md#logging). Log boundary attempts/outcomes without credentials, raw sensitive exceptions, or thought content.
 
+## Deployment boundary
+
+- A request to implement, fix, test, build, or document a Thoughtloom change does **not** authorize deployment or live configuration changes. Finishing a code change is not a reason to deploy it.
+- Unless deployment is explicitly requested, do not start, stop, restart, enable, disable, or upgrade services, run `daemon-reload`, or otherwise change service state; change live unit, configuration, or data files; or create, move, rename, delete, or modify in place the contents of installation or release directories, including under `~/Applications`, `~/.config/systemd/user`, or `~/.dotfiles` — for example, do not `git pull`, install dependencies, or build in a live checkout. Do not fabricate a directory to satisfy a sample path in the documentation.
+- This repository and its documentation are not proof of a host's current production topology or management source, and do not by themselves authorize deployment to that host. [Production deployment](docs/production-deployment.md) is a generic manual reference, not the current deployment plan for an existing host.
+- If deployment is explicitly requested, first establish the host's current management source and preserve its existing layout. If that source is stale, has drifted, or its authority is unclear, stop and ask rather than improvising a deployment or overwriting the existing arrangement.
+- If you have already changed anything covered above, stop immediately, preserve the current state as-is, and report the exact paths and actions taken, the current service state, and any partially completed operation (for example, a service left stopped). Do not attempt cleanup or rollback unless explicitly asked to do so.
+
 ## Protect local work and secrets
 
 Preserve user changes and untracked assets. Do not read, log, or commit `.env`, credential-bearing generated `*.local.sh` launchers, or database contents merely to debug configuration. Use explicit test-owned inputs instead. Do not reset a user database without authorization.

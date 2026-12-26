@@ -473,7 +473,7 @@ Use `POST /runs/:id/stop` before deleting active work, then wait for cancellatio
 {"request":"Gather the recorded arguments about this approach","effort":"thorough"}
 ```
 
-Returns `201 {run}` using the run-status shape below. Missing workflow configuration returns `503 {"error":"Agentic Export requires a configured native OpenCode integration"}` before admitting a run or intent, even with ordinary service/model settings present. Configuration is not a remote readiness check. A configured but unreachable service can leave work queued. For the paired transport, the daemon reserves the session before creation and verifies the binding before sending prompt content. Poll `GET /runs/:id`; use the existing Stop command to request interruption.
+Returns `201 {run}` using the run-status shape below. Missing [workflow configuration](server-startup.md#native-opencode-workflow-integration) returns `503 {"error":"Agentic Export requires a configured native OpenCode integration"}` before admitting a run or intent. Ordinary discovery enables the native workflow transport by default. Admission checks configuration, not service or plugin readiness; an unreachable service can leave work queued. For the paired transport, the daemon reserves the session before creation and verifies the binding before sending prompt content. Poll `GET /runs/:id`; use the existing Stop command to request interruption.
 
 The daemon retains effort in immutable export intent. For paired Export it does not override OpenCode's model or variant. On the legacy guarded transport it selects the configured variant for the saved binding; restart does not replace that binding. Effort does not impose application turn, token, cost, search-count or note-count quotas.
 
@@ -497,7 +497,7 @@ bun run api --role user GET '/exports/agentic/<run-id>'
 
 ## OpenCode session tool callback
 
-`POST /internal/opencode/v1/session-tool-call` is a private plugin-to-daemon callback mounted by [`nativeTools`](server-startup.md#native-opencode-workflow-integration), not a browser or public-role API. Every response from the handler uses `Cache-Control: private, no-store`. The daemon selects its configured installation; absence of Authorization selects managed authority, while the separate standalone bearer selects only standalone read authority. That bearer grants no public role.
+`POST /internal/opencode/v1/session-tool-call` is a private plugin-to-daemon callback mounted when [native workflows](server-startup.md#native-opencode-workflow-integration) are enabled, including by default with ordinary discovery. It is not a browser or public-role API. Every response from the handler uses `Cache-Control: private, no-store`. The daemon chooses the installation identity (using a stable internal default in discovery mode when no ID is specified). Absence of Authorization selects managed authority; the separate standalone bearer selects only explicitly enabled standalone read authority and grants no public role.
 
 The daemon omits model, variant and agent overrides when creating a paired managed session and submitting its prompt. OpenCode resolves its normal defaults at prompt time. The resulting model and agent are not part of Thoughtloom's ownership or permission checks.
 

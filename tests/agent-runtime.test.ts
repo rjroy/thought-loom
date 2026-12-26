@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { AgentSessionMissingError, AgentUncertainError } from "../src/agent/errors";
 import { ConfiguredRunWorker } from "../src/agent/configured-worker";
 import { resolveAgentService, type AgentBinding, type InboxItem, type NativeMessage, type NativeSession, type PublicClient, type ResolvedAgentService } from "../src/agent/opencode-adapter";
-import type { AgentConfig } from "../src/daemon/agent-config";
+import { validateAgentConfig, type AgentConfig } from "../src/daemon/agent-config";
 import { startDaemon, type DaemonEvent, type RunningDaemon, type RuntimeDependencies } from "../src/daemon/runtime";
 import { RunService } from "../src/domain/run";
 import { SqliteAgentBindings } from "../src/storage/agent-binding";
@@ -293,7 +293,7 @@ test("configured but unreachable export remains durable without a fabricated rep
   } finally { await bounded(daemon.stop(), "stop"); }
 }));
 
-test("pinned managed attachment fences new and retained paired bindings before client construction", async () => fixture(async dir => {
+test.each(["pinned","discovery-only"] as const)("%s managed attachment fences retained paired bindings before client construction", async mode => fixture(async dir => {
   const db = new Database(join(dir,"pinned-managed.sqlite"));
   let worker: ConfiguredRunWorker | undefined;
   try {
@@ -305,25 +305,34 @@ test("pinned managed attachment fences new and retained paired bindings before c
     const sources = {id:() => `pinned-${++sequence}`,now:() => "2031",sessionId:() => "ses_01234567-89ab-4cde-8f01-23456789abcd"};
     const run = new SqliteRunOperations(db,sources).admitWeave("user",{subjectId,triggerId:"pinned-trigger"});
     const bindings = new SqliteAgentBindings(db);
-    const url = "http://127.0.0.1:44991", otherUrl = "http://127.0.0.1:44992", installationId = "fixture-installation";
+    const url = "http://127.0.0.1:44991", otherUrl = "http://127.0.0.1:44992";
     const authorization = `Basic ${btoa("fixture-user:fixture-password")}`;
     const headers = {authorization};
-    const paired = (url: string, installationId: string): AgentConfig => ({...agent,service:{url,discover:true},
-      nativeTools:{installationId}});
+    const paired = (endpoint: string, installationId?: string): AgentConfig => validateAgentConfig({
+      ...agent, service: mode === "pinned" ? {url:endpoint,discover:true} : {discover:true},
+      ...(installationId === undefined ? {} : {nativeTools:{installationId}}),
+    });
     const client = new Client(), attachments: ResolvedAgentService[] = [];
     const create = (config: AgentConfig, resolve: (config: AgentConfig) => Promise<ResolvedAgentService>) =>
       new ConfiguredRunWorker({db,...sources,config,resolve,client(service) { attachments.push(service); return client; }});
-    const owned = paired(url,installationId);
-    let rejectedSnapshot: ResolvedAgentService | undefined = {url:otherUrl,headers};
+    const owned = paired(url,mode === "pinned" ? "fixture-installation" : undefined);
+    const pairing = owned.nativeTools;
+    if (!pairing) throw new Error("Fixture configuration did not enable managed tools");
+    const {installationId} = pairing;
+    const discoveredUrl = mode === "pinned" ? `${url}/` : url;
+    let rejectedSnapshot: ResolvedAgentService | undefined;
     worker = create(owned,config => {
       if (rejectedSnapshot) return Promise.resolve(rejectedSnapshot);
-      return resolveAgentService(config,{async discover() { return {url:`${url}/`,headers}; }});
+      return resolveAgentService(config,{async discover() { return {url:discoveredUrl,headers}; }});
     });
-    await worker.tick(run.id);
-    rejectedSnapshot = {url,token:secret};
-    await worker.tick(run.id);
-    expect(bindings.get(run.id)).toBeNull();
-    expect(attachments).toEqual([]);
+    if (mode === "pinned") {
+      for (const snapshot of [{url:otherUrl,headers},{url,token:secret}]) {
+        rejectedSnapshot = snapshot;
+        await worker.tick(run.id);
+        expect(bindings.get(run.id)).toBeNull();
+        expect(attachments).toEqual([]);
+      }
+    }
 
     rejectedSnapshot = undefined;
     await worker.tick(run.id);
@@ -336,7 +345,9 @@ test("pinned managed attachment fences new and retained paired bindings before c
     expect(client.sessions.get(run.sessionId)?.metadata.transport).toBe("session-tools-v1");
     expect(client.prompts).toEqual([]);
 
-    for (const [nextUrl,nextInstallation] of [[otherUrl,installationId],[url,"different-installation"]]) {
+    for (const [nextUrl,nextInstallation] of [
+      [otherUrl,mode === "pinned" ? installationId : undefined], [url,"different-installation"],
+    ] as const) {
       await worker.drain();
       worker = create(paired(nextUrl,nextInstallation),config =>
         resolveAgentService(config,{async discover() { return {url:nextUrl,headers}; }}));
@@ -346,6 +357,16 @@ test("pinned managed attachment fences new and retained paired bindings before c
       expect(bindings.installation(run.id)).toBe(installationId);
       expect(client.prompts).toEqual([]);
     }
+
+    await worker.drain();
+    worker = create(paired(url,mode === "pinned" ? installationId : undefined),config =>
+      resolveAgentService(config,{async discover() { return {url,headers}; }}));
+    await worker.tick(run.id);
+    expect(attachments).toEqual([{url,headers},{url,headers}]);
+    expect(bindings.get(run.id)).toEqual(saved);
+    expect(bindings.installation(run.id)).toBe(installationId);
+    expect(client.sessions.size).toBe(1);
+    expect(client.prompts).toEqual([]);
   } finally { try { await worker?.drain(); } finally { db.close(); } }
 }));
 

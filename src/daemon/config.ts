@@ -1,4 +1,4 @@
-import { parseAgentConfig, validateAgentConfig, type AgentConfig } from "./agent-config";
+import { getNativeTools, parseAgentConfig, validateAgentConfig, type AgentConfig } from "./agent-config";
 import { ConfigError } from "./config-error";
 import type { LogLevel } from "../logging";
 import { isAbsolute } from "node:path";
@@ -96,7 +96,8 @@ export function validateConfig(input: unknown): DaemonConfig {
   if (callbackToken !== undefined && (callbackToken === user || callbackToken === ai)) {
     throw new ConfigError("Export callback credential must differ from daemon credentials");
   }
-  if ([agent?.nativeTools?.standaloneToken].some(token => token === user || token === ai)) {
+  const standaloneToken = getNativeTools(agent)?.standaloneToken;
+  if (standaloneToken === user || standaloneToken === ai) {
     throw new ConfigError("Native callback credentials must differ from daemon credentials");
   }
   const rawLevel = "logLevel" in input ? input.logLevel : undefined;

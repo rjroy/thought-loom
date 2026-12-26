@@ -46,7 +46,7 @@ Weaver and Evolve can use tools provided by the operator. Those tools are not sa
 | --- | --- |
 | [User guide](docs/user-guide.md) | Start using Thoughtloom: capture, find, connect and develop ideas, import files, and export your thinking. Includes screenshots. |
 | [Server startup](docs/server-startup.md) | Install and run Thoughtloom; configure agents and troubleshoot startup. |
-| [Production deployment](docs/production-deployment.md) | Run persistent services; manage access, credentials, backups and upgrades. |
+| [Production deployment](docs/production-deployment.md) | Generic manual Linux/systemd reference for running persistent services; manage access, credentials, backups and upgrades. Not the current deployment plan for an existing host. |
 | [Backup and restore](docs/backup-restore.md) | Capture the library and original files, deliver backups through Git, and restore to an empty installation. |
 
 ### Developing Thoughtloom

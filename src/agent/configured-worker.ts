@@ -1,6 +1,6 @@
 import { createLogger, type Logger } from "../logging";
 import type { Database } from "bun:sqlite";
-import type { AgentConfig } from "../daemon/agent-config";
+import { getNativeTools, type AgentConfig, type NativeToolsConfig } from "../daemon/agent-config";
 import { RunFenceError, type RunSources } from "../domain/run";
 import { normalizeBinding, validateServiceUrl } from "./binding";
 import { AgentUnavailableError } from "./errors";
@@ -45,6 +45,7 @@ export class ConfiguredRunWorker implements SupervisedWorker {
   private readonly bindings: SqliteAgentBindings;
   private readonly runs: SqliteRunRepository;
   private readonly exports: SqliteAgenticExports;
+  private readonly pairing: NativeToolsConfig | undefined;
   private service: ResolvedAgentService | undefined;
   private resolving: Promise<void> | undefined;
   private paused = false;
@@ -53,6 +54,8 @@ export class ConfiguredRunWorker implements SupervisedWorker {
     this.bindings = new SqliteAgentBindings(dependencies.db,this.logger,dependencies.executionOwner);
     this.runs = new SqliteRunRepository(dependencies.db,dependencies);
     this.exports = new SqliteAgenticExports(dependencies.db,dependencies);
+    const pairing = getNativeTools(dependencies.config);
+    this.pairing = pairing;
     this.importWorker=new MarkdownImportWorker({...dependencies,native:(bindings,localFence) => {
       let adapter: OpenCodeAdapter | undefined;
       const owned=async (runId: string, binding: AgentBinding): Promise<OpenCodeAdapter> => {
@@ -85,8 +88,8 @@ export class ConfiguredRunWorker implements SupervisedWorker {
       };
       return native;
     }});
-     this.worker = new RunWorker({...dependencies,workflowTools:dependencies.config.exportTools || dependencies.config.nativeTools ? "available" : "unavailable",
-       installationForNewBinding:() => dependencies.config.nativeTools?.installationId,
+     this.worker = new RunWorker({...dependencies,workflowTools:dependencies.config.exportTools || pairing ? "available" : "unavailable",
+       installationForNewBinding:() => pairing?.installationId,
       bindingFor:run => {
       if (run.kind !== "weave" && run.kind !== "evolve" && run.kind !== "export" && run.kind !== "search") return null;
       const effort = run.kind === "search" ? searchRunEffort(dependencies.db,run.id) : run.kind === "export" ? this.exports.intent(run.id)?.effort : "standard";
@@ -98,7 +101,7 @@ export class ConfiguredRunWorker implements SupervisedWorker {
       const exportAgent = run.kind === "export" ? exportAgentForRun(dependencies.db,run.id) : undefined;
       const workflow = run.kind === "export" ? null : readNativeWorkflowPolicy(dependencies.db,run.id);
       const exportRoute = config.exportTools;
-       const paired = config.nativeTools !== undefined;
+      const paired = pairing !== undefined;
       if ((!paired && exportRoute === undefined) || (exportAgent === undefined && workflow === null)) return null;
       return normalizeBinding({sessionId:run.sessionId,serviceUrl:service.url,location:{directory:(paired ? undefined : exportRoute?.directory) ?? config.directory},
         // The stored shape still requires a model reference; paired execution never sends it to OpenCode.
@@ -117,10 +120,10 @@ export class ConfiguredRunWorker implements SupervisedWorker {
         const service = this.service;
         // Never retarget a persisted session or send a newly selected endpoint's credentials to an old endpoint.
         if (this.paused || !service || service.url !== binding.serviceUrl) throw new AgentUnavailableError("Run-owned service is unavailable");
-        const pairing = dependencies.config.nativeTools;
-         const installation = sealedInstallation ?? bindings.installation?.(runId) ?? null;
+        const installation = sealedInstallation ?? bindings.installation?.(runId) ?? null;
+        const configured = dependencies.config.service;
         if (installation !== null && (installation !== pairing?.installationId ||
-            !("url" in dependencies.config.service) || dependencies.config.service.url !== service.url)) {
+            ("url" in configured && configured.url !== service.url))) {
           throw new AgentUnavailableError("Run-owned installation pairing is unavailable");
         }
         return adapter ??= new OpenCodeAdapter(dependencies.client(service),bindings,{ordinary:bindings.assertActive.bind(bindings),
@@ -160,11 +163,11 @@ export class ConfiguredRunWorker implements SupervisedWorker {
   }
   assertExportCallbackLive(runId: string): void { this.worker.assertExportCallbackLive(runId); }
   private sessionOwnership(installation: string, sessionId: string) {
-    if (installation !== this.dependencies.config.nativeTools?.installationId) return {state:"unproven"} as const;
+    if (installation !== this.pairing?.installationId) return {state:"unproven"} as const;
     return lookupNativeSessionOwnership(this.dependencies.db,installation,sessionId);
   }
   isStandaloneSession(installation: string, sessionId: string): boolean {
-    const config = this.dependencies.config.nativeTools;
+    const config = this.pairing;
     this.assertOwner();
     return !this.paused && config?.installationId === installation && config.standaloneReads === true &&
       isProvenUnmanagedNativeSession(this.dependencies.db,installation,sessionId);
@@ -213,7 +216,7 @@ export class ConfiguredRunWorker implements SupervisedWorker {
     const run = this.runs.get(runId);
     if (run && run.kind !== "weave" && run.kind !== "evolve" && run.kind !== "export" && run.kind !== "search") return;
     // Canonical local output and terminal cleanup without a binding do not require discovery or a network connection.
-    const selectable = run && (this.dependencies.config.exportTools !== undefined || this.dependencies.config.nativeTools !== undefined) &&
+    const selectable = run && (this.dependencies.config.exportTools !== undefined || this.pairing !== undefined) &&
       (run.kind !== "export" || exportAgentForRun(this.dependencies.db,runId) !== undefined);
     if (selectable && ["queued","submitting","running","uncertain"].includes(run.status) && !this.bindings.get(runId)) {
       try { await this.resolve(); } catch (error) { if (error instanceof RunFenceError) throw error; } // A later poll retries unavailable discovery.

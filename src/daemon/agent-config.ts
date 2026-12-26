@@ -4,6 +4,9 @@ import { nonEmpty, record } from "../domain/validation";
 import { validateServiceUrl } from "../agent/binding";
 import { isNativeSessionIdentity } from "../storage/native-session-ownership";
 
+// Stored in native session ownership records; keep stable across daemon restarts.
+const defaultInstallationId = "thoughtloom:opencode:discovery";
+
 export interface NativeToolsConfig {
   readonly installationId: string;
   readonly standaloneToken?: string;
@@ -19,12 +22,18 @@ export interface AgentConfig {
   readonly directory: string;
   readonly model: { readonly providerID: string; readonly id: string };
   readonly effort: { readonly quick: string | null; readonly standard: string | null; readonly thorough: string | null };
-  readonly nativeTools?: NativeToolsConfig;
+  readonly nativeTools?: NativeToolsConfig | false;
   readonly exportTools?: { readonly callbackToken: string } & (
     | { readonly directory?: never; readonly model?: never }
     | { readonly directory: string; readonly model: { readonly providerID: string; readonly id: string } }
   );
 }
+
+/** Interpret the validated transport choice; retain explicit false in the configuration itself. */
+export function getNativeTools(config: AgentConfig | null | undefined): NativeToolsConfig | undefined {
+  return config?.nativeTools || undefined;
+}
+
 /** Reads only the explicit map; malformed configured input raises the existing ConfigError. */
 export function parseAgentConfig(env: Readonly<Record<string, string | undefined>>): AgentConfig | null {
   if (env.THOUGHTLOOM_AGENT_CONFIG === undefined) return null;
@@ -77,22 +86,29 @@ export function validateAgentConfig(input: unknown): AgentConfig {
         exportTools = Object.freeze({callbackToken,directory:guardedDirectory,model:guardedModel});
       } else exportTools = Object.freeze({callbackToken});
     }
-    let nativeTools: NativeToolsConfig | undefined;
+    let nativeTools: AgentConfig["nativeTools"];
     if (Object.hasOwn(data,"nativeTools")) {
-      const tools = record(data.nativeTools);
-      fields(tools,["installationId"],["callbackToken","standaloneToken","standaloneReads"]);
-      const {installationId,standaloneReads} = tools;
-      if (!isNativeSessionIdentity(installationId) || !("url" in selected)) throw new Error("Invalid native installation pairing");
-      // HTTP Headers normalizes surrounding whitespace. Paired credentials must compare
-      // exactly as sent; keep the non-paired service token contract unchanged.
-      if (selected.token !== undefined) callbackCredential(selected.token);
-      const standaloneToken = Object.hasOwn(tools,"standaloneToken") ? callbackCredential(tools.standaloneToken) : undefined;
-      if (Object.hasOwn(tools,"standaloneReads") && typeof standaloneReads !== "boolean") throw new Error("Invalid standalone read opt-in");
-      if (standaloneReads === true && standaloneToken === undefined) throw new Error("Standalone reads require a distinct credential");
-      const tokens = [standaloneToken,exportTools?.callbackToken,selected.token].filter(token => token !== undefined);
-      if (new Set(tokens).size !== tokens.length) throw new Error("Conflicting native credentials");
-      nativeTools = Object.freeze({installationId,...(standaloneToken === undefined ? {} : {standaloneToken}),
-         ...(typeof standaloneReads !== "boolean" ? {} : {standaloneReads})});
+      if (data.nativeTools === false) nativeTools = false;
+      else {
+        const tools = record(data.nativeTools);
+        fields(tools,[],["installationId","callbackToken","standaloneToken","standaloneReads"]);
+        const installationId = Object.hasOwn(tools,"installationId") ? tools.installationId
+          : selected.discover === true ? defaultInstallationId : undefined;
+        if (!isNativeSessionIdentity(installationId)) throw new Error("Invalid native installation pairing");
+        const {standaloneReads} = tools;
+        // HTTP Headers normalizes surrounding whitespace. Paired credentials must compare
+        // exactly as sent; keep the non-paired service token contract unchanged.
+        if (selected.token !== undefined) callbackCredential(selected.token);
+        const standaloneToken = Object.hasOwn(tools,"standaloneToken") ? callbackCredential(tools.standaloneToken) : undefined;
+        if (Object.hasOwn(tools,"standaloneReads") && typeof standaloneReads !== "boolean") throw new Error("Invalid standalone read opt-in");
+        if (standaloneReads === true && standaloneToken === undefined) throw new Error("Standalone reads require a distinct credential");
+        const tokens = [standaloneToken,exportTools?.callbackToken,selected.token].filter(token => token !== undefined);
+        if (new Set(tokens).size !== tokens.length) throw new Error("Conflicting native credentials");
+        nativeTools = Object.freeze({installationId,...(standaloneToken === undefined ? {} : {standaloneToken}),
+          ...(typeof standaloneReads !== "boolean" ? {} : {standaloneReads})});
+      }
+    } else if (selected.discover === true && exportTools === undefined) {
+      nativeTools = Object.freeze({installationId:defaultInstallationId});
     }
     return Object.freeze({ service: selected, directory, model,
       effort: Object.freeze({quick:variant(effort.quick),standard:variant(effort.standard),thorough:variant(effort.thorough)}),

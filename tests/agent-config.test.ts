@@ -14,7 +14,19 @@ const configured = {
 };
 const nativeTools = { installationId: "fixture-managed-installation" };
 const pinnedService = { url: configured.service.url, discover: true } as const;
+const discoveryOnly = { ...configured, service: { discover: true } } as const;
 const authorization = `Basic ${btoa("fixture-user:fixture-password")}`;
+
+function daemonConfig(agent: object) {
+  return {
+    port: 0, dbPath: base.THOUGHTLOOM_DB_PATH,
+    credentials: { user: base.THOUGHTLOOM_USER_TOKEN, ai: base.THOUGHTLOOM_AI_TOKEN }, agent,
+  };
+}
+
+function agentEnv(agent: object) {
+  return { ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(agent) };
+}
 
 describe("optional agent configuration", () => {
   test("absence keeps the daemon configured without choosing an arbitrary model", () => {
@@ -26,6 +38,49 @@ describe("optional agent configuration", () => {
     const env = { ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(configured) };
     expect(parseAgentConfig(env)).toEqual(configured);
     expect(parseConfig(env).agent).toEqual(configured);
+    expect(validateConfig(daemonConfig(configured)).agent).toEqual(configured);
+  });
+  test("discovery alone enables managed tools with a stable internal installation identity", () => {
+    const env = agentEnv(discoveryOnly);
+    const parsed = parseAgentConfig(env);
+    const pairing = parsed?.nativeTools || undefined;
+    expect(pairing?.installationId).toEqual(expect.any(String));
+    expect(pairing?.installationId).not.toBe("");
+    expect(pairing?.standaloneReads).not.toBe(true);
+    expect(pairing?.standaloneToken).toBeUndefined();
+    expect(parsed).toEqual({ ...discoveryOnly, nativeTools: pairing });
+    expect(parseConfig(env).agent).toEqual(parsed);
+    expect(validateConfig(daemonConfig(discoveryOnly)).agent).toEqual(parsed);
+    // A fresh startup using the same operator input must retain the identity, as must revalidation.
+    expect(parseConfig(agentEnv(discoveryOnly)).agent).toEqual(parsed);
+    expect(validateConfig({ ...daemonConfig(discoveryOnly), agent: parsed }).agent).toEqual(parsed);
+    expect(parseConfig(agentEnv({ ...discoveryOnly, nativeTools: {} })).agent).toEqual(parsed);
+    expect(validateConfig(daemonConfig({ ...discoveryOnly, nativeTools: {} })).agent).toEqual(parsed);
+  });
+  test("an optional discovery pin does not require a nativeTools override", () => {
+    const input = { ...configured, service: pinnedService };
+    const parsed = parseConfig(agentEnv(input)).agent;
+    const pairing = parsed?.nativeTools || undefined;
+    expect(pairing?.installationId).toEqual(expect.any(String));
+    expect(parsed?.service).toEqual(pinnedService);
+    expect(validateConfig(daemonConfig(input)).agent).toEqual(parsed);
+  });
+  test("explicit opt-out survives environment parsing and repeated startup validation", () => {
+    const agent = { ...discoveryOnly, nativeTools: false as const };
+    const parsed = parseConfig(agentEnv(agent));
+    expect(parsed.agent).toEqual(agent);
+    expect(validateConfig(parsed).agent).toEqual(agent);
+    const validated = validateConfig(daemonConfig(agent));
+    expect(validated.agent).toEqual(agent);
+    expect(validateConfig(validated).agent).toEqual(agent);
+  });
+  test("unpinned discovery honors an explicit installation identity and standalone opt-in", () => {
+    const agent = {
+      ...discoveryOnly,
+      nativeTools: { ...nativeTools, standaloneReads: true, standaloneToken: "fixture-standalone-read-token" },
+    };
+    expect(parseConfig(agentEnv(agent)).agent).toEqual(agent);
+    expect(validateConfig(daemonConfig(agent)).agent).toEqual(agent);
   });
   test("both daemon validation paths accept a pinned managed service for native pairing", () => {
     const agent = { ...configured, service: pinnedService, nativeTools };
@@ -36,13 +91,12 @@ describe("optional agent configuration", () => {
     expect(validateConfig(direct).agent).toEqual(agent);
   });
   test.each([
-    { discover: true },
     { ...pinnedService, token: configured.service.token },
     { ...pinnedService, password: "fixture-password" },
     { ...pinnedService, discover: false },
     { ...pinnedService, url: null },
     { ...pinnedService, url: "http://fixture-user:fixture-password@127.0.0.1:44999" },
-  ])("paired config rejects a missing pin, combined credentials, or an invalid discovery pin", service => {
+  ])("paired config rejects combined credentials or an invalid discovery pin", service => {
     const parse = () => parseAgentConfig({ THOUGHTLOOM_AGENT_CONFIG: JSON.stringify({ ...configured, service, nativeTools }) });
     expect(parse).toThrow(new ConfigError("THOUGHTLOOM_AGENT_CONFIG must contain a valid explicit agent configuration"));
   });
@@ -65,11 +119,11 @@ describe("optional agent configuration", () => {
     }
   });
   test("daemon config accepts a dedicated export callback credential through both validation paths", () => {
-    const agent = { ...configured, exportTools: { callbackToken: "fixture-dedicated-callback" } };
-    const direct = { port: 0, dbPath: base.THOUGHTLOOM_DB_PATH,
-      credentials: { user: base.THOUGHTLOOM_USER_TOKEN, ai: base.THOUGHTLOOM_AI_TOKEN }, agent };
-    expect(parseConfig({ ...base, THOUGHTLOOM_AGENT_CONFIG: JSON.stringify(agent) }).agent).toEqual(agent);
-    expect(validateConfig(direct).agent).toEqual(agent);
+    for (const baseAgent of [configured, discoveryOnly]) {
+      const agent = { ...baseAgent, exportTools: { callbackToken: "fixture-dedicated-callback" } };
+      expect(parseConfig(agentEnv(agent)).agent).toEqual(agent);
+      expect(validateConfig(daemonConfig(agent)).agent).toEqual(agent);
+    }
   });
   test("validates a paired routing override and normalizes only the Export location", () => {
     const callbackToken = "fixture-export-callback-secret";

@@ -17,7 +17,7 @@ tags: [thoughtloom, restart, architecture, workflow]
 
 ## OpenCode integration and compatibility
 
-Use the maintained `@opencode/client` from the daemon to attach to the configured operator-managed OpenCode service. Keep service credentials and the client server-side. The application does not own the shared service's startup, shutdown, or upgrades.
+Use the maintained `@opencode/client` from the daemon to discover the running operator-managed OpenCode service and use its authentication headers. Do not make an explicit URL, installation ID or manual credential copy a prerequisite for discovery. Keep credentials and the client server-side. Thoughtloom does not own OpenCode's startup, shutdown or upgrades.
 
 Weaver, Classic Evolve, Save ideas only, Agentic Search and Agentic Export use
 native tools. For new configurations the ordinary plugin registers Thoughtloom
@@ -28,14 +28,21 @@ Optional Markdown segmentation is separate. Without a workflow transport,
 fresh Classic Evolve, Search turns and Export are refused before admission;
 weaving can queue and Save ideas only records messages without an agent run.
 
-`nativeTools` pairs the daemon to an explicit service endpoint and a trusted
-installation. `exportTools` is retained for the old guarded transport; existing
-bindings keep their transport and ownership. Do not rewrite prepared legacy
-inputs or replay entered prompts. Untouched unbound Search, Weaver or Evolve
-work can acquire native ownership; predecessor Export without native-tool
-ownership is not converted. See the [configuration contract](../../docs/server-startup.md#native-opencode-workflow-integration).
+Discovery defaults to native workflows and a stable internal installation ID
+for saved session ownership, not authentication. The plugin must still be
+installed and configured to reach the intended daemon. Preserve explicit IDs
+and pins; saved bindings keep their endpoint, transport and ownership even
+when discovery changes ports. Explicit URL-only configuration keeps its
+existing opt-in, and `exportTools` alone keeps the legacy guarded transport.
+`nativeTools: false` with no legacy transport leaves only segmentation.
+Standalone reads are a separate opt-in. See the [configuration contract](../../docs/server-startup.md#agent-configuration).
+
+Do not rewrite prepared legacy inputs or replay entered prompts. Untouched
+unbound Search, Weaver or Evolve work can acquire native ownership;
+predecessor Export without native-tool ownership is not converted.
 Historical guarded validation does not establish production readiness of the
-ordinary plugin. Installation and disclosure of private material require separate approval.
+ordinary plugin, and changes to the configuration contract do not authorize
+changes to a live service.
 
 OpenCode **2.2.2** is an allowed integration baseline; targeting a newer release is also allowed. Do not reject a service merely because its version is newer than the development baseline. Avoid exact-version equality checks or discovery constraints that silently enforce that restriction. Validate the API capabilities actually needed, and report a concrete incompatibility if one exists; accepting newer versions is not a claim that every future API will be compatible.
 
