@@ -4,7 +4,7 @@ import { RunFenceError, type Claim } from "../domain/run";
 import { AgentBindingError, assertNativeSessionBinding, assertNativeSessionOwner, assertSearchCleanupSessionBinding, managedToolAgent, managedToolProtocol,
    normalizeBinding, pairedNativeProtocol, sameBinding, type AgentBinding, type ModelRef } from "./binding";
 import { AgentSessionMissingError, AgentUncertainError, AgentUnavailableError } from "./errors";
-import { authorizeSubmissionHistory, cancellationHistorySettled, correlateImportHistory, hasUntrackedInboxContext, readNativeHistory } from "./history";
+import { assertFreshNativeHistory, cancellationHistorySettled, correlateImportHistory, hasUntrackedInboxContext, readNativeHistory } from "./history";
 import { searchInputHash } from "./search-cleanup-history";
 import { reconcileSearchCancellation } from "./search-cancellation";
 import type { SearchAdmissionFact, SearchCleanupIdentity, SearchCleanupObservation } from "./search-cleanup-contract";
@@ -12,7 +12,7 @@ import type { ImportTerminalEvidence } from "../domain/markdown-import-contract"
 import type { OrdinaryCancellationJournal } from "../domain/run-protocol";
 import type { ExportNativeOccurrence } from "../domain/export-tools";
 import type { NativeWorkflowOccurrence, NativeWorkflowTerminalEvidence } from "../domain/native-workflow-tools";
-import { exportHistory, isExportSetup, pairedSessionHistory, workflowHistory, type ExportTerminalOutcome } from "./export-tool-history";
+import { exportHistory, pairedSessionHistory, workflowHistory, type ExportTerminalOutcome } from "./export-tool-history";
 export type { ImportTerminalEvidence } from "../domain/markdown-import-contract";
 export { AgentBindingError } from "./binding";
 export type { AgentBinding, ModelRef } from "./binding";
@@ -25,7 +25,7 @@ export type NativeMessage =
   | { readonly id: string; readonly type: "user"; readonly time: { readonly created: number }; readonly text: string; readonly unsafe?: boolean }
   | { readonly id: string; readonly type: "assistant"; readonly time: { readonly created: number; readonly completed?: number }; readonly content: readonly { readonly type: "text"; readonly text: string }[]; readonly hasTools?: true; readonly toolCalls?: readonly NativeToolOccurrence[]; readonly finish?: string; readonly error?: boolean; readonly unsafe?: boolean }
   | { readonly id: string; readonly type: "idle"; readonly time: { readonly created: number }; readonly outcome: string; readonly error?: boolean }
-  | { readonly id: string; readonly type: "other"; readonly nativeType: string; readonly time: { readonly created: number }; readonly agent?: string; readonly model?: ModelRef; readonly directory?: string };
+  | { readonly id: string; readonly type: "other"; readonly nativeType: string; readonly time: { readonly created: number } };
 export interface NativeSession {
   readonly id: string;
   readonly agent?: string;
@@ -249,13 +249,11 @@ export class OpenCodeAdapter {
     try {
       this.verify(claim.runId,binding,await this.call(claim,"session.get",() => this.client.sessionGet({sessionID:binding.sessionId}),prompt));
       const snapshot = this.assertActive(claim,prompt,"history");
-      // A fence without a durable witness can authorize only an empty native history, never caller-supplied prior inputs.
-      const known = snapshot === undefined ? [] : snapshot.map(input => this.prompt(input));
-      const current = known.at(-1);
-      if (snapshot !== undefined && (!current || current.promptId !== prompt.promptId || current.input !== prompt.input || new Set(known.map(input => input.promptId)).size !== known.length)) throw new RunFenceError("Native history witness does not match the current persisted prompt");
-      const messages = await this.history(binding,input => this.call(claim,"message.list",() => this.client.history(input),prompt),paired);
-      if (known.length !== 1 || messages.some(message => !isExportSetup(message,binding,paired))) throw new AgentBindingError("Managed native workflow requires a fresh owned session");
-      authorizeSubmissionHistory([],messages);
+      const known = snapshot?.map(input => this.prompt(input));
+      const current = known?.at(-1);
+      if (known && (!current || current.promptId !== prompt.promptId || current.input !== prompt.input || new Set(known.map(input => input.promptId)).size !== known.length)) throw new RunFenceError("Native history witness does not match the current persisted prompt");
+      if (known?.length !== 1) throw new AgentBindingError("Managed native workflow requires one persisted prompt");
+      assertFreshNativeHistory(await this.history(binding,input => this.call(claim,"message.list",() => this.client.history(input),prompt),paired));
       const inbox = await this.call(claim,"inbox.list",() => this.client.inbox({sessionID:binding.sessionId}),prompt);
       if (inbox.some(item => item.sessionID !== binding.sessionId || (item.type === "user" && (hasUntrackedInboxContext(item) || item.id !== prompt.promptId || item.payload.text !== prompt.input)))) throw new AgentBindingError("Unexpected native pending input");
       if (inbox.length || Object.hasOwn(await this.call(claim,"session.active",() => this.client.active(),prompt),binding.sessionId)) throw new AgentUncertainError("Existing native work must be observed before submission");
@@ -409,9 +407,7 @@ export class OpenCodeAdapter {
     const read=<T>(operation:string,action:()=>Promise<T>):Promise<T> => this.fencedCall(claim,operation,action,authorize,prompt,() => { transportFailed=true; });
     try {
       this.verify(claim.runId,binding,await read("session.get",() => this.client.sessionGet({sessionID:binding.sessionId})));
-      const messages=await this.history(binding,input => read("message.list",() => this.client.history(input)));
-      authorizeSubmissionHistory([],messages);
-      if (messages.some(message => message.type !== "other")) throw new AgentBindingError("Initial import session contains unexpected native history");
+      assertFreshNativeHistory(await this.history(binding,input => read("message.list",() => this.client.history(input))));
       const inbox=await read("inbox.list",() => this.client.inbox({sessionID:binding.sessionId}));
       if (inbox.some(item => item.sessionID!==binding.sessionId || (item.type==="user" && (hasUntrackedInboxContext(item) || item.id!==prompt.promptId || item.payload.text!==prompt.input)))) throw new AgentBindingError("Unexpected import pending input");
       if (inbox.length || Object.hasOwn(await read("session.active",() => this.client.active()),binding.sessionId)) throw new AgentUncertainError("Existing native work must settle before import submission");

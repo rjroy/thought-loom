@@ -2,8 +2,7 @@ import { createHash } from "node:crypto";
 import type { SearchAdmissionFact, SearchCleanupIdentity, SearchObservedTerminal } from "./search-cleanup-contract";
 import { AgentBindingError, assertBindingPermissions, workflowBindingToolNames } from "./binding";
 import type { NativeInboxItem, NativeMessage } from "./opencode-adapter";
-import { hasUntrackedInboxContext, hasUntrackedNativeContext } from "./history";
-import { isExportSetup } from "./export-tool-history";
+import { hasUntrackedInboxContext, hasUntrackedNativeContext, isIncidentalNativeHistory } from "./history";
 import { nativeWorkflowIdentity, type NativeWorkflowOccurrence } from "../domain/native-workflow-tools";
 import { nativeWorkflowOccurrencesMatch } from "../storage/native-workflow-tools";
 
@@ -62,8 +61,9 @@ export function searchHistoryFacts(identity: SearchCleanupIdentity, messages: re
       ...(receipts === null ? {} : {nativeOccurrences:Object.freeze(occurrences.slice())})}));
   };
   for (const message of messages) {
-    if (typeof message.id !== "string" || !message.id.trim() || !Number.isFinite(message.time.created) || seen.has(message.id) ||
-      (managed ? message.time.created < previous : hasUntrackedNativeContext(message))) conflict();
+    if (isIncidentalNativeHistory(message)) continue;
+    if (message.type === "other" || typeof message.id !== "string" || !message.id.trim() || !Number.isFinite(message.time.created) ||
+      seen.has(message.id) || (managed && message.time.created < previous)) conflict();
     seen.add(message.id); previous = message.time.created;
     if (message.type === "user") {
       if (hasUntrackedNativeContext(message)) conflict();
@@ -73,20 +73,20 @@ export function searchHistoryFacts(identity: SearchCleanupIdentity, messages: re
       if (!owned || owned.inputSha256 === null || owned !== authorized[admissions.length] || hash !== owned.inputSha256) conflict();
       current = owned; userCreated = message.time.created; turn = [];
       admissions.push(Object.freeze({runId:identity.runId,nativeSessionId:identity.binding.sessionId,promptId:message.id,inputSha256:hash}));
-    } else if (message.type !== "other") {
+    } else {
       if (!current) conflict();
-      if (paired && message.type === "assistant" && message.unsafe) conflict();
-      if (receipts !== null && message.type === "assistant") {
-        if (message.unsafe || (message.hasTools && !message.toolCalls?.length)) conflict();
-        for (const call of message.toolCalls ?? []) {
-          if (!toolNames.has(call.name) || !["completed","error","not-executed","running","streaming"].includes(call.state)) conflict();
-          try { occurrences.push({messageId:nativeWorkflowIdentity(message.id),toolCallId:nativeWorkflowIdentity(call.id),name:call.name,state:call.state}); }
-          catch { conflict(); }
+      if (message.type === "assistant") {
+        if (managed ? message.unsafe : hasUntrackedNativeContext(message)) conflict();
+        if (receipts !== null) {
+          if (message.hasTools && !message.toolCalls?.length) conflict();
+          for (const call of message.toolCalls ?? []) {
+            if (!toolNames.has(call.name) || !["completed","error","not-executed","running","streaming"].includes(call.state)) conflict();
+            try { occurrences.push({messageId:nativeWorkflowIdentity(message.id),toolCallId:nativeWorkflowIdentity(call.id),name:call.name,state:call.state}); }
+            catch { conflict(); }
+          }
         }
       }
       turn.push(message);
-    } else if (managed && (current || !isExportSetup(message,identity.binding,paired))) {
-      conflict();
     }
   }
   finish();

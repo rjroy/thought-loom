@@ -147,7 +147,8 @@ test("isolated HTTP search walkthrough with a deterministic decoded fake agent",
     const otherDraft = await composer(other.id);
     const otherTurn = await json<SearchTurnControlView>((await submit(other.id, otherDraft, "shared-key", "Independent session.")).response, 201);
     expect(otherTurn.run.id).not.toBe(firstControl.run.id);
-    await waitFor(() => client.prompts.some(item => client.sessions.get(item.sessionID)?.metadata.runId === otherTurn.run.id), `other run ${otherTurn.run.id}`);
+    // Wait for the callbacks to finish, but keep the terminal output hidden from cleanup.
+    await waitFor(() => client.hasHeldOutput(otherTurn.run.id), `held output for other run ${otherTurn.run.id}`);
     const beforeDelete = read(path, library);
     const deleted = await req(`/search-sessions/${other.id}`, { method: "DELETE" }); expect(deleted.status).toBe(204);
     expect((await req(`/runs/${otherTurn.run.id}`)).status).toBe(404);

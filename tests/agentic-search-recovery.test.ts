@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import type { NativeMessage } from "../src/agent/opencode-adapter";
 import { drive, knowledge, setup, status } from "./agentic-search-capability-fixture";
 import { nativeFixture, nativeWorker, receipts, replyArguments, searchReplyTool } from "./agentic-search-native-fixture";
 
@@ -44,23 +43,35 @@ test("lost ACK reconciles after reopening the owned database without resubmissio
   });
 });
 
-for (const corruption of ["foreign", "altered", "native-tool", "compaction"] as const) test(`untrusted ${corruption} native history fails closed without a reply`, async () => {
-  await nativeFixture(async ({ call }) => { await call(searchReplyTool, replyArguments("Owned result.")); }, async (db, store, worker, client, id) => {
-    const { runId } = setup(db, store, id), before = knowledge(db);
-    client.holdOutput = true;
-    for (let i = 0; i < 30 && !client.prompts.length; i++) await worker.tick(runId);
-    const prompt = client.prompts[0];
-    if (!prompt) throw new Error("missing admitted prompt");
-    const original = client.messages.get(prompt.sessionID);
-    if (!original) throw new Error("missing owned native history");
-    if (corruption === "foreign") original.push({ id: "foreign-message", type: "user", time: { created: 20 }, text: "FOREIGN-NATIVE-SECRET" });
-    else if (corruption === "altered") original[0] = { id: prompt.id, type: "user", time: { created: 10 }, text: "ALTERED-NATIVE-SECRET" };
-    else original.push({ id: "untrusted-native", type: "other", nativeType: corruption === "compaction" ? "compaction" : "tool", time: { created: 20 } } satisfies NativeMessage);
-    client.holdOutput = false;
-    await drive(worker, db, runId);
-    expect(status(db, runId)).toBe("failed");
-    expect(db.query("SELECT count(*) AS n FROM search_messages WHERE run_id=? AND role='assistant'").get(runId)).toEqual({ n: 0 });
-    expect(client.prompts).toHaveLength(1);
-    expect(knowledge(db)).toEqual(before);
+for (const history of ["foreign", "altered", "native-tool", "compaction"] as const) {
+  const name = history === "compaction" ? "completed native compaction history preserves the correlated Search reply"
+    : `untrusted ${history} native history fails closed without a reply`;
+  test(name, async () => {
+    const reply = replyArguments("Owned result.");
+    await nativeFixture(async ({ call }) => { await call(searchReplyTool, reply); }, async (db, store, worker, client, id) => {
+      const { runId } = setup(db, store, id), before = knowledge(db);
+      client.holdOutput = true;
+      for (let i = 0; i < 30 && !client.prompts.length; i++) await worker.tick(runId);
+      const prompt = client.prompts[0];
+      if (!prompt) throw new Error("missing admitted prompt");
+      const original = client.messages.get(prompt.sessionID);
+      if (!original) throw new Error("missing owned native history");
+      if (history === "foreign") original.push({ id: "foreign-message", type: "user", time: { created: 20 }, text: "FOREIGN-NATIVE-SECRET" });
+      else if (history === "altered") original[0] = { id: prompt.id, type: "user", time: { created: 10 }, text: "ALTERED-NATIVE-SECRET" };
+      else if (history === "native-tool") original.push({ id: "untrusted-native", type: "other", nativeType: "tool", time: { created: 20 } });
+      else {
+        const idle = original.at(-1);
+        if (idle?.type !== "idle") throw new Error("Expected the fixture's terminal idle");
+        // This record is completed history, not an item in the native inbox.
+        original.splice(original.length - 1, 0, { id: "completed-compaction", type: "other", nativeType: "compaction", time: idle.time });
+      }
+      client.holdOutput = false;
+      await drive(worker, db, runId);
+      expect(status(db, runId)).toBe(history === "compaction" ? "completed" : "failed");
+      expect(db.query("SELECT text,disposition FROM search_messages WHERE run_id=? AND role='assistant'").all(runId))
+        .toEqual(history === "compaction" ? [{ text: reply.reply, disposition: reply.disposition }] : []);
+      expect(client.prompts).toHaveLength(1);
+      expect(knowledge(db)).toEqual(before);
+    });
   });
-});
+}

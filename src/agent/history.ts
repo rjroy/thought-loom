@@ -18,9 +18,14 @@ export async function readNativeHistory(sessionId: string, read: PublicClient["h
   return messages;
 }
 
+/** Host bookkeeping is neither prompt input nor execution evidence. Standalone tool activity is not bookkeeping. */
+export function isIncidentalNativeHistory(message: NativeMessage): boolean {
+  return message.type === "other" && message.nativeType !== "tool" && message.nativeType !== "shell";
+}
+
 /** Restricted protocols and cleanup use the deny-tools default, regardless of any other caller's binding. */
 export function hasUntrackedNativeContext(message: NativeMessage, nativeTools = false): boolean {
-  if (message.type === "other") return !nativeTools && (message.nativeType === "tool" || message.nativeType === "shell");
+  if (message.type === "other") return !nativeTools && !isIncidentalNativeHistory(message);
   if (message.type === "user") return Boolean(message.unsafe);
   return message.type === "assistant" && !nativeTools && message.hasTools === true;
 }
@@ -30,30 +35,9 @@ export function hasUntrackedInboxContext(item: InboxItem): boolean {
   return Boolean(item.unsafe);
 }
 
-/** Authorize existing native context against a claim-fenced snapshot of all persisted run inputs. */
-export function authorizeSubmissionHistory(prompts: readonly PersistedPrompt[], messages: readonly NativeMessage[], binding?: AgentBinding): void {
-  const nativeTools = binding !== undefined && allowsNativeTools(binding);
-  const known = new Map(prompts.map((prompt,index) => [prompt.promptId,{...prompt,index}]));
-  const seen = new Set<string>();
-  let users = 0;
-  let uncertain = false;
-  for (const message of messages) {
-    if (hasUntrackedNativeContext(message,nativeTools)) throw new AgentBindingError("Session contains untracked native context");
-    if (typeof message.id !== "string" || !message.id || !Number.isFinite(message.time.created)) uncertain = true;
-    const duplicate = seen.has(message.id);
-    if (duplicate) uncertain = true;
-    seen.add(message.id);
-    if (message.type !== "user") {
-      continue;
-    }
-    const owned = known.get(message.id);
-    if (!owned || owned.input !== message.text) throw new AgentBindingError("Native input differs from the persisted run history");
-    if (duplicate) continue;
-    if (owned.index !== users) throw new AgentBindingError("Native input order differs from the persisted run history");
-    users++;
-  }
-  if (uncertain || users < prompts.length-1) throw new AgentUncertainError("Native prior context is not fully reconciled");
-  if (prompts.length > 0 && users === prompts.length) throw new AgentUncertainError("Prompt already admitted; observe the existing step");
+/** A new submission must not reuse a session with actual input or execution history. */
+export function assertFreshNativeHistory(messages: readonly NativeMessage[]): void {
+  if (!messages.every(isIncidentalNativeHistory)) throw new AgentBindingError("Native submission requires a fresh owned session");
 }
 
 type CorrelatedTurn = {readonly state:"pending"|"running"|"uncertain"|"quarantined"}
@@ -70,7 +54,6 @@ function correlateTurn(sessionId: string, prompts: readonly PersistedPrompt[], m
   for (const [index,message] of messages.entries()) {
     if (typeof message.id !== "string" || !message.id || !Number.isFinite(message.time.created)) return {state:"uncertain"};
     if (seen.has(message.id)) return {state:"uncertain"};
-    if (hasUntrackedNativeContext(message)) return {state:"quarantined"};
     seen.add(message.id);
     if (message.type !== "user") {
       continue;
@@ -116,6 +99,7 @@ export function cancellationHistorySettled(sessionId: string, prompts: readonly 
       final.time.completed >= final.time.created && final.time.completed <= idle.time.created;
   };
   for (const message of messages) {
+    if (isIncidentalNativeHistory(message)) continue;
     if (hasUntrackedNativeContext(message,nativeTools)) throw new AgentBindingError("Cancellation history contains untracked native context");
     if (typeof message.id !== "string" || !message.id.trim() || seen.has(message.id) ||
         !Number.isFinite(message.time.created) || message.time.created < previous) throw new AgentBindingError("Cancellation native history order is invalid");
@@ -146,16 +130,16 @@ export function cancellationHistorySettled(sessionId: string, prompts: readonly 
 
 /** Import-only terminal facts. These do not validate segmentation or authorize canonical writes. */
 export function correlateImportHistory(sessionId: string, prompts: readonly PersistedPrompt[], messages: readonly NativeMessage[], inbox: readonly NativeInboxItem[], active: Readonly<Record<string,unknown>>): ImportObservation {
-  if (messages.some(message => hasUntrackedNativeContext(message))) return {state:"quarantined"};
-  const correlated=correlateTurn(sessionId,prompts,messages,inbox,active);
+  const history=messages.filter(message => !isIncidentalNativeHistory(message));
+  if (history.some(message => hasUntrackedNativeContext(message))) return {state:"quarantined"};
+  const correlated=correlateTurn(sessionId,prompts,history,inbox,active);
   if (correlated.state!=="idle") return correlated;
   let previous=-Infinity;
-  for (const message of messages) {
+  for (const message of history) {
     if (message.time.created<previous) return {state:"uncertain"};
     previous=message.time.created;
   }
-  const {current}=correlated;
-  const turn=correlated.turn.filter(message => message.type !== "other");
+  const {current,turn}=correlated;
   const terminal=turn.at(-1);
   const first=turn[0];
   const assistant=first?.type==="assistant" ? first : undefined;

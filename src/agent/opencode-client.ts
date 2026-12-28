@@ -22,10 +22,14 @@ function session(value: SessionInfo): NativeSession {
     ...(value.parentID || value.fork || value.revert || value.time?.archived ? {unsafe:true} : {})};
 }
 
+function hasPromptAttachments(value: Pick<Extract<SessionMessageInfo,{type:"user"}>,"files" | "agents" | "skills">): boolean {
+  return Boolean(value.files?.length || value.agents?.length || value.skills?.length);
+}
+
 function inboxItem(value: SessionInboxInfo): NativeInboxItem {
   if (value.type !== "user") return {id:value.id,sessionID:value.sessionID,type:"other",nativeType:value.type,time:{created:value.time.created}};
-  if (value.payload.files?.length || value.payload.agents?.length || value.payload.skills?.length || Object.keys(value.payload.metadata ?? {}).length) throw new AgentBindingError("Unexpected native inbox context");
-  return {id:value.id,sessionID:value.sessionID,type:"user",payload:{text:value.payload.text},delivery:value.delivery,time:{created:value.time.created}};
+  return {id:value.id,sessionID:value.sessionID,type:"user",payload:{text:value.payload.text},delivery:value.delivery,time:{created:value.time.created},
+    ...(hasPromptAttachments(value.payload) ? {unsafe:true} : {})};
 }
 
 function assistant(value: Extract<SessionMessageInfo,{type:"assistant"}>, exportTools: boolean): NativeMessage {
@@ -60,14 +64,10 @@ function assistant(value: Extract<SessionMessageInfo,{type:"assistant"}>, export
 
 function message(value: SessionMessageInfo, exportTools: boolean): NativeMessage {
   if (value.type === "user") return {id:value.id,type:"user",text:value.text,time:{created:value.time.created},
-    ...(value.files?.length || value.agents?.length || value.skills?.length || Object.keys(value.metadata ?? {}).length ? {unsafe:true} : {})};
+    ...(hasPromptAttachments(value) ? {unsafe:true} : {})};
   if (value.type === "idle") return {id:value.id,type:"idle",time:{created:value.time.created},outcome:value.outcome,...(value.error ? {error:true} : {})};
   if (value.type === "assistant") return assistant(value,exportTools);
-  // Do not silently discard synthetic inputs, compaction, switches, shells, or other untracked native context.
-  return {id:value.id,type:"other",nativeType:value.type,time:{created:value.time.created},
-    ...(value.type === "agent-switched" && value.previous === undefined ? {agent:value.agent} : {}),
-    ...(value.type === "model-switched" && value.previous === undefined ? {model:value.model} : {}),
-    ...(value.type === "location-switched" && !value.previous ? {directory:value.location.directory} : {})};
+  return {id:value.id,type:"other",nativeType:value.type,time:{created:value.time.created}};
 }
 
 function connectionHeaders(config: ResolvedAgentService): Headers {

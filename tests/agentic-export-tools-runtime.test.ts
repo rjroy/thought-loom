@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { SessionInboxCompaction, SessionMessageAssistantTool } from "@opencode/client";
 import { AgentSessionMissingError, AgentUncertainError } from "../src/agent/errors";
 import { exportHistory } from "../src/agent/export-tool-history";
 import { resolveAgentService, type InboxItem, type NativeMessage, type NativeSession, type PublicClient } from "../src/agent/opencode-adapter";
@@ -12,6 +13,7 @@ import { restoreBackup } from "../src/backup/restore-staging";
 import { parseAgentConfig, validateAgentConfig, type AgentConfig } from "../src/daemon/agent-config";
 import { startDaemon, type RunningDaemon } from "../src/daemon/runtime";
 import type { TextThought } from "../src/domain/thought";
+import type { LogSink } from "../src/logging";
 import { SqliteDailyReviews } from "../src/storage/daily-review";
 import { SqliteRunRepository } from "../src/storage/run";
 import { SqliteRunWorkerState } from "../src/storage/run-worker";
@@ -31,6 +33,7 @@ const early = "# Report submitted before the model received the full read";
 const report = "# Terrace findings\n\nThe recorded terrace design retains rainwater.";
 const readTool = "thoughtloom_read_thought";
 const submitTool = "thoughtloom_submit_report";
+const hostMetadata = { "owned:arbitrary": [{ note: "opaque", flags: [true, null] }, 42] };
 
 type Prompt = Parameters<PublicClient["prompt"]>[0];
 type DispatchKey = { sessionId: string; promptId: string; requestId: string };
@@ -77,7 +80,14 @@ class ExportClient implements PublicClient {
   queuedDelivery: InboxItem["delivery"] = "queue";
   queuedActive = false;
   queued?: InboxItem;
+  queuedCompaction?: SessionInboxCompaction;
   queuedInboxReads = 0;
+  hostContext = false;
+  hostAck = false;
+
+  throwIfFailed() {
+    if (this.failure) throw this.failure.error;
+  }
 
   async serverInfo() { return { version: "99.0.0-fixture" }; }
   async sessionCreate(input: SessionCreate): Promise<NativeSession> {
@@ -140,10 +150,7 @@ class ExportClient implements PublicClient {
       messages.push({ id, type: "user", time: { created: 10 }, text });
       if (!this.reply) throw new Error("Unscripted native prompt");
       const output = await this.reply(input, messages);
-      const created = nextTime(messages);
-      messages.push({ id: `${id}-final`, type: "assistant", time: { created, completed: created + 1 },
-        content: [{ type: "text", text: output }], finish: this.finalFinish },
-      { id: `${id}-idle`, type: "idle", time: { created: created + 2 }, outcome: "succeeded" });
+      appendTerminalHistory(messages, id, output, this.finalFinish);
       return { id, sessionID, type: "user", payload: { text }, delivery: "queue", time: { created: 10 } };
     } catch (error) {
       if (!(this.dropQueuedAck && error instanceof AgentUncertainError)) this.failure = { error };
@@ -151,6 +158,14 @@ class ExportClient implements PublicClient {
     } finally {
       this.executing.delete(sessionID);
     }
+  }
+  startQueuedTurn({ id, sessionID, payload, time }: InboxItem) {
+    const messages = this.messages.get(sessionID);
+    if (!messages) throw new Error("Fixture session history is missing");
+    this.queued = undefined;
+    messages.push({ id, type: "user", text: payload.text, time });
+    this.executing.add(sessionID);
+    return messages;
   }
   async history({ sessionID }: { sessionID: string }) { return { data: this.messages.get(sessionID) ?? [], cursor: {} }; }
   async active() {
@@ -170,8 +185,71 @@ class ExportClient implements PublicClient {
   async instructionRemove(): Promise<never> { throw new Error("Unexpected instruction removal"); }
 }
 
+/** Serve the existing paired action script over the real SDK transport. */
+function serveExportClient(client: ExportClient) {
+  return Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    const path = new URL(req.url).pathname;
+    const sessionBody = (session: NativeSession) => ({ ...session, projectID: "fixture-project", cost: 0, tokens: {},
+      time: { created: 1, updated: 1 } });
+    if (path === "/api/info") return Response.json({ ...await client.serverInfo(), pid: 1, urls: [], paths: { tmp: "/owned" } });
+    if (path === "/api/session" && req.method === "POST") {
+      return Response.json({ data: sessionBody(await client.sessionCreate(await req.json() as SessionCreate)) });
+    }
+    if (path === "/api/session/active") return Response.json({ data: await client.active() });
+    const [, api, resource, sessionID, action, ...tail] = path.split("/");
+    if (api !== "api" || resource !== "session" || !sessionID || tail.length) {
+      return new Response("unexpected fixture route", { status: 404 });
+    }
+    if (!action && req.method === "GET") {
+      // The SDK distinguishes authoritative absence from an ambiguous HTTP failure.
+      if (!client.sessions.has(sessionID)) {
+        return Response.json({ _tag: "SessionNotFoundError", sessionID, message: "Fixture session is absent" }, { status: 404 });
+      }
+      return Response.json({ data: sessionBody(await client.sessionGet({ sessionID })) });
+    }
+    if (!client.sessions.has(sessionID)) return new Response("unexpected fixture session", { status: 404 });
+    if (action === "prompt" && req.method === "POST") {
+      const input = await req.json() as Pick<Prompt, "id" | "text">;
+      const receipt = await client.prompt({ ...input, sessionID });
+      return Response.json({ data: client.hostAck
+        ? { ...receipt, payload: { ...receipt.payload, metadata: hostMetadata } } : receipt });
+    }
+    if (action === "inbox" && req.method === "GET") {
+      const data = await client.inbox();
+      return Response.json({ data: client.queuedCompaction ? [...data, client.queuedCompaction] : data });
+    }
+    if (action === "message" && req.method === "GET") {
+      const history = await client.history({ sessionID });
+      const data = history.data.flatMap<object>(message => {
+        if (message.type === "user" && client.hostContext) return [
+          { ...message, metadata: hostMetadata },
+          { id: `${message.id}-synthetic`, type: "synthetic", text: "Host-generated context", time: { created: message.time.created + 1 } },
+        ];
+        if (message.type !== "assistant") return [message];
+        const toolErrors = (message.toolCalls ?? []).map((call): SessionMessageAssistantTool => {
+          if (call.state !== "error") throw new Error("Wire fixture only scripts terminal tool errors");
+          return { type: "tool", id: call.id, name: call.name, executed: true, time: message.time,
+            state: { status: "error", input: {}, error: { type: "fixture-tool-error", message: "Local Stop fenced this tool call" } } };
+        });
+        return [{ ...message, agent: "build", model: configuredModel, rawFinish: message.finish, cost: 0,
+          content: [...message.content, ...toolErrors],
+          tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } }];
+      });
+      return Response.json({ data, cursor: {} });
+    }
+    return new Response("unexpected fixture route", { status: 404 });
+  } });
+}
+
 function nextTime(messages: readonly NativeMessage[]) {
   return (messages.at(-1)?.time.created ?? 0) + 10;
+}
+
+function appendTerminalHistory(messages: NativeMessage[], id: string, output: string, finish = "stop") {
+  const created = nextTime(messages);
+  messages.push({ id: `${id}-final`, type: "assistant", time: { created, completed: created + 1 },
+    content: [{ type: "text", text: output }], finish },
+  { id: `${id}-idle`, type: "idle", time: { created: created + 2 }, outcome: "succeeded" });
 }
 
 function recordTools(messages: NativeMessage[], messageId: string, calls: readonly ToolCall[]) {
@@ -282,7 +360,7 @@ async function settled(daemon: RunningDaemon, runId: string, pulse: () => void, 
     const response = await request(daemon, `/runs/${runId}`);
     expect(response.status).toBe(200);
     ({ status } = await response.json() as { status: string });
-    if (client.failure) throw client.failure.error;
+    client.throwIfFailed();
     if (["completed", "failed", "interrupted"].includes(status)) return status;
     await Bun.sleep(10);
   } while (performance.now() < deadline);
@@ -293,9 +371,11 @@ type ExportConfiguration = "native" | "guarded-discovery" | "native-pair" | "dis
 
 async function withOwnedExport(run: (fixture: {
   owned: RunningDaemon; dbPath: string; client: ExportClient; pulse: () => void; post: Post;
-}) => Promise<void>, extraThoughts: readonly TextThought[] = [], configure: ExportConfiguration = "native") {
+}) => Promise<void>, extraThoughts: readonly TextThought[] = [], configure: ExportConfiguration = "native",
+  { wire = false, logSink }: { wire?: boolean; logSink?: LogSink } = {}) {
   const dir = await mkdtemp(join("/tmp/opencode", "export-tools-runtime-"));
   let daemon: RunningDaemon | undefined;
+  let host: ReturnType<typeof serveExportClient> | undefined;
   try {
     const dbPath = join(dir, "export.sqlite");
     seed(dbPath,extraThoughts);
@@ -303,8 +383,10 @@ async function withOwnedExport(run: (fixture: {
     const unpinned = configure === "discovery" || configure === "discovery-opt-out" || configure === "guarded-discovery";
     const guarded = configure === "native" || configure === "guarded-discovery";
     client.legacyProtection = configure !== "native-pair" && configure !== "discovery" && configure !== "standalone";
+    if (wire) host = serveExportClient(client);
+    const url = host?.url.origin ?? serviceUrl;
     const service: AgentConfig["service"] = unpinned ? {discover:true}
-      : configure === "native-pair" ? {url:serviceUrl,discover:true} : {url:serviceUrl};
+      : configure === "native-pair" ? {url,discover:true} : {url};
     client.expectedPairedModel = configure === "native-pair" ? {...configuredModel,variant:"fixture-standard"} : configuredModel;
     const agent: AgentConfig = { service, directory: dir, model: configuredModel,
       effort: configure === "native-pair" ? {quick:"fixture-quick",standard:"fixture-standard",thorough:"fixture-thorough"}
@@ -314,9 +396,11 @@ async function withOwnedExport(run: (fixture: {
         ...(configure === "standalone" ? {standaloneToken,standaloneReads:true} : {})}} : {}),
       ...(configure === "discovery-opt-out" ? {nativeTools:false as const} : {}) };
     let poll: (() => void) | undefined;
-    const owned = await startDaemon({ dbPath, port: 0, credentials: { user, ai }, ...(configure !== "none" ? {agent} : {}) }, () => {}, {
-      now, resolveAgentService: config => resolveAgentService(config, { async discover() { return {url:serviceUrl}; } }),
-      createPublicClient() { return client; },
+    const owned = await startDaemon({ dbPath, port: 0, credentials: { user, ai }, ...(configure !== "none" ? {agent} : {}),
+      ...(logSink ? { logLevel: "verbose" } : {}) }, () => {}, {
+      now, resolveAgentService: config => resolveAgentService(config, { async discover() { return {url}; } }),
+      ...(!wire ? { createPublicClient: () => client } : {}),
+      logSink,
       startTimer(tick) { poll = tick; return () => { poll = undefined; }; },
     });
     daemon = owned;
@@ -326,7 +410,8 @@ async function withOwnedExport(run: (fixture: {
     client.callback = post;
     await run({owned,dbPath,client,pulse,post});
   } finally {
-    try { await daemon?.stop(); } finally { await rm(dir, { recursive: true, force: true }); }
+    try { await daemon?.stop(); }
+    finally { try { await host?.stop(true); } finally { await rm(dir, { recursive: true, force: true }); } }
   }
 }
 
@@ -456,11 +541,7 @@ test.each([
     expect(client.queuedInboxReads).toBeGreaterThan(observations);
     // Let the observation finish before starting the host turn; do not pulse again before the tool call.
     await Bun.sleep(0);
-    client.queued = undefined;
-    const messages = client.messages.get(prompt.sessionID);
-    if (!messages) throw new Error("Fixture session history is missing");
-    messages.push({id:prompt.id,type:"user",time:{created:10},text:prompt.text});
-    client.executing.add(prompt.sessionID);
+    client.startQueuedTurn(queued);
     const response = await post("/session-tool-call",{sessionId:prompt.sessionID,tool:readTool,arguments:{id:source.id}});
     expect(response.status).toBe(200);
     expect(await response.text()).toContain(source.text);
@@ -502,11 +583,7 @@ test("paired Export does not grant a queued prompt after its delivery ACK is los
     expect(client.queuedInboxReads).toBeGreaterThan(observations);
     await Bun.sleep(0);
     // The host starts the turn, but the daemon has not yet observed evidence of running.
-    client.queued = undefined;
-    const messages = client.messages.get(prompt.sessionID);
-    if (!messages) throw new Error("Fixture session history is missing");
-    messages.push({id:prompt.id,type:"user",time:{created:10},text:prompt.text});
-    client.executing.add(prompt.sessionID);
+    client.startQueuedTurn(queued);
     const response = await post("/session-tool-call",{sessionId:prompt.sessionID,tool:readTool,arguments:{id:source.id}});
     expect(response.status).toBe(403);
     expect(await response.text()).not.toContain(source.text);
@@ -524,6 +601,7 @@ function pairedExportSettlement(configure: "native-pair" | "discovery") {
     const closedSession = client.prompts[0]?.sessionID;
     if (!closedSession) throw new Error("Fixture did not create the first native session");
 
+    client.hostContext = client.hostAck = configure === "native-pair";
     const admission = admit(owned,"Report on the owned terrace");
     client.reply = async ({sessionID}) => {
       const runId = await admission;
@@ -604,11 +682,133 @@ function pairedExportSettlement(configure: "native-pair" | "discovery") {
       expect(recovered.query("SELECT * FROM export_tool_requests WHERE run_id=?").all(runId)).toEqual([]);
       expect(recovered.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally { recovered.close(); }
-  },[],configure);
+  },[],configure,{ wire: configure === "native-pair" });
 }
 
 test("paired Export stages a same-session submission after a read and publishes only on settlement", () => pairedExportSettlement("native-pair"),15000);
 test("discovery-only Export admits and settles through managed session tools", () => pairedExportSettlement("discovery"),15000);
+
+test("active paired SDK Export keeps its tool grant while compaction waits and publishes only after it drains", async () => {
+  let runId: string | undefined;
+  let inboxReads = 0;
+  let finishPoll: (() => void) | undefined;
+  await withOwnedExport(async ({ owned, client, pulse, post }) => {
+    async function poll() {
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      finishPoll = resolve;
+      const timeout = setTimeout(() => reject(new Error("Owned supervisor poll did not finish")), 3000);
+      try { pulse(); await promise; client.throwIfFailed(); }
+      finally { clearTimeout(timeout); finishPoll = undefined; }
+    }
+    async function observe() {
+      const before = inboxReads;
+      await poll();
+      expect(inboxReads).toBe(before + 1);
+    }
+
+    client.queuePrompt = true;
+    runId = await admit(owned, "Report on the owned terrace while compaction waits");
+    const reportPath = `/exports/agentic/${runId}`;
+    for (let attempt = 0; attempt < 10 && !client.queued; attempt++) await poll();
+    const queued = client.queued;
+    if (!queued) throw new Error("Fixture did not admit the owned prompt");
+    const acknowledged = await request(owned, `/runs/${runId}`);
+    expect(acknowledged.status).toBe(200);
+    expect(await acknowledged.json()).toMatchObject({ status: "running" });
+    const { sessionID, id, payload, time } = queued;
+    const messages = client.startQueuedTurn(queued);
+    client.queuedCompaction = { id: "owned-compaction", sessionID, type: "compaction", payload: {},
+      delivery: "queue", time: { created: time.created + 1 } };
+
+    // Join the worker poll that reads this inbox before making either tool call.
+    await observe();
+    const read = await post("/session-tool-call", { sessionId: sessionID, tool: readTool, arguments: { id: source.id } });
+    expect(read.status).toBe(200);
+    expect(await read.text()).toContain(source.text);
+    const submitted = await post("/session-tool-call", { sessionId: sessionID, tool: submitTool,
+      arguments: { markdown: report, sourceThoughtIds: [source.id] } });
+    expect(submitted.status).toBe(200);
+    expect((await request(owned, reportPath)).status).toBe(409);
+
+    appendTerminalHistory(messages, id, forged);
+    client.executing.delete(sessionID);
+    await observe();
+    expect((await request(owned, reportPath)).status).toBe(409);
+
+    client.queuedCompaction = undefined;
+    await observe();
+    const published = await request(owned, reportPath);
+    expect(published.status).toBe(200);
+    expect((await published.text()).startsWith(report)).toBe(true);
+    expect(client.prompts).toEqual([{ sessionID, id, text: payload.text }]);
+    expect(client.sessions.size).toBe(1);
+  }, [], "native-pair", { wire: true, logSink({ message, context }) {
+    if (message === "[agent] native call succeeded" && context?.runId === runId && context?.operation === "inbox.list") inboxReads++;
+    if (message === "[supervisor] poll succeeded") finishPoll?.();
+  } });
+},15000);
+
+test("paired SDK Export Stop settles dispatched host history with a fenced tool error without publishing or replaying", async () =>
+  withOwnedExport(async ({ owned, dbPath, client, pulse, post }) => {
+    // First persist a clean queue ACK; only the terminal history will carry host metadata.
+    client.queuePrompt = true;
+    const runId = await admit(owned, "Stop the owned terrace report before publication");
+    const admissionDeadline = performance.now() + 3000;
+    let status = "";
+    do {
+      pulse();
+      const response = await request(owned, `/runs/${runId}`);
+      expect(response.status).toBe(200);
+      ({ status } = await response.json() as { status: string });
+      client.throwIfFailed();
+      if (status === "running") break;
+      await Bun.sleep(10);
+    } while (performance.now() < admissionDeadline);
+    expect(status).toBe("running");
+    const queued = client.queued;
+    if (!queued) throw new Error("Expected the acknowledged prompt in the fixture inbox");
+    const { id, sessionID } = queued;
+    const messages = client.startQueuedTurn(queued);
+    try {
+      expect((await post("/session-tool-call", { sessionId: sessionID, tool: readTool, arguments: { id: source.id } })).status).toBe(200);
+      const stopped = await request(owned, `/runs/${runId}/stop`, {});
+      expect(stopped.status).toBe(200);
+      expect(await stopped.json()).toMatchObject({ status: "interrupted" });
+      expect((await post("/session-tool-call", { sessionId: sessionID, tool: submitTool,
+        arguments: { markdown: report, sourceThoughtIds: [source.id] },
+      })).status).toBe(403);
+      const created = nextTime(messages);
+      messages.push({ id: `${id}-tool-error`, type: "assistant", time: { created, completed: created + 1 },
+        content: [], finish: "tool-calls", toolCalls: [{ id: "fenced-submit", name: submitTool, state: "error" }] });
+      appendTerminalHistory(messages, id, forged);
+      client.hostContext = true;
+    } finally { client.executing.delete(sessionID); }
+    const deadline = performance.now() + 3000;
+    let deletionState = "";
+    do {
+      pulse();
+      const response = await request(owned, `/exports/agentic/${runId}/metadata`);
+      expect(response.status).toBe(200);
+      ({ deletionState } = await response.json() as { deletionState: string });
+      client.throwIfFailed();
+      if (deletionState === "ready") break;
+      await Bun.sleep(10);
+    } while (performance.now() < deadline);
+    expect(deletionState).toBe("ready");
+    expect((await request(owned, `/exports/agentic/${runId}`)).status).toBe(409);
+    const db = new Database(dbPath,{readonly:true});
+    try {
+      expect(db.query("SELECT status,cancellation_state FROM runs WHERE id=?").get(runId))
+        .toEqual({ status: "interrupted", cancellation_state: "settled" });
+      expect(db.query("SELECT tool FROM native_session_actions WHERE run_id=? ORDER BY ordinal").all(runId))
+        .toEqual([{ tool: readTool }]);
+      expect(db.query("SELECT run_id FROM export_reports WHERE run_id=?").all(runId)).toEqual([]);
+      expect(client.prompts).toHaveLength(1);
+      expect(client.sessions.size).toBe(1);
+      expect(db.query("SELECT prompt_id AS id,input AS text FROM run_steps WHERE run_id=?").all(runId))
+        .toEqual([{ id: client.prompts[0]?.id, text: client.prompts[0]?.text }]);
+    } finally { db.close(); }
+  }, [], "native-pair", { wire: true }),15000);
 
 test("guarded discovery Export still requires a native submission citing a read from a prior model request", async () =>
   withOwnedExport(async ({owned,dbPath,client,pulse,post}) => {

@@ -134,11 +134,11 @@ export function assertNativeSessionBinding(runId: string, binding: AgentBinding,
 /** Search cleanup retains its sealed, stricter cancellation authority. */
 export function assertSearchCleanupSessionBinding(runId: string, binding: AgentBinding, session: NativeSession, paired = false): void {
   assertNativeSessionOwner(runId,binding,session,paired);
+  if (binding.workflowAgent !== undefined) return;
   if (session.unsafe || session.location?.directory !== binding.location.directory ||
       (!paired && (!session.model || !sameModel(binding.model,session.model))) ||
       protocolJson(session.permissions) !== protocolJson(binding.permissions) ||
-      protocolJson(session.metadata) !== protocolJson({owner:"thoughtloom",runId,protocolVersion:"1",
-         ...(binding.workflowAgent === undefined ? {} : {transport:paired ? pairedNativeProtocol : nativeWorkflowProtocol})})) {
+      session.metadata.transport !== undefined) {
     throw new AgentBindingError("Native session does not match its owned binding");
   }
 }

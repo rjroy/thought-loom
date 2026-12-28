@@ -3,15 +3,15 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import type { SessionInboxCompaction, SessionMessageAssistant, SessionMessageAssistantTool, SessionMessageInfo, SessionMessageShell } from "@opencode/client";
+import type { SessionInboxCompaction, SessionInboxUser, SessionMessageAssistant, SessionMessageAssistantTool, SessionMessageInfo, SessionMessageShell } from "@opencode/client";
 import { AgentBindingError, AgentUncertainError, createPublicClient, OpenCodeAdapter, resolveAgentService, type AgentBinding, type AgentBindings, type ImportTerminalEvidence, type InboxItem, type NativeMessage, type NativeSession, type PersistedPrompt, type PublicClient } from "../src/agent/opencode-adapter";
-import { normalizeBinding } from "../src/agent/binding";
+import { normalizeBinding, pairedNativeProtocol } from "../src/agent/binding";
 import { createLogger, type LogRecord } from "../src/logging";
 import { searchHistoryFacts } from "../src/agent/search-cleanup-history";
-import type { SearchCleanupIdentity } from "../src/agent/search-cleanup-contract";
+import type { SearchAdmissionFact, SearchCleanupIdentity } from "../src/agent/search-cleanup-contract";
 import { RunFenceError, RunService, type Claim, type NativeDispatcher } from "../src/domain/run";
 import { exportToolAgent, exportToolPermissions, exportToolProtocol } from "../src/domain/export-tools";
-import { nativeWorkflowPermissions, nativeWorkflowProtocol, type NativeWorkflowOccurrence } from "../src/domain/native-workflow-tools";
+import { nativeWorkflowAgents, nativeWorkflowPermissions, nativeWorkflowProtocol, type NativeWorkflowOccurrence } from "../src/domain/native-workflow-tools";
 import { SqliteAgentBindings } from "../src/storage/agent-binding";
 import { SqliteRunRepository } from "../src/storage/run";
 import { SqliteRunProtocolRepository } from "../src/storage/run-protocol";
@@ -748,6 +748,16 @@ const sdkCompactionInbox: SessionInboxCompaction = { id: "compaction-queued", se
   time: { created: 5 }, type: "compaction", payload: {}, delivery: "queue" };
 const sdkShellTurn: SessionMessageInfo[] = [{ id: prompt.promptId, type: "user", text: prompt.input, time: { created: 1 } }, sdkShell,
   sdkAssistant("assistant-final", completeText, 7), { id: "idle-final", type: "idle", time: { created: 9 }, outcome: "succeeded" }];
+const hostMetadata = { "fixture:opaque": { values: [null, 17, "owned", { flag: true }] } };
+const sdkSynthetic: SessionMessageInfo = { id: "host-synthetic", type: "synthetic", text: "Host-generated context", time: { created: 2 } };
+const sdkAgentSelection: SessionMessageInfo = { id: "host-agent-selection", type: "agent-switched", agent: "build",
+  previous: "plan", time: { created: 8 } };
+const pairedInstallation = "owned-paired-fixture";
+const ordinaryHistoryCases = [
+  { context: "opaque user metadata", metadata: hostMetadata, beforeReply: [], afterReply: [] },
+  { context: "a native synthetic record", metadata: undefined, beforeReply: [sdkSynthetic], afterReply: [] },
+  { context: "an incidental agent selection", metadata: undefined, beforeReply: [], afterReply: [sdkAgentSelection] },
+];
 
 /** Real installed SDK + application projection. Unknown wire values deliberately exercise future/invalid native shapes. */
 async function withHttpHistory(action: (fixture: {
@@ -758,14 +768,19 @@ async function withHttpHistory(action: (fixture: {
   readonly sessionCreates: unknown[];
   readonly protectionCalls: {query:string;body:unknown}[];
   setPages(pages: readonly (readonly unknown[])[]): void;
-  setInbox(items: readonly SessionInboxCompaction[]): void;
+  setInbox(items: readonly (SessionInboxCompaction | SessionInboxUser)[]): void;
+  setActive(active: boolean): void;
+  addSessionMetadata(metadata: NativeSession["metadata"]): void;
+  setPromptReceipt(receipt: SessionInboxUser): void;
   setProtectionOutput(output: unknown): void;
-  owned(effect?: "allow" | "deny", witness?: readonly PersistedPrompt[], mode?: "workflow" | "legacy"): { adapter: OpenCodeAdapter; binding: AgentBinding; phases: string[]; setReceiptMatch(value:boolean):void };
+  owned(effect?: "allow" | "deny", witness?: readonly PersistedPrompt[], mode?: "workflow" | "legacy" | "paired" | "paired-search"): { adapter: OpenCodeAdapter; binding: AgentBinding; phases: string[]; setReceiptMatch(value:boolean):void };
 }) => Promise<void>): Promise<void> {
   const requests: string[] = [], promptCalls: unknown[] = [], mutations: string[] = [], sessionCreates: unknown[] = [];
   const protectionCalls: {query:string;body:unknown}[] = [];
   let pages: readonly (readonly unknown[])[] = [[]];
-  let inbox: readonly SessionInboxCompaction[] = [];
+  let inbox: readonly (SessionInboxCompaction | SessionInboxUser)[] = [];
+  let active = false;
+  let receipt: SessionInboxUser = { id: other.promptId, sessionID: binding.sessionId, type: "user", payload: { text: other.input }, delivery: "queue", time: { created: 10 } };
   let session: NativeSession | null = null;
   let protectionOutput: unknown = {};
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
@@ -786,10 +801,10 @@ async function withHttpHistory(action: (fixture: {
     if (path === `/api/session/${binding.sessionId}/inbox`) return Response.json({ data: inbox });
     if (path.startsWith(`/api/session/${binding.sessionId}/inbox/`) && request.method === "DELETE") { mutations.push(path); return new Response(null, { status: 204 }); }
     if (path === `/api/session/${binding.sessionId}/interrupt` && request.method === "POST") { mutations.push(path); return Response.json({ interrupted: false }); }
-    if (path === "/api/session/active") return Response.json({ data: {} });
+    if (path === "/api/session/active") return Response.json({ data: active ? { [binding.sessionId]: { type: "running" } } : {} });
     if (path === `/api/session/${binding.sessionId}/prompt` && request.method === "POST") {
       const body: unknown = await request.json(); promptCalls.push(body);
-      return Response.json({ data: { id: other.promptId, sessionID: binding.sessionId, type: "user", payload: { text: other.input }, delivery: "queue", time: { created: 10 } } });
+      return Response.json({ data: receipt });
     }
     if (path === `/api/session/${binding.sessionId}/message`) {
       requests.push(url.search);
@@ -805,19 +820,104 @@ async function withHttpHistory(action: (fixture: {
   try {
     const client = createPublicClient({ url: server.url.origin });
     await action({ client, requests, promptCalls, mutations, sessionCreates, protectionCalls, setProtectionOutput(value) { protectionOutput = value; },
-      setPages(value) { pages = value; }, setInbox(value) { inbox = value; }, owned(effect = "deny", witness = [prompt], mode = "workflow") {
+      setPages(value) { pages = value; }, setInbox(value) { inbox = value; }, setActive(value) { active = value; },
+      setPromptReceipt(value) { receipt = value; },
+      addSessionMetadata(metadata) {
+        if (!session) throw new Error("Expected fixture session");
+        session = { ...session, metadata: { ...session.metadata, ...metadata } };
+      },
+      owned(effect = "deny", witness = [prompt], mode = "workflow") {
+      const paired = mode === "paired" || mode === "paired-search";
       const actual = normalizeBinding(mode === "legacy"
         ? { ...binding, serviceUrl: server.url.origin, permissions: [{ action: "*", resource: "*", effect }] }
-        : { ...workflowBinding, serviceUrl: server.url.origin, permissions:nativeWorkflowPermissions(["thoughtloom_complete_weave"],effect === "allow") });
+        : { ...workflowBinding, serviceUrl: server.url.origin, ...(mode === "paired-search" ? {
+          workflowAgent: nativeWorkflowAgents.search,
+          permissions: nativeWorkflowPermissions(["thoughtloom_submit_search_reply"], false),
+        } : { permissions:nativeWorkflowPermissions(["thoughtloom_complete_weave"],effect === "allow") }) });
       session = { id: actual.sessionId, location: actual.location, model: actual.model, permissions: actual.permissions,
         ...(mode === "workflow" ? {agent:actual.workflowAgent} : {}),
-        metadata: { owner: "thoughtloom", runId: claim.runId, protocolVersion: "1",...(mode === "workflow" ? {transport:nativeWorkflowProtocol} : {}) } };
-      const bindings = new ImportBindings(); bindings.bind(claim.runId, actual); bindings.receiptsMatch = true;
+        metadata: { owner: "thoughtloom", runId: claim.runId, protocolVersion: "1",
+          ...(paired ? {transport:pairedNativeProtocol} : mode === "workflow" ? {transport:nativeWorkflowProtocol} : {}) } };
+      const bindings = Object.assign(new ImportBindings(), { installation: () => paired ? pairedInstallation : null });
+      bindings.bind(claim.runId, actual); bindings.receiptsMatch = true;
       const phases: string[] = [];
-      return { binding: actual, phases, setReceiptMatch(value:boolean) { bindings.receiptsMatch = value; }, adapter: new OpenCodeAdapter(client, bindings, (_claim, _prompt, phase) => { if (phase) phases.push(phase); return phase === "history" ? witness : undefined; }) };
+      const adapter = new OpenCodeAdapter(client, bindings, {
+        installationId: pairedInstallation,
+        ordinary(_claim, _prompt, phase) { if (phase) phases.push(phase); return phase === "history" ? witness : undefined; },
+        import() {},
+      });
+      return { binding: actual, phases, setReceiptMatch(value:boolean) { bindings.receiptsMatch = value; }, adapter };
     } });
   } finally { await Promise.race([server.stop(true), Bun.sleep(3000).then(() => { throw new Error("Fixture server stop timed out"); })]); }
 }
+
+test("paired SDK acknowledges the original queued prompt with opaque host metadata", async () => withHttpHistory(async ({
+  owned, setPromptReceipt, setInbox, promptCalls,
+}) => {
+  const { adapter, binding: actual, phases } = owned("allow", [prompt], "paired");
+  const receipt: SessionInboxUser = { id: prompt.promptId, sessionID: actual.sessionId, type: "user",
+    payload: { text: prompt.input, metadata: hostMetadata }, delivery: "queue", time: { created: 1 } };
+  setPromptReceipt(receipt);
+  const admissions: SearchAdmissionFact[] = [];
+  await adapter.submit(claim, actual, prompt, fact => admissions.push(fact));
+  expect(phases.at(-1)).toBe("acknowledged");
+  expect(admissions).toEqual([{ runId: claim.runId, nativeSessionId: actual.sessionId, promptId: prompt.promptId,
+    inputSha256: createHash("sha256").update(prompt.input).digest("hex") }]);
+  setInbox([receipt]);
+  expect(await adapter.observe(claim, actual, [prompt])).toEqual({ state: "session-queued" });
+  expect(promptCalls).toEqual([{ id: prompt.promptId, text: prompt.input }]);
+}), 10000);
+
+test("paired SDK refuses a queued receipt with the original ID but different text", async () => withHttpHistory(async ({
+  owned, setPromptReceipt, promptCalls,
+}) => {
+  const { adapter, binding: actual, phases } = owned("allow", [prompt], "paired");
+  setPromptReceipt({ id: prompt.promptId, sessionID: actual.sessionId, type: "user",
+    payload: { text: other.input }, delivery: "queue", time: { created: 1 } });
+  const admissions: SearchAdmissionFact[] = [];
+  await expect(adapter.submit(claim, actual, prompt, fact => admissions.push(fact))).rejects.toThrow(AgentBindingError);
+  expect(phases).not.toContain("acknowledged");
+  expect(admissions).toEqual([]);
+  expect(promptCalls).toEqual([{ id: prompt.promptId, text: prompt.input }]);
+}), 10000);
+
+test.each(ordinaryHistoryCases)("paired SDK settles the original turn with $context", async ({ metadata, beforeReply, afterReply }) =>
+  withHttpHistory(async ({ setPages, owned, promptCalls }) => {
+    const { adapter, binding: actual } = owned("allow", [prompt], "paired");
+    setPages([[{ id: prompt.promptId, type: "user", text: prompt.input, metadata, time: { created: 1 } },
+      ...beforeReply, sdkAssistant("assistant-final", completeText, 7), ...afterReply, idle("idle-final", 9)]]);
+    expect(await adapter.observe(claim, actual, [prompt])).toEqual({
+      state: "session-settled", outcome: "succeeded", publicationReady: true,
+    });
+    expect(promptCalls).toEqual([]);
+  }), 10000);
+
+test.each([
+  ...ordinaryHistoryCases.map(history => ({ ...history, sessionMetadata: undefined })),
+  { context: "extra host session metadata", metadata: undefined, beforeReply: [], afterReply: [], sessionMetadata: hostMetadata },
+])("paired Search cleanup certifies its sealed prompt with $context", async ({ metadata, beforeReply, afterReply, sessionMetadata }) =>
+  withHttpHistory(async ({ setPages, owned, addSessionMetadata, promptCalls, mutations }) => {
+    const { adapter, binding: actual } = owned("deny", [prompt], "paired-search");
+    if (sessionMetadata) addSessionMetadata(sessionMetadata);
+    const inputSha256 = createHash("sha256").update(prompt.input).digest("hex");
+    const manifest: SearchCleanupIdentity["manifest"] = {
+      version: 3, installationId: pairedInstallation, runId: claim.runId, searchSessionId: "fixture-search",
+      nativeSessionId: actual.sessionId, fencedGeneration: 2, setupOwnerId: "fixture-owner",
+      steps: [{ position: 0, promptId: prompt.promptId, inputSha256, submitOwnerId: "fixture-owner",
+        authorization: "authorized-uncertain", state: "uncertain", nativeState: "unknown" }],
+    };
+    const identity: SearchCleanupIdentity = { runId: claim.runId, sessionId: manifest.searchSessionId, binding: actual,
+      bindingJson: JSON.stringify(actual), manifest, manifestJson: JSON.stringify(manifest) };
+    setPages([[{ id: prompt.promptId, type: "user", text: prompt.input, metadata, time: { created: 1 } },
+      ...beforeReply, ...afterReply, { id: "idle-interrupted", type: "idle", outcome: "interrupted", time: { created: 9 } }]]);
+    expect(await adapter.cancelSearch(identity, () => {})).toMatchObject({
+      state: "terminal", inactive: true, inboxEmpty: true,
+      prompts: [{ promptId: prompt.promptId, inputSha256, userMessageId: prompt.promptId, assistantMessageId: null,
+        idleMessageId: "idle-interrupted", outcome: "interrupted" }],
+    });
+    expect(promptCalls).toEqual([]);
+    expect(mutations).toEqual([]);
+  }), 10000);
 
 test("real public client paginates one native workflow turn", async () => withHttpHistory(async ({ requests, setPages, owned }) => {
   setPages([[userMessage(prompt.promptId, prompt.input, 1)],
@@ -910,13 +1010,12 @@ test("native SDK history remains uncertain while operator tools have not settled
   expect(promptCalls).toEqual([]);
 }), 10000);
 
-test("SDK HTTP history distinguishes opaque assistant parts from untracked context", async () => withHttpHistory(async ({ setPages, owned, promptCalls }) => {
+test("SDK HTTP history distinguishes opaque assistant parts from untracked tool state", async () => withHttpHistory(async ({ setPages, owned, promptCalls }) => {
   const unknownPart = { ...sdkAssistant("assistant-final", completeText, 7), content: [{ type: "text", text: completeText }, { type: "future-context", text: "UNTRACKED" }] };
   const unknownTool = { ...sdkTool(), state: { status: "future-tool-state", input: {} } };
   const cases = [
     {history:[sdkToolTurn()[0], { ...sdkAssistant("assistant-tools", "", 2), finish: "tool-calls", content: [unknownTool] }, sdkAssistant("assistant-final", completeText, 7), idle("idle", 9)],state:"quarantined" as const},
     {history:[sdkToolTurn()[0], unknownPart, idle("idle", 9)],state:"workflow-settled" as const},
-    {history:[sdkToolTurn()[0], { id: "synthetic", type: "synthetic", text: "UNTRACKED", time: { created: 2 } }, ...sdkToolTurn().slice(1)],state:"quarantined" as const},
   ];
   for (const {history,state} of cases) {
     setPages([history]);
@@ -926,12 +1025,36 @@ test("SDK HTTP history distinguishes opaque assistant parts from untracked conte
   expect(promptCalls).toEqual([]);
 }), 10000);
 
+test("guarded SDK history settles a terminal tool turn with a native synthetic record", async () => withHttpHistory(async ({
+  setPages, owned, promptCalls,
+}) => {
+  const [user, ...turn] = sdkToolTurn();
+  setPages([[user, sdkSynthetic, ...turn]]);
+  const { adapter, binding: actual } = owned("allow");
+  expect(await adapter.observe(claim, actual, [prompt])).toEqual({
+    state: "workflow-settled", outcome: "succeeded", publicationReady: true, occurrences: [],
+  });
+  expect(promptCalls).toEqual([]);
+}), 10000);
+
 test("SDK HTTP history never adopts foreign user input", async () => withHttpHistory(async ({ setPages, owned, promptCalls }) => {
   setPages([[sdkToolTurn()[0], { id: "foreign", type: "user", text: "external input", time: { created: 2 } }, ...sdkToolTurn().slice(1)]]);
   const { adapter, binding: actual } = owned("allow", [prompt, other]);
   expect(await adapter.observe(claim, actual, [prompt])).toEqual({ state: "quarantined" });
   await expect(adapter.submit(claim, actual, other)).rejects.toThrow(AgentBindingError);
   expect(promptCalls).toEqual([]);
+}), 10000);
+
+test("paired SDK neither settles nor interrupts a turn containing a second actual user prompt", async () => withHttpHistory(async ({
+  setPages, owned, promptCalls, mutations,
+}) => {
+  const { adapter, binding: actual } = owned("allow", [prompt], "paired");
+  setPages([[sdkToolTurn()[0], { id: "foreign", type: "user", text: "a separate actual prompt", time: { created: 2 } },
+    sdkAssistant("assistant-final", completeText, 7), idle("idle-final", 9)]]);
+  expect(await adapter.observe(claim, actual, [prompt])).toEqual({ state: "quarantined" });
+  await expect(adapter.cancel(claim.runId, actual, prompt)).rejects.toThrow(AgentBindingError);
+  expect(promptCalls).toEqual([]);
+  expect(mutations).toEqual([]);
 }), 10000);
 
 test("allow-bound SDK shell activity does not replace the final parent reply", async () => withHttpHistory(async ({ setPages, owned, promptCalls }) => {
@@ -980,12 +1103,20 @@ test("queued SDK compaction delays observation without quarantine and recovers a
   expect(promptCalls).toEqual([]);
 }), 10000);
 
-test("queued SDK compaction blocks successor submission without quarantine or dispatch", async () => withHttpHistory(async ({ setPages, setInbox, owned, promptCalls }) => {
-  setPages([[sdkShellTurn[0], sdkAssistant("assistant-final", completeText, 7), idle("idle-final", 9)]]);
+test("queued SDK compaction blocks the first submission until the inbox drains", async () => withHttpHistory(async ({
+  setInbox, setPromptReceipt, owned, promptCalls,
+}) => {
+  const { adapter, binding: actual, phases } = owned("allow");
+  setPromptReceipt({ id: prompt.promptId, sessionID: actual.sessionId, type: "user", payload: { text: prompt.input },
+    delivery: "queue", time: { created: 10 } });
   setInbox([sdkCompactionInbox]);
-  const { adapter, binding: actual, phases } = owned("allow", [prompt, other]);
-  await expect(adapter.submit(claim, actual, other)).rejects.toThrow(AgentBindingError);
+  await expect(adapter.submit(claim, actual, prompt)).rejects.toThrow(AgentUncertainError);
+  expect(phases).not.toContain("quarantined");
   expect(promptCalls).toEqual([]);
+  setInbox([]);
+  await adapter.submit(claim, actual, prompt);
+  expect(phases.at(-1)).toBe("acknowledged");
+  expect(promptCalls).toEqual([{ id: prompt.promptId, text: prompt.input }]);
 }), 10000);
 
 test("queued SDK compaction blocks cancellation settlement until it drains", async () => withHttpHistory(async ({ setPages, setInbox, owned, promptCalls, mutations }) => {
@@ -996,6 +1127,34 @@ test("queued SDK compaction blocks cancellation settlement until it drains", asy
   expect(mutations).toEqual([]);
   setInbox([]);
   expect(await adapter.cancelWorkflow(claim.runId, actual, prompt)).toEqual({state:"workflow-settled",occurrences:[]});
+  expect(promptCalls).toEqual([]);
+}), 10000);
+
+test("paired SDK does not adopt or interrupt active compaction after the owned prompt ends", async () => withHttpHistory(async ({
+  setPages, setActive, owned, requests, promptCalls, mutations,
+}) => {
+  const { adapter, binding: actual } = owned("allow", [prompt], "paired");
+  const turn = [userMessage(prompt.promptId, prompt.input, 1), sdkAssistant("assistant-final", completeText, 7), idle("idle-final", 9)];
+  const compaction = { id: "post-turn-compaction", type: "compaction", time: { created: 10 },
+    status: "running", reason: "auto", summary: "" } satisfies SessionMessageInfo;
+  setPages([[...turn, compaction]]);
+  setActive(true); // The compaction has left the empty inbox, but the owned prompt is already idle.
+  const observed = await adapter.observe(claim, actual, [prompt]);
+  const cancellation = await adapter.cancel(claim.runId, actual, prompt);
+  expect({ observation: observed.state, cancellation, mutations }).toEqual({
+    observation: expect.stringMatching(/^(pending|uncertain)$/), cancellation: "pending", mutations: [],
+  });
+  expect(requests.length).toBeGreaterThanOrEqual(2);
+
+  const before = requests.length;
+  setPages([[...turn, { ...compaction, status: "completed", summary: "Owned fixture compaction completed" }]]);
+  setActive(false);
+  expect(await adapter.observe(claim, actual, [prompt])).toEqual({
+    state: "session-settled", outcome: "succeeded", publicationReady: true,
+  });
+  expect(await adapter.cancel(claim.runId, actual, prompt)).toBe("settled");
+  expect(requests.length).toBeGreaterThanOrEqual(before + 2);
+  expect(mutations).toEqual([]);
   expect(promptCalls).toEqual([]);
 }), 10000);
 
