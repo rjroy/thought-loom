@@ -375,8 +375,9 @@ Eligible ordinary cleanup makes its first native attempt immediately when its jo
 The owned daemon installs the user-only [background-work reads and local-stop
 controller](daemon-api.md#background-work-reads) before readiness, with or
 without agent configuration. No new environment variable, native service
-discovery or operator-service change is required. This is a backend capability;
-the approved Settings entry and recovery screen are not implemented yet.
+discovery or operator-service change is required. In the web client, go to
+[Settings → Review background work](user-guide.md#review-background-work)
+to check saved work and stop local tracking.
 
 An acknowledged **Stop local tracking** permanently ends local execution,
 late publication and every future cleanup retry for the selected identity,
